@@ -30,6 +30,16 @@ import {
   sha256Hex,
   verifyPassword,
 } from './server/store.ts';
+import {
+  browseLocalSemantics,
+  getLocalManifest,
+  getLocalWorkspaceSnapshot,
+  listLocalProposals,
+  publishLocalProposal,
+  rejectLocalProposal,
+  resolveLocalSemantics,
+  stageLocalProposal,
+} from './server/evoWorkspace.ts';
 
 dotenv.config();
 
@@ -1175,8 +1185,16 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
-  // --- Optional proxy to co-located EvoOntology HTTP MCP Gateway ---
+  // --- EvoOntology HTTP MCP Gateway proxy (falls back to local workspace JSON when EVO_GATEWAY_URL is unset) ---
   const EVO_GATEWAY_URL = (process.env.EVO_GATEWAY_URL || '').trim().replace(/\/+$/, '');
+  const getEvoOptions = () => {
+    const state = loadState();
+    return {
+      hideDeniedColumns: state.simulatorOptions.enableMetadataPrefilter,
+      disableSensitiveSamples: state.simulatorOptions.disableSensitiveSamples,
+    };
+  };
+
   const forwardToEvo = async (req: Request, res: Response, targetPath: string) => {
     if (!EVO_GATEWAY_URL) {
       res.status(503).json({
@@ -1205,6 +1223,149 @@ async function startServer(): Promise<void> {
   app.post('/mcp', requireAuth, (req, res) => {
     void forwardToEvo(req, res, '/mcp');
   });
+
+  app.get('/api/evo/manifest', requireAuth, (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
+    try {
+      res.json(getLocalManifest(req.caller!.user, getEvoOptions()));
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/evo/workspace', requireAuth, (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
+    try {
+      const version = typeof req.query.version === 'string' ? req.query.version : undefined;
+      res.json(getLocalWorkspaceSnapshot(req.caller!.user, getEvoOptions(), version));
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/evo/browse', requireAuth, (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
+    try {
+      const body = (req.body || {}) as {
+        query?: string;
+        kind?: string;
+        limit?: number;
+        version?: string;
+      };
+      res.json(
+        browseLocalSemantics(String(body.query || ''), req.caller!.user, getEvoOptions(), {
+          kind: body.kind,
+          limit: body.limit,
+          version: body.version,
+        })
+      );
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/evo/resolve', requireAuth, (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
+    try {
+      const body = (req.body || {}) as {
+        mentions?: string[];
+        context?: string;
+        version?: string;
+      };
+      const mentions = Array.isArray(body.mentions) ? body.mentions.map(String) : [];
+      res.json(
+        resolveLocalSemantics(mentions, req.caller!.user, getEvoOptions(), {
+          context: body.context,
+          version: body.version,
+        })
+      );
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/evo/evolution/proposals', requireAuth, requireRole('admin'), (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
+    res.json({ data: listLocalProposals() });
+  });
+
+  app.post('/api/evo/evolution/propose', requireAuth, (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
+    try {
+      const body = (req.body || {}) as {
+        family: string;
+        operation: string;
+        record: Record<string, unknown>;
+        reason?: string;
+      };
+      const proposal = stageLocalProposal(req.caller!.user, body);
+      res.json({ data: proposal });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post(
+    '/api/evo/evolution/publish/:proposalId',
+    requireAuth,
+    requireRole('admin'),
+    (req, res) => {
+      if (EVO_GATEWAY_URL) {
+        void forwardToEvo(req, res, req.originalUrl);
+        return;
+      }
+      try {
+        const proposal = publishLocalProposal(
+          req.params.proposalId,
+          req.caller!.user.delegationUid
+        );
+        res.json({ data: proposal });
+      } catch (err) {
+        const status = (err as Error & { status?: number }).status || 400;
+        res.status(status).json({ error: (err as Error).message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/evo/evolution/reject/:proposalId',
+    requireAuth,
+    requireRole('admin'),
+    (req, res) => {
+      if (EVO_GATEWAY_URL) {
+        void forwardToEvo(req, res, req.originalUrl);
+        return;
+      }
+      try {
+        const proposal = rejectLocalProposal(
+          req.params.proposalId,
+          req.caller!.user.delegationUid
+        );
+        res.json({ data: proposal });
+      } catch (err) {
+        const status = (err as Error & { status?: number }).status || 400;
+        res.status(status).json({ error: (err as Error).message });
+      }
+    }
+  );
 
   app.all('/api/evo/*', requireAuth, (req, res) => {
     void forwardToEvo(req, res, req.originalUrl);

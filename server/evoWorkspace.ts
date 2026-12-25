@@ -1,0 +1,559 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import type { TablePolicy } from '../src/types/governance.ts';
+import type { ServerUserRecord } from './store.ts';
+
+export type EvoFamily = 'terms' | 'mappings' | 'relations' | 'constraints' | 'evidence';
+
+const VERSION_FILES: Record<EvoFamily, string> = {
+  terms: 'terms.json',
+  mappings: 'mappings.json',
+  relations: 'relations.json',
+  constraints: 'constraints.json',
+  evidence: 'evidence.json',
+};
+
+const SAFE_VERSION_RE = /^[A-Za-z0-9_.\-]+$/;
+const SENSITIVE_COL_HINTS = [
+  'phone',
+  'mobile',
+  'tel',
+  'id_card',
+  'idcard',
+  'ssn',
+  'salary',
+  'payroll',
+  'email',
+  'bank',
+  'password',
+  'secret',
+  'token',
+];
+
+export interface EvoProposal {
+  id: string;
+  status: 'pending' | 'published' | 'rejected';
+  base_version: string;
+  family: Exclude<EvoFamily, 'evidence'>;
+  operation: 'upsert' | 'delete';
+  record: Record<string, unknown>;
+  reason: string;
+  proposed_by: string;
+  created_at: string;
+  published_version?: string;
+  published_by?: string;
+  published_at?: string;
+  rejected_by?: string;
+  rejected_at?: string;
+}
+
+export interface EvoWorkspaceSnapshot {
+  version: string;
+  available_versions: string[];
+  terms: Record<string, unknown>[];
+  mappings: Record<string, unknown>[];
+  relations: Record<string, unknown>[];
+  constraints: Record<string, unknown>[];
+  evidence: Record<string, unknown>[];
+  counts: Record<EvoFamily, number>;
+  hidden_items_for_caller: number;
+  source: 'local_workspace';
+}
+
+function resolveWorkspaceDir(): string {
+  const fromEnv = (process.env.EVO_WORKSPACE_PATH || '').trim();
+  if (fromEnv) return path.resolve(fromEnv);
+
+  const containerPath = '/app/workspace/.evoontology';
+  if (fs.existsSync(containerPath)) return containerPath;
+
+  return path.resolve(process.cwd(), 'evo-ontology-lite/sample-workspace/.evoontology');
+}
+
+function safeVersion(ver: string): string {
+  const cleaned = ver.trim();
+  if (!cleaned || cleaned === 'uninitialized') return 'uninitialized';
+  if (!SAFE_VERSION_RE.test(cleaned) || cleaned.includes('..')) {
+    throw new Error(`非法的本体版本号: ${cleaned}`);
+  }
+  return cleaned;
+}
+
+function bumpVersion(cur: string): string {
+  const m = cur.match(/^v(\d+)$/);
+  return m ? `v${Number(m[1]) + 1}` : 'v1';
+}
+
+function isSensitiveCol(colName: string): boolean {
+  const low = colName.toLowerCase();
+  return SENSITIVE_COL_HINTS.some((hint) => low.includes(hint));
+}
+
+function tokenize(text: string): Set<string> {
+  const norm = String(text || '').toLowerCase().replace(/_/g, ' ');
+  const tokens = new Set<string>();
+  for (const raw of norm.match(/[\p{L}\p{N}]+/gu) || []) {
+    if (raw.length <= 1) continue;
+    let tok = raw;
+    if (tok.length > 4 && tok.endsWith('ies')) {
+      tok = tok.slice(0, -3) + 'y';
+    } else if (tok.length > 3 && tok.endsWith('s') && !/(ss|us|is)$/.test(tok)) {
+      tok = tok.slice(0, -1);
+    }
+    tokens.add(tok);
+  }
+  return tokens;
+}
+
+function readJsonArray(filePath: string): Record<string, unknown>[] {
+  if (!fs.existsSync(filePath)) return [];
+  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+  return Array.isArray(parsed) ? parsed : [];
+}
+
+function getActiveVersion(wsDir: string): string {
+  const activeFile = path.join(wsDir, 'active.json');
+  if (!fs.existsSync(activeFile)) return 'uninitialized';
+  const parsed = JSON.parse(fs.readFileSync(activeFile, 'utf-8')) as {
+    active_version?: string;
+    version?: string;
+  };
+  return String(parsed.active_version || parsed.version || 'uninitialized');
+}
+
+function listAvailableVersions(wsDir: string): string[] {
+  const versionsDir = path.join(wsDir, 'versions');
+  if (!fs.existsSync(versionsDir)) return [];
+  return fs
+    .readdirSync(versionsDir, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && SAFE_VERSION_RE.test(d.name))
+    .map((d) => d.name)
+    .sort((a, b) => {
+      const ma = a.match(/^v(\d+)$/);
+      const mb = b.match(/^v(\d+)$/);
+      if (ma && mb) return Number(mb[1]) - Number(ma[1]);
+      return b.localeCompare(a);
+    });
+}
+
+function loadRawRecords(
+  wsDir: string,
+  requestedVersion?: string
+): {
+  version: string;
+  availableVersions: string[];
+  records: Record<EvoFamily, Record<string, unknown>[]>;
+} {
+  const availableVersions = listAvailableVersions(wsDir);
+  const ver = safeVersion(requestedVersion || getActiveVersion(wsDir));
+  const empty: Record<EvoFamily, Record<string, unknown>[]> = {
+    terms: [],
+    mappings: [],
+    relations: [],
+    constraints: [],
+    evidence: [],
+  };
+  if (ver === 'uninitialized') {
+    return { version: ver, availableVersions, records: empty };
+  }
+  const vDir = path.resolve(wsDir, 'versions', ver);
+  if (!vDir.startsWith(path.resolve(wsDir) + path.sep)) {
+    throw new Error('本体版本路径越界');
+  }
+  const records: Record<EvoFamily, Record<string, unknown>[]> = {
+    terms: readJsonArray(path.join(vDir, VERSION_FILES.terms)),
+    mappings: readJsonArray(path.join(vDir, VERSION_FILES.mappings)),
+    relations: readJsonArray(path.join(vDir, VERSION_FILES.relations)),
+    constraints: readJsonArray(path.join(vDir, VERSION_FILES.constraints)),
+    evidence: readJsonArray(path.join(vDir, VERSION_FILES.evidence)),
+  };
+  return { version: ver, availableVersions, records };
+}
+
+function lookupTablePolicy(user: ServerUserRecord, tableName: string): TablePolicy | null {
+  const normalized = tableName.trim().toLowerCase();
+  const shortName = normalized.includes('.')
+    ? normalized.split('.').pop() || normalized
+    : normalized;
+  for (const [key, policy] of Object.entries(user.policies || {})) {
+    const k = key.trim().toLowerCase();
+    if (k === normalized || k === shortName) {
+      return policy;
+    }
+  }
+  return null;
+}
+
+function filterRecordsForUser(
+  records: Record<EvoFamily, Record<string, unknown>[]>,
+  user: ServerUserRecord,
+  options: { hideDeniedColumns: boolean; disableSensitiveSamples: boolean }
+): { filtered: Record<EvoFamily, Record<string, unknown>[]>; hiddenCount: number } {
+  if (user.role === 'admin') {
+    return { filtered: records, hiddenCount: 0 };
+  }
+
+  let hiddenCount = 0;
+  const allTermIdsWithMapping = new Set<string>();
+  const allowedTermIds = new Set<string>();
+  const allowedMappings: Record<string, unknown>[] = [];
+
+  for (const m of records.mappings) {
+    const termId = String(m.term_id || m.target_term || '');
+    if (termId) allTermIdsWithMapping.add(termId);
+    const tbl = String(m.table || '').trim();
+    const col = String(m.column || '').trim().toLowerCase();
+    const policy = tbl ? lookupTablePolicy(user, tbl) : null;
+
+    if (!policy || !policy.visible) {
+      hiddenCount += 1;
+      continue;
+    }
+
+    const colAccess = col ? policy.columns?.[col] || 'allow' : 'allow';
+    if (col && options.hideDeniedColumns && colAccess === 'deny') {
+      hiddenCount += 1;
+      continue;
+    }
+
+    const copy: Record<string, unknown> = { ...m };
+    if (colAccess === 'mask') {
+      copy.masked_for_user = true;
+      delete copy.sample_values;
+    } else if (options.disableSensitiveSamples && col && isSensitiveCol(col)) {
+      delete copy.sample_values;
+    } else if (!policy.allowSampleValues) {
+      delete copy.sample_values;
+    }
+    allowedMappings.push(copy);
+    if (termId) allowedTermIds.add(termId);
+  }
+
+  const blockedTermIds = new Set<string>();
+  for (const tid of allTermIdsWithMapping) {
+    if (!allowedTermIds.has(tid)) blockedTermIds.add(tid);
+  }
+
+  const allowedEvidenceRefs = new Set<string>();
+  const allowedTerms: Record<string, unknown>[] = [];
+  for (const t of records.terms) {
+    const tid = String(t.id || '');
+    if (blockedTermIds.has(tid)) {
+      hiddenCount += 1;
+      continue;
+    }
+    allowedTerms.push({ ...t });
+    const refs = (t.evidence_refs || t.evidence || []) as unknown[];
+    for (const ref of refs) allowedEvidenceRefs.add(String(ref));
+  }
+
+  for (const m of allowedMappings) {
+    const refs = (m.evidence_refs || []) as unknown[];
+    for (const ref of refs) allowedEvidenceRefs.add(String(ref));
+    const validation = m.validation as { evidence?: unknown[] } | undefined;
+    if (validation && Array.isArray(validation.evidence)) {
+      for (const ref of validation.evidence) allowedEvidenceRefs.add(String(ref));
+    }
+  }
+
+  const validTermIds = new Set(allowedTerms.map((t) => String(t.id || '')));
+
+  const allowedRelations = records.relations.filter((r) => {
+    const src = String(r.source || r.from_term || '');
+    const dst = String(r.target || r.to_term || '');
+    return validTermIds.has(src) && validTermIds.has(dst);
+  });
+  hiddenCount += records.relations.length - allowedRelations.length;
+
+  const allowedConstraints = records.constraints.filter((c) => {
+    const target = c.target ? String(c.target) : '';
+    return !target || validTermIds.has(target);
+  });
+  hiddenCount += records.constraints.length - allowedConstraints.length;
+
+  const allowedEvidence: Record<string, unknown>[] = [];
+  for (const ev of records.evidence) {
+    if (!allowedEvidenceRefs.has(String(ev.id || ''))) {
+      hiddenCount += 1;
+      continue;
+    }
+    const copy: Record<string, unknown> = { ...ev };
+    if (options.disableSensitiveSamples) {
+      copy.result = '[redacted_for_policy]';
+    }
+    allowedEvidence.push(copy);
+  }
+
+  return {
+    filtered: {
+      terms: allowedTerms,
+      mappings: allowedMappings,
+      relations: allowedRelations,
+      constraints: allowedConstraints,
+      evidence: allowedEvidence,
+    },
+    hiddenCount,
+  };
+}
+
+export function getLocalWorkspaceSnapshot(
+  user: ServerUserRecord,
+  options: { hideDeniedColumns: boolean; disableSensitiveSamples: boolean },
+  version?: string
+): EvoWorkspaceSnapshot {
+  const wsDir = resolveWorkspaceDir();
+  const { version: ver, availableVersions, records } = loadRawRecords(wsDir, version);
+  const { filtered, hiddenCount } = filterRecordsForUser(records, user, options);
+  return {
+    version: ver,
+    available_versions: availableVersions,
+    terms: filtered.terms,
+    mappings: filtered.mappings,
+    relations: filtered.relations,
+    constraints: filtered.constraints,
+    evidence: filtered.evidence,
+    counts: {
+      terms: filtered.terms.length,
+      mappings: filtered.mappings.length,
+      relations: filtered.relations.length,
+      constraints: filtered.constraints.length,
+      evidence: filtered.evidence.length,
+    },
+    hidden_items_for_caller: hiddenCount,
+    source: 'local_workspace',
+  };
+}
+
+export function getLocalManifest(
+  user: ServerUserRecord,
+  options: { hideDeniedColumns: boolean; disableSensitiveSamples: boolean }
+) {
+  const snap = getLocalWorkspaceSnapshot(user, options);
+  return {
+    version: snap.version,
+    available_versions: snap.available_versions,
+    counts: snap.counts,
+    hidden_items_for_caller: snap.hidden_items_for_caller,
+    tools: ['browse_semantics', 'resolve_semantics', 'execute_sql', 'get_my_permissions'],
+    source: 'local_workspace',
+  };
+}
+
+export function browseLocalSemantics(
+  query: string,
+  user: ServerUserRecord,
+  options: { hideDeniedColumns: boolean; disableSensitiveSamples: boolean },
+  params: { kind?: string; limit?: number; version?: string } = {}
+) {
+  const snap = getLocalWorkspaceSnapshot(user, options, params.version);
+  const qTokens = tokenize(query);
+  const maxItems = Math.max(1, Math.min(Number(params.limit || 6), 24));
+  const kind = params.kind || 'all';
+  const families: Exclude<EvoFamily, 'evidence'>[] =
+    kind === 'term' || kind === 'mapping' || kind === 'relation' || kind === 'constraint'
+      ? [`${kind}s` as Exclude<EvoFamily, 'evidence'>]
+      : ['terms', 'mappings', 'relations', 'constraints'];
+
+  const scored: { score: number; kind: string; item: Record<string, unknown> }[] = [];
+  for (const fam of families) {
+    for (const item of snap[fam]) {
+      const hay = JSON.stringify(item).toLowerCase();
+      const iTokens = tokenize(hay);
+      let score = 0;
+      if (qTokens.size === 0) {
+        score = 1;
+      } else {
+        for (const t of qTokens) {
+          if (iTokens.has(t)) score += 1;
+        }
+      }
+      if (qTokens.size === 0 || score > 0 || hay.includes(query.toLowerCase())) {
+        scored.push({ score, kind: fam.slice(0, -1), item });
+      }
+    }
+  }
+  scored.sort(
+    (a, b) => b.score - a.score || String(a.item.id || '').localeCompare(String(b.item.id || ''))
+  );
+  return {
+    version: snap.version,
+    query,
+    items: scored.slice(0, maxItems).map((s) => ({ kind: s.kind, ...s.item })),
+    hidden_items_for_caller: snap.hidden_items_for_caller,
+    source: 'local_workspace',
+  };
+}
+
+export function resolveLocalSemantics(
+  mentions: string[],
+  user: ServerUserRecord,
+  options: { hideDeniedColumns: boolean; disableSensitiveSamples: boolean },
+  params: { context?: string; version?: string } = {}
+) {
+  const snap = getLocalWorkspaceSnapshot(user, options, params.version);
+  const resolved = mentions.slice(0, 5).flatMap((mention) => {
+    const mLow = String(mention || '').trim().toLowerCase();
+    if (!mLow) return [];
+    const matchedTerms = snap.terms.filter((t) => {
+      const name = String(t.name || '').toLowerCase();
+      const id = String(t.id || '').toLowerCase();
+      const aliases = Array.isArray(t.aliases) ? t.aliases : [];
+      return (
+        name.includes(mLow) ||
+        id.includes(mLow) ||
+        aliases.some((a) => String(a).toLowerCase().includes(mLow))
+      );
+    });
+    const termIds = new Set(matchedTerms.map((t) => String(t.id || '')));
+    return [
+      {
+        mention,
+        terms: matchedTerms,
+        mappings: snap.mappings.filter((m) => termIds.has(String(m.term_id || ''))),
+        relations: snap.relations.filter(
+          (r) => termIds.has(String(r.source || '')) || termIds.has(String(r.target || ''))
+        ),
+        constraints: snap.constraints.filter((c) => termIds.has(String(c.target || ''))),
+      },
+    ];
+  });
+  return {
+    version: snap.version,
+    context: params.context || '',
+    resolved,
+    hidden_items_for_caller: snap.hidden_items_for_caller,
+    source: 'local_workspace',
+  };
+}
+
+export function listLocalProposals(): EvoProposal[] {
+  const pDir = path.join(resolveWorkspaceDir(), 'evolution_proposals');
+  if (!fs.existsSync(pDir)) return [];
+  const files = fs
+    .readdirSync(pDir)
+    .filter((f) => f.endsWith('.json'))
+    .sort()
+    .reverse();
+  const out: EvoProposal[] = [];
+  for (const f of files) {
+    try {
+      out.push(JSON.parse(fs.readFileSync(path.join(pDir, f), 'utf-8')) as EvoProposal);
+    } catch {
+      // skip corrupt file
+    }
+  }
+  return out;
+}
+
+export function stageLocalProposal(
+  user: ServerUserRecord,
+  body: {
+    family: string;
+    operation: string;
+    record: Record<string, unknown>;
+    reason?: string;
+  }
+): EvoProposal {
+  if (!['terms', 'mappings', 'relations', 'constraints'].includes(body.family)) {
+    throw new Error(`不支持的本体类型: ${body.family}`);
+  }
+  if (!['upsert', 'delete'].includes(body.operation)) {
+    throw new Error(`不支持的操作类型: ${body.operation}`);
+  }
+  if (!body.record || !String(body.record.id || '').trim()) {
+    throw new Error('record.id 不能为空');
+  }
+
+  const wsDir = resolveWorkspaceDir();
+  const pDir = path.join(wsDir, 'evolution_proposals');
+  fs.mkdirSync(pDir, { recursive: true });
+  const id = crypto.randomUUID();
+  const proposal: EvoProposal = {
+    id,
+    status: 'pending',
+    base_version: getActiveVersion(wsDir),
+    family: body.family as Exclude<EvoFamily, 'evidence'>,
+    operation: body.operation as 'upsert' | 'delete',
+    record: body.record,
+    reason: String(body.reason || '').slice(0, 400),
+    proposed_by: user.delegationUid,
+    created_at: new Date().toISOString(),
+  };
+  fs.writeFileSync(path.join(pDir, `${id}.json`), JSON.stringify(proposal, null, 2), 'utf-8');
+  return proposal;
+}
+
+export function publishLocalProposal(proposalId: string, adminUid: string): EvoProposal {
+  if (!SAFE_VERSION_RE.test(proposalId)) {
+    throw new Error('非法的 proposalId');
+  }
+  const wsDir = resolveWorkspaceDir();
+  const pDir = path.resolve(wsDir, 'evolution_proposals');
+  const pFile = path.resolve(pDir, `${proposalId}.json`);
+  if (!pFile.startsWith(pDir + path.sep) || !fs.existsSync(pFile)) {
+    const err = new Error(`提案 ${proposalId} 不存在`) as Error & { status?: number };
+    err.status = 404;
+    throw err;
+  }
+
+  const proposal = JSON.parse(fs.readFileSync(pFile, 'utf-8')) as EvoProposal;
+  if (proposal.status !== 'pending') {
+    throw new Error(`该提案已处于 ${proposal.status} 状态`);
+  }
+
+  const { version: curVer, records } = loadRawRecords(wsDir);
+  const recId = String(proposal.record.id || '');
+  const list = records[proposal.family].filter((item) => String(item.id || '') !== recId);
+  if (proposal.operation === 'upsert') {
+    list.push(proposal.record);
+  }
+  records[proposal.family] = list;
+
+  const nextVer = bumpVersion(curVer);
+  const nextDir = path.join(wsDir, 'versions', nextVer);
+  fs.mkdirSync(nextDir, { recursive: true });
+  (Object.keys(VERSION_FILES) as EvoFamily[]).forEach((fam) => {
+    fs.writeFileSync(
+      path.join(nextDir, VERSION_FILES[fam]),
+      JSON.stringify(records[fam], null, 2),
+      'utf-8'
+    );
+  });
+  fs.writeFileSync(
+    path.join(wsDir, 'active.json'),
+    JSON.stringify({ active_version: nextVer }, null, 2),
+    'utf-8'
+  );
+
+  proposal.status = 'published';
+  proposal.published_version = nextVer;
+  proposal.published_by = adminUid;
+  proposal.published_at = new Date().toISOString();
+  fs.writeFileSync(pFile, JSON.stringify(proposal, null, 2), 'utf-8');
+  return proposal;
+}
+
+export function rejectLocalProposal(proposalId: string, adminUid: string): EvoProposal {
+  if (!SAFE_VERSION_RE.test(proposalId)) {
+    throw new Error('非法的 proposalId');
+  }
+  const wsDir = resolveWorkspaceDir();
+  const pDir = path.resolve(wsDir, 'evolution_proposals');
+  const pFile = path.resolve(pDir, `${proposalId}.json`);
+  if (!pFile.startsWith(pDir + path.sep) || !fs.existsSync(pFile)) {
+    const err = new Error(`提案 ${proposalId} 不存在`) as Error & { status?: number };
+    err.status = 404;
+    throw err;
+  }
+
+  const proposal = JSON.parse(fs.readFileSync(pFile, 'utf-8')) as EvoProposal;
+  if (proposal.status !== 'pending') {
+    throw new Error(`该提案已处于 ${proposal.status} 状态`);
+  }
+  proposal.status = 'rejected';
+  proposal.rejected_by = adminUid;
+  proposal.rejected_at = new Date().toISOString();
+  fs.writeFileSync(pFile, JSON.stringify(proposal, null, 2), 'utf-8');
+  return proposal;
+}

@@ -1,0 +1,1208 @@
+import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Check,
+  GitBranch,
+  Link2,
+  Plus,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import {
+  api,
+  type EvoConstraint,
+  type EvoMapping,
+  type EvoProposal,
+  type EvoRelation,
+  type EvoResolveResponse,
+  type EvoTerm,
+  type EvoWorkspaceSnapshot,
+} from '../lib/api';
+import type { AutoOntologyRole } from '../types/governance';
+
+interface OntologyViewProps {
+  currentUserRole: AutoOntologyRole;
+  onNavigatePolicies: () => void;
+}
+
+type OntologyTab = 'terms' | 'mappings' | 'relations' | 'evidence' | 'proposals';
+type ProposalFamily = 'terms' | 'mappings' | 'relations' | 'constraints';
+
+const FAMILY_LABELS: Record<ProposalFamily, string> = {
+  terms: '业务术语',
+  mappings: '物理映射',
+  relations: '实体关系',
+  constraints: '安全约束',
+};
+
+const STATUS_LABELS: Record<EvoProposal['status'], string> = {
+  pending: '待审核',
+  published: '已发布',
+  rejected: '已驳回',
+};
+
+export function OntologyView({
+  currentUserRole,
+  onNavigatePolicies,
+}: OntologyViewProps) {
+  const isAdmin = currentUserRole === 'admin';
+
+  const [snapshot, setSnapshot] = useState<EvoWorkspaceSnapshot | null>(null);
+  const [selectedVersion, setSelectedVersion] = useState<string>('');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [activeTab, setActiveTab] = useState<OntologyTab>('terms');
+  const [searchQuery, setSearchQuery] = useState('');
+
+  // Concept resolver state
+  const [resolveInput, setResolveInput] = useState('');
+  const [resolving, setResolving] = useState(false);
+  const [resolveResult, setResolveResult] = useState<EvoResolveResponse | null>(null);
+  const [resolveError, setResolveError] = useState<string | null>(null);
+
+  // Evolution proposals state
+  const [proposals, setProposals] = useState<EvoProposal[]>([]);
+  const [proposalsError, setProposalsError] = useState<string | null>(null);
+  const [proposalOpen, setProposalOpen] = useState(false);
+  const [proposalFamily, setProposalFamily] = useState<ProposalFamily>('terms');
+  const [proposalOp, setProposalOp] = useState<'upsert' | 'delete'>('upsert');
+  const [proposalId, setProposalId] = useState('');
+  const [proposalName, setProposalName] = useState('');
+  const [proposalDef, setProposalDef] = useState('');
+  const [proposalScope, setProposalScope] = useState('sales');
+  const [proposalAliases, setProposalAliases] = useState('');
+  const [proposalTermId, setProposalTermId] = useState('');
+  const [proposalTable, setProposalTable] = useState('dw_sales.dws_order_summary');
+  const [proposalColumn, setProposalColumn] = useState('');
+  const [proposalAgg, setProposalAgg] = useState('');
+  const [proposalSource, setProposalSource] = useState('');
+  const [proposalTarget, setProposalTarget] = useState('');
+  const [proposalRelType, setProposalRelType] = useState('belongs_to');
+  const [proposalReason, setProposalReason] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [actionMessage, setActionMessage] = useState<string | null>(null);
+
+  const loadWorkspace = useCallback(
+    async (version?: string) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const snap = await api.getEvoWorkspace(version || undefined);
+        setSnapshot(snap);
+        if (!version) {
+          setSelectedVersion(snap.version);
+        }
+      } catch (err) {
+        setError((err as Error).message || '无法加载 EvoOntology 本体工作区。');
+      } finally {
+        setLoading(false);
+      }
+    },
+    []
+  );
+
+  const loadProposals = useCallback(async () => {
+    if (!isAdmin) return;
+    setProposalsError(null);
+    try {
+      const res = await api.listEvoProposals();
+      setProposals(res.data || []);
+    } catch (err) {
+      setProposalsError((err as Error).message || '无法读取演进提案列表。');
+    }
+  }, [isAdmin]);
+
+  useEffect(() => {
+    void loadWorkspace();
+    if (isAdmin) {
+      void loadProposals();
+    }
+  }, [isAdmin, loadProposals, loadWorkspace]);
+
+  const handleVersionChange = (nextVersion: string) => {
+    setSelectedVersion(nextVersion);
+    setResolveResult(null);
+    void loadWorkspace(nextVersion);
+  };
+
+  const handleResolve = async (e: FormEvent) => {
+    e.preventDefault();
+    const mentions = resolveInput
+      .split(/[,，\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (mentions.length === 0) return;
+
+    setResolving(true);
+    setResolveError(null);
+    try {
+      const res = await api.resolveEvo(
+        mentions,
+        'ontology_studio_test',
+        selectedVersion || undefined
+      );
+      setResolveResult(res);
+    } catch (err) {
+      setResolveError((err as Error).message || '语义解析失败。');
+    } finally {
+      setResolving(false);
+    }
+  };
+
+  const handleStageProposal = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmedId = proposalId.trim();
+    if (!trimmedId) {
+      setActionMessage('请填写条目 ID。');
+      return;
+    }
+
+    let record: Record<string, unknown> = { id: trimmedId };
+    if (proposalOp === 'upsert') {
+      if (proposalFamily === 'terms') {
+        record = {
+          id: trimmedId,
+          name: proposalName.trim() || trimmedId,
+          type: 'metric',
+          definition: proposalDef.trim(),
+          scope: proposalScope.trim() || 'general',
+          aliases: proposalAliases
+            .split(/[,，]/)
+            .map((a) => a.trim())
+            .filter(Boolean),
+          lifecycle: { state: 'active' },
+        };
+      } else if (proposalFamily === 'mappings') {
+        record = {
+          id: trimmedId,
+          term_id: proposalTermId.trim(),
+          database_source: 'dataphin',
+          table: proposalTable.trim(),
+          column: proposalColumn.trim(),
+          aggregation_semantics: proposalAgg.trim() || undefined,
+          validation: { confidence: 'medium', evidence: [] },
+          lifecycle: { state: 'active' },
+        };
+      } else if (proposalFamily === 'relations') {
+        record = {
+          id: trimmedId,
+          source: proposalSource.trim(),
+          relation_type: proposalRelType.trim() || 'related_to',
+          target: proposalTarget.trim(),
+          connection_condition: proposalDef.trim(),
+          lifecycle: { state: 'active' },
+        };
+      } else {
+        record = {
+          id: trimmedId,
+          target: proposalTarget.trim(),
+          constraint_type: 'security',
+          severity: 'warn',
+          scope: 'sql_generation',
+          trigger_keywords: proposalAliases
+            .split(/[,，]/)
+            .map((a) => a.trim())
+            .filter(Boolean),
+          description: proposalDef.trim(),
+          lifecycle: { state: 'active' },
+        };
+      }
+    }
+
+    setSubmitting(true);
+    setActionMessage(null);
+    try {
+      await api.proposeEvoChange({
+        family: proposalFamily,
+        operation: proposalOp,
+        record,
+        reason: proposalReason.trim() || '控制台提交本体演进提案',
+      });
+      setActionMessage(
+        isAdmin
+          ? '提案已进入待审核队列，点击“发布为新版本”即可生效。'
+          : '提案已提交至待审核队列，需管理员审批后发布为新版本。'
+      );
+      setProposalOpen(false);
+      setProposalId('');
+      setProposalName('');
+      setProposalDef('');
+      setProposalAliases('');
+      setProposalColumn('');
+      setProposalAgg('');
+      setProposalReason('');
+      if (isAdmin) {
+        await loadProposals();
+      }
+      setActiveTab('proposals');
+    } catch (err) {
+      setActionMessage((err as Error).message || '提交提案失败。');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handlePublish = async (id: string) => {
+    setActionMessage(null);
+    try {
+      const res = await api.publishEvoProposal(id);
+      const nextVer = res.data.published_version;
+      setActionMessage(`已发布新本体版本 ${nextVer || ''}。`);
+      await Promise.all([loadWorkspace(), loadProposals()]);
+      if (nextVer) setSelectedVersion(nextVer);
+    } catch (err) {
+      setActionMessage((err as Error).message || '发布提案失败。');
+    }
+  };
+
+  const handleReject = async (id: string) => {
+    setActionMessage(null);
+    try {
+      await api.rejectEvoProposal(id);
+      setActionMessage('提案已驳回，当前生效版本未受影响。');
+      await loadProposals();
+    } catch (err) {
+      setActionMessage((err as Error).message || '驳回提案失败。');
+    }
+  };
+
+  const termMap = useMemo(() => {
+    const map = new Map<string, EvoTerm>();
+    for (const t of snapshot?.terms || []) map.set(t.id, t);
+    return map;
+  }, [snapshot]);
+
+  const mappingsByTerm = useMemo(() => {
+    const map = new Map<string, EvoMapping[]>();
+    for (const m of snapshot?.mappings || []) {
+      const key = m.term_id || '';
+      if (!key) continue;
+      const list = map.get(key) || [];
+      list.push(m);
+      map.set(key, list);
+    }
+    return map;
+  }, [snapshot]);
+
+  const q = searchQuery.trim().toLowerCase();
+
+  const filteredTerms = useMemo(() => {
+    const list = snapshot?.terms || [];
+    if (!q) return list;
+    return list.filter((t) =>
+      JSON.stringify(t).toLowerCase().includes(q)
+    );
+  }, [snapshot, q]);
+
+  const filteredMappings = useMemo(() => {
+    const list = snapshot?.mappings || [];
+    if (!q) return list;
+    return list.filter((m) =>
+      JSON.stringify(m).toLowerCase().includes(q)
+    );
+  }, [snapshot, q]);
+
+  const filteredRelations = useMemo<EvoRelation[]>(() => {
+    const list = snapshot?.relations || [];
+    if (!q) return list;
+    return list.filter((r) => JSON.stringify(r).toLowerCase().includes(q));
+  }, [snapshot, q]);
+
+  const filteredConstraints = useMemo<EvoConstraint[]>(() => {
+    const list = snapshot?.constraints || [];
+    if (!q) return list;
+    return list.filter((c) => JSON.stringify(c).toLowerCase().includes(q));
+  }, [snapshot, q]);
+
+  const filteredEvidence = useMemo(() => {
+    const list = snapshot?.evidence || [];
+    if (!q) return list;
+    return list.filter((ev) => JSON.stringify(ev).toLowerCase().includes(q));
+  }, [snapshot, q]);
+
+  const pendingCount = proposals.filter((p) => p.status === 'pending').length;
+
+  return (
+    <div className="space-y-8">
+      {/* Header & Summary */}
+      <section className="space-y-5">
+        <div className="flex flex-col md:flex-row md:items-end md:justify-between gap-4">
+          <div className="space-y-1.5">
+            <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900">
+              EvoOntology 本体中心
+            </h1>
+            <p className="text-sm text-slate-600 max-w-2xl">
+              查看当前用户权限视图下的业务术语、物理字段映射、实体关系、安全约束与验证证据，并通过版本演进提案受控发布新版本。
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {snapshot && snapshot.available_versions.length > 0 && (
+              <label className="inline-flex items-center gap-2 text-xs text-slate-600">
+                <span>版本</span>
+                <select
+                  value={selectedVersion || snapshot.version}
+                  onChange={(e) => handleVersionChange(e.target.value)}
+                  className="h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                >
+                  {snapshot.available_versions.map((ver) => (
+                    <option key={ver} value={ver}>
+                      {ver}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                void loadWorkspace(selectedVersion || undefined);
+                if (isAdmin) void loadProposals();
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              刷新
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setProposalOpen((prev) => !prev);
+                setActionMessage(null);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              提交演进提案
+            </button>
+          </div>
+        </div>
+
+        {/* Clean Unboxed KPI Strip */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-y-4 gap-x-6 py-4 border-y border-slate-200">
+          <div>
+            <p className="text-xs text-slate-500">当前生效版本</p>
+            <p className="mt-1 font-mono text-lg font-semibold text-slate-900 tabular-nums">
+              {snapshot?.version || '—'}
+            </p>
+          </div>
+          <div>
+            <p className="text-xs text-slate-500">可见业务术语</p>
+            <p className="mt-1 font-mono text-lg font-semibold text-slate-900 tabular-nums">
+              {snapshot?.counts.terms ?? '—'}
+            </p>
+          </div>
+          <div>
+            <p className="text-xs text-slate-500">物理字段映射</p>
+            <p className="mt-1 font-mono text-lg font-semibold text-slate-900 tabular-nums">
+              {snapshot?.counts.mappings ?? '—'}
+            </p>
+          </div>
+          <div>
+            <p className="text-xs text-slate-500">关系 / 约束</p>
+            <p className="mt-1 font-mono text-lg font-semibold text-slate-900 tabular-nums">
+              {snapshot
+                ? `${snapshot.counts.relations} / ${snapshot.counts.constraints}`
+                : '—'}
+            </p>
+          </div>
+          <div>
+            <p className="text-xs text-slate-500">权限隐藏项</p>
+            <p className="mt-1 font-mono text-lg font-semibold text-slate-900 tabular-nums">
+              {snapshot?.hidden_items_for_caller ?? '—'}
+            </p>
+          </div>
+          <div>
+            <p className="text-xs text-slate-500">数据来源</p>
+            <p className="mt-1 text-sm font-medium text-slate-900">
+              {snapshot?.source === 'evo_gateway'
+                ? 'EvoOntology 网关'
+                : snapshot?.source === 'local_workspace'
+                ? '本地工作区 JSON'
+                : '加载中'}
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Inline Proposal Composer */}
+      {proposalOpen && (
+        <form
+          onSubmit={handleStageProposal}
+          className="bg-white border border-slate-200 rounded-xl p-6 space-y-5"
+        >
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                提交本体演进提案（受控变更）
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                提案不会直接篡改当前线上版本，须由管理员审批发布后生成新版本快照。
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setProposalOpen(false)}
+              className="p-1.5 text-slate-400 hover:text-slate-700 rounded-md cursor-pointer"
+              aria-label="关闭表单"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <label className="space-y-1">
+              <span className="text-xs font-medium text-slate-700">条目类型</span>
+              <select
+                value={proposalFamily}
+                onChange={(e) => setProposalFamily(e.target.value as ProposalFamily)}
+                className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg"
+              >
+                <option value="terms">业务术语 (terms)</option>
+                <option value="mappings">物理映射 (mappings)</option>
+                <option value="relations">实体关系 (relations)</option>
+                <option value="constraints">安全约束 (constraints)</option>
+              </select>
+            </label>
+            <label className="space-y-1">
+              <span className="text-xs font-medium text-slate-700">操作</span>
+              <select
+                value={proposalOp}
+                onChange={(e) => setProposalOp(e.target.value as 'upsert' | 'delete')}
+                className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg"
+              >
+                <option value="upsert">新增或更新</option>
+                <option value="delete">删除</option>
+              </select>
+            </label>
+            <label className="space-y-1">
+              <span className="text-xs font-medium text-slate-700">条目 ID</span>
+              <input
+                required
+                value={proposalId}
+                onChange={(e) => setProposalId(e.target.value)}
+                placeholder={
+                  proposalFamily === 'terms'
+                    ? 'term_refund_rate'
+                    : proposalFamily === 'mappings'
+                    ? 'map_refund_rate'
+                    : proposalFamily === 'relations'
+                    ? 'rel_order_refund'
+                    : 'cst_refund_mask'
+                }
+                className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+              />
+            </label>
+          </div>
+
+          {proposalOp === 'upsert' && proposalFamily === 'terms' && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">术语名称</span>
+                <input
+                  required
+                  value={proposalName}
+                  onChange={(e) => setProposalName(e.target.value)}
+                  placeholder="例如：订单退款率"
+                  className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">业务域 (scope)</span>
+                <input
+                  value={proposalScope}
+                  onChange={(e) => setProposalScope(e.target.value)}
+                  placeholder="sales"
+                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+              <label className="space-y-1 md:col-span-2">
+                <span className="text-xs font-medium text-slate-700">口径定义</span>
+                <input
+                  required
+                  value={proposalDef}
+                  onChange={(e) => setProposalDef(e.target.value)}
+                  placeholder="退款订单金额占有效成交额的比例"
+                  className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+              <label className="space-y-1 md:col-span-2">
+                <span className="text-xs font-medium text-slate-700">
+                  别名（英文逗号分隔）
+                </span>
+                <input
+                  value={proposalAliases}
+                  onChange={(e) => setProposalAliases(e.target.value)}
+                  placeholder="refund_rate, 退款率"
+                  className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+            </div>
+          )}
+
+          {proposalOp === 'upsert' && proposalFamily === 'mappings' && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">关联术语 ID</span>
+                <input
+                  required
+                  value={proposalTermId}
+                  onChange={(e) => setProposalTermId(e.target.value)}
+                  placeholder="term_order_gmv"
+                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">物理表名</span>
+                <input
+                  required
+                  value={proposalTable}
+                  onChange={(e) => setProposalTable(e.target.value)}
+                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">字段名</span>
+                <input
+                  required
+                  value={proposalColumn}
+                  onChange={(e) => setProposalColumn(e.target.value)}
+                  placeholder="gmv_amount"
+                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">聚合语义</span>
+                <input
+                  value={proposalAgg}
+                  onChange={(e) => setProposalAgg(e.target.value)}
+                  placeholder="SUM(gmv_amount)"
+                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+            </div>
+          )}
+
+          {proposalOp === 'upsert' && proposalFamily === 'relations' && (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">源术语 ID</span>
+                <input
+                  required
+                  value={proposalSource}
+                  onChange={(e) => setProposalSource(e.target.value)}
+                  placeholder="term_order_gmv"
+                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">关系类型</span>
+                <input
+                  required
+                  value={proposalRelType}
+                  onChange={(e) => setProposalRelType(e.target.value)}
+                  placeholder="belongs_to"
+                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">目标术语 ID</span>
+                <input
+                  required
+                  value={proposalTarget}
+                  onChange={(e) => setProposalTarget(e.target.value)}
+                  placeholder="term_customer_mobile"
+                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+              <label className="space-y-1 md:col-span-3">
+                <span className="text-xs font-medium text-slate-700">关联条件说明</span>
+                <input
+                  value={proposalDef}
+                  onChange={(e) => setProposalDef(e.target.value)}
+                  placeholder="a.customer_id = b.customer_id"
+                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+            </div>
+          )}
+
+          {proposalOp === 'upsert' && proposalFamily === 'constraints' && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">目标术语 ID</span>
+                <input
+                  required
+                  value={proposalTarget}
+                  onChange={(e) => setProposalTarget(e.target.value)}
+                  placeholder="term_order_gmv"
+                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">
+                  触发关键词（逗号分隔）
+                </span>
+                <input
+                  value={proposalAliases}
+                  onChange={(e) => setProposalAliases(e.target.value)}
+                  placeholder="全部字段, SELECT *"
+                  className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+              <label className="space-y-1 md:col-span-2">
+                <span className="text-xs font-medium text-slate-700">约束描述</span>
+                <input
+                  required
+                  value={proposalDef}
+                  onChange={(e) => setProposalDef(e.target.value)}
+                  placeholder="查询必须包含日期分区条件"
+                  className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+            </div>
+          )}
+
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pt-2 border-t border-slate-100">
+            <label className="space-y-1 flex-1">
+              <span className="text-xs font-medium text-slate-700">变更原因</span>
+              <input
+                value={proposalReason}
+                onChange={(e) => setProposalReason(e.target.value)}
+                placeholder="补充业务口径说明"
+                className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg"
+              />
+            </label>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setProposalOpen(false)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+              >
+                {submitting ? '提交中…' : '提交至待审队列'}
+              </button>
+            </div>
+          </div>
+        </form>
+      )}
+
+      {actionMessage && (
+        <div className="px-4 py-3 text-xs text-slate-800 bg-slate-100 border border-slate-200 rounded-lg flex items-center justify-between gap-4">
+          <span>{actionMessage}</span>
+          <button
+            type="button"
+            onClick={() => setActionMessage(null)}
+            className="text-slate-500 hover:text-slate-800 cursor-pointer"
+            aria-label="关闭提示"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Concept Resolver Bar */}
+      <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">语义解析测试</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              输入业务词（如 <span className="font-mono">GMV, 手机号, 毛利率</span>），按当前登录账号的 RBAC 策略实时解析可见术语与物理映射。
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onNavigatePolicies}
+            className="text-xs font-medium text-slate-700 hover:text-slate-900 underline underline-offset-4 whitespace-nowrap self-start sm:self-auto cursor-pointer"
+          >
+            调整数据权限
+          </button>
+        </div>
+
+        <form onSubmit={handleResolve} className="flex flex-col sm:flex-row gap-2.5">
+          <div className="relative flex-1">
+            <Sparkles className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              value={resolveInput}
+              onChange={(e) => setResolveInput(e.target.value)}
+              placeholder="输入业务概念，多个词用逗号分隔，例如：GMV, 手机号"
+              className="w-full h-10 pl-9 pr-3 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={resolving || !resolveInput.trim()}
+            className="h-10 px-5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-50 whitespace-nowrap cursor-pointer"
+          >
+            {resolving ? '解析中…' : '解析语义'}
+          </button>
+        </form>
+
+        {resolveError && (
+          <p className="text-xs text-red-700">{resolveError}</p>
+        )}
+
+        {resolveResult && (
+          <div className="pt-3 border-t border-slate-200 space-y-3">
+            <p className="text-xs text-slate-500">
+              版本 <span className="font-mono text-slate-800">{resolveResult.version}</span>
+              <span className="mx-1.5">·</span>
+              按当前角色隐藏 <span className="font-mono tabular-nums text-slate-800">{resolveResult.hidden_items_for_caller}</span> 项
+            </p>
+            <div className="divide-y divide-slate-100">
+              {resolveResult.resolved.map((entry) => (
+                <div key={entry.mention} className="py-2.5 flex flex-col gap-1 text-xs">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono font-semibold text-slate-900">
+                      {entry.mention}
+                    </span>
+                    <span className="text-slate-400">→</span>
+                    {entry.terms.length === 0 ? (
+                      <span className="text-slate-500">
+                        无匹配结果或当前角色无权查看该概念
+                      </span>
+                    ) : (
+                      <span className="text-slate-700">
+                        {entry.terms.map((t) => `${t.name || t.id} (${t.id})`).join('、')}
+                      </span>
+                    )}
+                  </div>
+                  {entry.mappings.length > 0 && (
+                    <p className="font-mono text-[11px] text-slate-500">
+                      映射：
+                      {entry.mappings
+                        .map(
+                          (m) =>
+                            `${m.table}.${m.column}${m.masked_for_user ? ' [脱敏]' : ''}`
+                        )
+                        .join(' · ')}
+                    </p>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Main Tabbed Explorer */}
+      <section className="space-y-4">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto max-w-full">
+            {(
+              [
+                ['terms', `业务术语 (${snapshot?.counts.terms ?? 0})`],
+                ['mappings', `物理映射 (${snapshot?.counts.mappings ?? 0})`],
+                [
+                  'relations',
+                  `关系与约束 (${
+                    (snapshot?.counts.relations ?? 0) +
+                    (snapshot?.counts.constraints ?? 0)
+                  })`,
+                ],
+                ['evidence', `验证证据 (${snapshot?.counts.evidence ?? 0})`],
+                [
+                  'proposals',
+                  `版本演进${isAdmin && pendingCount > 0 ? ` (${pendingCount})` : ''}`,
+                ],
+              ] as [OntologyTab, string][]
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setActiveTab(id)}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeTab === id
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {activeTab !== 'proposals' && (
+            <div className="relative w-full md:w-72">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="筛选术语、表名或字段…"
+                className="w-full h-9 pl-8 pr-3 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+              />
+            </div>
+          )}
+        </div>
+
+        {error && (
+          <div className="bg-white border border-red-200 rounded-xl p-6 text-sm text-red-700">
+            {error}
+          </div>
+        )}
+
+        {loading && !snapshot && (
+          <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100">
+            {[1, 2, 3].map((i) => (
+              <div key={i} className="p-5 animate-pulse space-y-2">
+                <div className="h-4 w-40 bg-slate-100 rounded" />
+                <div className="h-3 w-2/3 bg-slate-100 rounded" />
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Terms Tab */}
+        {!loading && snapshot && activeTab === 'terms' && (
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            {filteredTerms.length === 0 ? (
+              <div className="p-10 text-center space-y-2">
+                <p className="text-sm font-medium text-slate-900">
+                  没有符合条件的业务术语
+                </p>
+                <p className="text-xs text-slate-500">
+                  可能是关键词无匹配，或当前角色无权访问对应的数据表。
+                </p>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-200">
+                {filteredTerms.map((term) => {
+                  const linkedMappings = mappingsByTerm.get(term.id) || [];
+                  return (
+                    <article key={term.id} className="p-5 space-y-2 hover:bg-slate-50/70 transition-colors">
+                      <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-1">
+                        <div className="flex items-baseline gap-2.5 flex-wrap">
+                          <h3 className="text-sm font-semibold text-slate-900">
+                            {term.name || term.id}
+                          </h3>
+                          <span className="font-mono text-xs text-slate-500">
+                            {term.id}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-500">
+                          {term.type || 'term'}
+                          <span className="mx-1.5">·</span>
+                          {term.scope || 'default'}
+                          <span className="mx-1.5">·</span>
+                          证据 {term.evidence_refs?.length ?? 0}
+                        </p>
+                      </div>
+                      <p className="text-xs text-slate-600 leading-relaxed">
+                        {term.definition || '暂无定义说明。'}
+                      </p>
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-x-6 gap-y-1 text-xs text-slate-500 pt-1">
+                        {term.aliases && term.aliases.length > 0 && (
+                          <span>别名：{term.aliases.join(' / ')}</span>
+                        )}
+                        {linkedMappings.length > 0 && (
+                          <span className="font-mono text-[11px] text-slate-700">
+                            映射：
+                            {linkedMappings
+                              .map(
+                                (m) =>
+                                  `${m.table}.${m.column}${m.masked_for_user ? ' [脱敏]' : ''}`
+                              )
+                              .join(' · ')}
+                          </span>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Mappings Tab */}
+        {!loading && snapshot && activeTab === 'mappings' && (
+          <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+            {filteredMappings.length === 0 ? (
+              <div className="p-10 text-center text-xs text-slate-500">
+                当前筛选或权限下没有可见的物理映射记录。
+              </div>
+            ) : (
+              <table className="w-full text-left border-collapse min-w-[760px]">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
+                    <th className="py-3 px-4">映射 ID / 关联术语</th>
+                    <th className="py-3 px-4">数据源 / 物理表.字段</th>
+                    <th className="py-3 px-4">聚合语义</th>
+                    <th className="py-3 px-4">统计粒度</th>
+                    <th className="py-3 px-4">样例 / 脱敏策略</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 text-xs">
+                  {filteredMappings.map((m) => {
+                    const term = m.term_id ? termMap.get(m.term_id) : undefined;
+                    return (
+                      <tr key={m.id} className="hover:bg-slate-50/70">
+                        <td className="py-3 px-4">
+                          <p className="font-mono font-medium text-slate-900">{m.id}</p>
+                          <p className="text-slate-500 mt-0.5">
+                            {term?.name || m.term_id || '—'}
+                          </p>
+                        </td>
+                        <td className="py-3 px-4">
+                          <p className="font-mono text-slate-900">
+                            {m.table}.{m.column}
+                          </p>
+                          <p className="text-slate-500 mt-0.5">
+                            {m.database_source || 'dataphin'}
+                            <span className="mx-1.5">·</span>
+                            置信度 {m.validation?.confidence || '—'}
+                          </p>
+                        </td>
+                        <td className="py-3 px-4 font-mono text-slate-700">
+                          {m.aggregation_semantics || '—'}
+                        </td>
+                        <td className="py-3 px-4 font-mono text-slate-600">
+                          {m.grain || '—'}
+                        </td>
+                        <td className="py-3 px-4 text-slate-600">
+                          {m.masked_for_user ? (
+                            <span className="text-amber-700 font-medium">
+                              已按策略脱敏（隐藏样例）
+                            </span>
+                          ) : m.sample_values && m.sample_values.length > 0 ? (
+                            <span className="font-mono">
+                              {m.sample_values.join(', ')}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">未公开样例值</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+
+        {/* Relations & Constraints Tab */}
+        {!loading && snapshot && activeTab === 'relations' && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center gap-2">
+                <Link2 className="w-4 h-4 text-slate-600" />
+                <h3 className="text-xs font-semibold text-slate-900">
+                  实体关系 ({filteredRelations.length})
+                </h3>
+              </div>
+              {filteredRelations.length === 0 ? (
+                <div className="p-8 text-center text-xs text-slate-500">
+                  当前权限下无可见关系记录。
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-200">
+                  {filteredRelations.map((r) => (
+                    <div key={r.id} className="p-4 space-y-1.5 text-xs">
+                      <p className="font-mono font-medium text-slate-900">
+                        {r.source} <span className="text-slate-400">──{r.relation_type}──→</span>{' '}
+                        {r.target}
+                      </p>
+                      {r.connection_condition && (
+                        <p className="font-mono text-[11px] text-slate-600">
+                          {r.connection_condition}
+                        </p>
+                      )}
+                      {r.description && (
+                        <p className="text-slate-500">{r.description}</p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center gap-2">
+                <ShieldAlert className="w-4 h-4 text-slate-600" />
+                <h3 className="text-xs font-semibold text-slate-900">
+                  安全与口径约束 ({filteredConstraints.length})
+                </h3>
+              </div>
+              {filteredConstraints.length === 0 ? (
+                <div className="p-8 text-center text-xs text-slate-500">
+                  当前权限下无可见约束记录。
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-200">
+                  {filteredConstraints.map((c) => (
+                    <div key={c.id} className="p-4 space-y-1.5 text-xs">
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span className="font-mono font-medium text-slate-900">{c.id}</span>
+                        <span className="text-slate-500">
+                          {c.severity === 'block' ? '阻断' : '告警'}
+                          <span className="mx-1.5">·</span>
+                          {c.scope || 'global'}
+                        </span>
+                      </div>
+                      <p className="text-slate-700">{c.description}</p>
+                      <p className="text-[11px] text-slate-500">
+                        目标：{c.target || '全局'}
+                        {c.trigger_keywords && c.trigger_keywords.length > 0 && (
+                          <>
+                            <span className="mx-1.5">·</span>
+                            关键词：{c.trigger_keywords.join(' / ')}
+                          </>
+                        )}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Evidence Tab */}
+        {!loading && snapshot && activeTab === 'evidence' && (
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            {filteredEvidence.length === 0 ? (
+              <div className="p-10 text-center text-xs text-slate-500">
+                当前权限下没有可见的验证证据记录。
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-200">
+                {filteredEvidence.map((ev) => (
+                  <div key={ev.id} className="p-5 space-y-2 text-xs">
+                    <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-1">
+                      <span className="font-mono font-semibold text-slate-900">
+                        {ev.id}
+                      </span>
+                      <span className="text-slate-500">
+                        {ev.source || 'catalog'}
+                        <span className="mx-1.5">·</span>
+                        {ev.validation_method || 'check'}
+                        <span className="mx-1.5">·</span>
+                        <span className="font-mono tabular-nums">
+                          {ev.timestamp ? ev.timestamp.slice(0, 10) : '—'}
+                        </span>
+                      </span>
+                    </div>
+                    <pre className="p-3 bg-slate-50 border border-slate-200 rounded-lg font-mono text-[11px] text-slate-800 overflow-x-auto">
+                      {ev.query || '—'}
+                    </pre>
+                    <p className="text-slate-600">
+                      结果预览：
+                      <span className="font-mono text-slate-900">
+                        {ev.result === '[redacted_for_policy]'
+                          ? '已按隐私策略脱敏隐藏'
+                          : ev.result || '—'}
+                      </span>
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Evolution Proposals Tab */}
+        {activeTab === 'proposals' && (
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <GitBranch className="w-4 h-4 text-slate-600" />
+                <h3 className="text-xs font-semibold text-slate-900">
+                  受控演进提案队列
+                </h3>
+              </div>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => void loadProposals()}
+                  className="text-xs text-slate-600 hover:text-slate-900 cursor-pointer"
+                >
+                  刷新队列
+                </button>
+              )}
+            </div>
+
+            {!isAdmin ? (
+              <div className="p-8 text-center space-y-2">
+                <p className="text-sm font-medium text-slate-900">
+                  当前角色为只读审核权限
+                </p>
+                <p className="text-xs text-slate-500">
+                  您可以点击右上角“提交演进提案”发起变更建议，由管理员审批并发布为新版本。
+                </p>
+              </div>
+            ) : proposalsError ? (
+              <div className="p-6 text-xs text-red-700">{proposalsError}</div>
+            ) : proposals.length === 0 ? (
+              <div className="p-10 text-center space-y-2">
+                <p className="text-sm font-medium text-slate-900">暂无演进提案</p>
+                <p className="text-xs text-slate-500">
+                  提交术语、映射、关系或约束变更后，在此处审核并一键发布新版本（如 v0 → v1）。
+                </p>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-200">
+                {proposals.map((p) => (
+                  <div key={p.id} className="p-5 space-y-3 text-xs">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="flex items-baseline gap-2 flex-wrap">
+                        <span className="font-medium text-slate-900">
+                          {FAMILY_LABELS[p.family]} ·{' '}
+                          {p.operation === 'upsert' ? '新增/更新' : '删除'}
+                        </span>
+                        <span className="font-mono text-slate-700">
+                          {String(p.record.id || '')}
+                        </span>
+                        <span className="text-slate-500">
+                          ({STATUS_LABELS[p.status]}
+                          {p.published_version ? ` → ${p.published_version}` : ''})
+                        </span>
+                      </div>
+                      {p.status === 'pending' && (
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void handleReject(p.id)}
+                            className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md cursor-pointer"
+                          >
+                            驳回
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handlePublish(p.id)}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md cursor-pointer"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            发布为新版本
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    <p className="text-slate-500">
+                      基线版本 <span className="font-mono">{p.base_version}</span>
+                      <span className="mx-1.5">·</span>
+                      提交人 <span className="font-mono">{p.proposed_by}</span>
+                      <span className="mx-1.5">·</span>
+                      {p.reason || '无说明'}
+                    </p>
+                    <pre className="p-3 bg-slate-50 border border-slate-200 rounded-lg font-mono text-[11px] text-slate-800 overflow-x-auto">
+                      {JSON.stringify(p.record, null, 2)}
+                    </pre>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

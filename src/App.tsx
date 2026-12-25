@@ -17,6 +17,7 @@ import {
   LogOut,
   PanelLeftClose,
   PanelLeftOpen,
+  Network,
 } from 'lucide-react';
 import {
   AuditLogEntry,
@@ -43,6 +44,7 @@ import { PoliciesView } from './components/PoliciesView';
 import { SimulatorView } from './components/SimulatorView';
 import { BlueprintView } from './components/BlueprintView';
 import { AuditView } from './components/AuditView';
+import { OntologyView } from './components/OntologyView';
 
 interface NavSection {
   key: string;
@@ -52,6 +54,14 @@ interface NavSection {
 }
 
 const NAV_SECTIONS: NavSection[] = [
+  {
+    key: 'ontology-center',
+    label: '本体管理',
+    subtitle: 'Ontology Studio',
+    items: [
+      { id: 'ontology', label: '本体中心', routeHint: '/ontology', icon: Network },
+    ],
+  },
   {
     key: 'content-setup',
     label: '内容配置',
@@ -83,6 +93,7 @@ const NAV_SECTIONS: NavSection[] = [
 ];
 
 const VIEW_TITLES: Record<NavView, string> = {
+  ontology: 'EvoOntology 本体中心',
   overview: '方案架构总览',
   sso: 'SSO 单点登录与 API Token 管理',
   users: '用户目录与 RBAC 角色管理',
@@ -93,6 +104,7 @@ const VIEW_TITLES: Record<NavView, string> = {
 };
 
 const VIEW_SECTION_LABELS: Record<NavView, string> = {
+  ontology: '本体管理',
   overview: '内容配置',
   simulator: '内容配置',
   blueprint: '内容配置',
@@ -107,7 +119,7 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
 
-  const [activeView, setActiveView] = useState<NavView>('overview');
+  const [activeView, setActiveView] = useState<NavView>('ontology');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
@@ -154,7 +166,7 @@ export default function App() {
     setCurrentUser(null);
     setUsers([]);
     setAuditLogs([]);
-    setActiveView('overview');
+    setActiveView('ontology');
     const s = await api.authStatus().catch(() => authStatus);
     if (s) setAuthStatus(s);
   };
@@ -282,10 +294,10 @@ export default function App() {
           {!sidebarCollapsed && (
             <button
               type="button"
-              onClick={() => handleNavigate('overview')}
+              onClick={() => handleNavigate('ontology')}
               className="text-left font-display text-sm font-bold tracking-tight text-slate-900 whitespace-nowrap truncate cursor-pointer"
             >
-              Auto-Ontology 设置
+              EvoOntology 管控台
             </button>
           )}
           <button
@@ -376,7 +388,7 @@ export default function App() {
           <aside className="relative w-64 max-w-[80vw] bg-white h-full border-r border-slate-200 flex flex-col z-10">
             <div className="h-14 px-4 flex items-center justify-between border-b border-slate-200">
               <span className="font-display text-sm font-bold text-slate-900">
-                Auto-Ontology 设置
+                EvoOntology 管控台
               </span>
               <button
                 type="button"
@@ -455,6 +467,13 @@ export default function App() {
         </header>
 
         <main className="flex-1 px-4 sm:px-6 lg:px-10 py-8 max-w-[1320px] w-full mx-auto">
+          {activeView === 'ontology' && (
+            <OntologyView
+              currentUserRole={currentUser.role}
+              onNavigatePolicies={() => handleNavigate('policies')}
+            />
+          )}
+
           {activeView === 'overview' && (
             <OverviewView
               visibleUserCount={users.length}

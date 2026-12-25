@@ -159,6 +159,22 @@ def api_manifest(request: Request) -> dict[str, Any]:
     return ontology.manifest(policy, hide_denied_columns=opts["hide_denied_columns"])
 
 
+@app.get("/api/evo/workspace")
+def api_workspace(request: Request, version: str | None = Query(default=None)) -> dict[str, Any]:
+    caller = _authenticate(request)
+    policy = policy_store.resolve_policy(caller)
+    opts = policy_store.get_options()
+    try:
+        return ontology.workspace_snapshot(
+            policy,
+            version=version,
+            hide_denied_columns=opts["hide_denied_columns"],
+            disable_sensitive_samples=opts["disable_sensitive_samples"],
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/evo/browse")
 def api_browse(request: Request, body: BrowseBody) -> dict[str, Any]:
     caller = _authenticate(request)
@@ -250,6 +266,19 @@ def api_publish(request: Request, proposal_id: str) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"data": published}
+
+
+@app.post("/api/evo/evolution/reject/{proposal_id}")
+def api_reject(request: Request, proposal_id: str) -> dict[str, Any]:
+    caller = _authenticate(request)
+    _require_admin(caller)
+    try:
+        rejected = ontology.reject_proposal(proposal_id, admin_uid=caller.delegation_uid)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"data": rejected}
 
 
 @app.get("/api/evo/audit")

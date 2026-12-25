@@ -269,4 +269,143 @@ export const api = {
 
   listAudit: () => requestJson<{ logs: AuditLogEntry[] }>('/api/audit'),
   clearAudit: () => requestJson<{ ok: boolean }>('/api/audit', { method: 'DELETE' }),
+
+  getEvoWorkspace: (version?: string) =>
+    requestJson<EvoWorkspaceSnapshot>(
+      version
+        ? `/api/evo/workspace?version=${encodeURIComponent(version)}`
+        : '/api/evo/workspace'
+    ),
+  resolveEvo: (mentions: string[], context = '', version?: string) =>
+    requestJson<EvoResolveResponse>('/api/evo/resolve', {
+      method: 'POST',
+      body: JSON.stringify({ mentions, context, version }),
+    }),
+  listEvoProposals: () =>
+    requestJson<{ data: EvoProposal[] }>('/api/evo/evolution/proposals'),
+  proposeEvoChange: (payload: {
+    family: 'terms' | 'mappings' | 'relations' | 'constraints';
+    operation: 'upsert' | 'delete';
+    record: Record<string, unknown>;
+    reason: string;
+  }) =>
+    requestJson<{ data: EvoProposal }>('/api/evo/evolution/propose', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  publishEvoProposal: (proposalId: string) =>
+    requestJson<{ data: EvoProposal }>(
+      `/api/evo/evolution/publish/${encodeURIComponent(proposalId)}`,
+      { method: 'POST' }
+    ),
+  rejectEvoProposal: (proposalId: string) =>
+    requestJson<{ data: EvoProposal }>(
+      `/api/evo/evolution/reject/${encodeURIComponent(proposalId)}`,
+      { method: 'POST' }
+    ),
 };
+
+export interface EvoTerm {
+  id: string;
+  name?: string;
+  type?: string;
+  definition?: string;
+  scope?: string;
+  aliases?: string[];
+  evidence_refs?: string[];
+  lifecycle?: { state?: string };
+}
+
+export interface EvoMapping {
+  id: string;
+  term_id?: string;
+  database_source?: string;
+  table?: string;
+  column?: string;
+  aggregation_semantics?: string;
+  grain?: string;
+  sample_values?: string[];
+  masked_for_user?: boolean;
+  validation?: { confidence?: string; evidence?: string[] };
+  lifecycle?: { state?: string };
+}
+
+export interface EvoRelation {
+  id: string;
+  source?: string;
+  relation_type?: string;
+  target?: string;
+  connection_condition?: string;
+  description?: string;
+  evidence_refs?: string[];
+}
+
+export interface EvoConstraint {
+  id: string;
+  target?: string;
+  constraint_type?: string;
+  trigger_keywords?: string[];
+  severity?: string;
+  scope?: string;
+  description?: string;
+  evidence_refs?: string[];
+}
+
+export interface EvoEvidence {
+  id: string;
+  source?: string;
+  query?: string;
+  result?: string;
+  validation_method?: string;
+  timestamp?: string;
+}
+
+export interface EvoWorkspaceSnapshot {
+  version: string;
+  available_versions: string[];
+  terms: EvoTerm[];
+  mappings: EvoMapping[];
+  relations: EvoRelation[];
+  constraints: EvoConstraint[];
+  evidence: EvoEvidence[];
+  counts: {
+    terms: number;
+    mappings: number;
+    relations: number;
+    constraints: number;
+    evidence: number;
+  };
+  hidden_items_for_caller: number;
+  source: 'local_workspace' | 'evo_gateway';
+}
+
+export interface EvoResolveResponse {
+  version: string;
+  context: string;
+  resolved: {
+    mention: string;
+    terms: EvoTerm[];
+    mappings: EvoMapping[];
+    relations: EvoRelation[];
+    constraints: EvoConstraint[];
+  }[];
+  hidden_items_for_caller: number;
+  source?: 'local_workspace' | 'evo_gateway';
+}
+
+export interface EvoProposal {
+  id: string;
+  status: 'pending' | 'published' | 'rejected';
+  base_version: string;
+  family: 'terms' | 'mappings' | 'relations' | 'constraints';
+  operation: 'upsert' | 'delete';
+  record: Record<string, unknown>;
+  reason: string;
+  proposed_by: string;
+  created_at: string;
+  published_version?: string;
+  published_by?: string;
+  published_at?: string;
+  rejected_by?: string;
+  rejected_at?: string;
+}

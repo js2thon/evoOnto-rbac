@@ -187,14 +187,50 @@ class GuardedEvoOntology:
             hidden_count,
         )
 
+    def list_versions(self) -> list[str]:
+        vroot = self.workspace / "versions"
+        if not vroot.is_dir():
+            return []
+        vers = [d.name for d in vroot.iterdir() if d.is_dir() and _SAFE_VERSION_RE.match(d.name)]
+        def _sort_key(v: str) -> tuple[int, int, str]:
+            m = re.match(r"^v(\d+)$", v)
+            return (0, -int(m.group(1)), v) if m else (1, 0, v)
+        return sorted(vers, key=_sort_key)
+
+    def workspace_snapshot(
+        self,
+        policy: UserDataPolicy,
+        *,
+        version: str | None = None,
+        hide_denied_columns: bool = True,
+        disable_sensitive_samples: bool = True,
+    ) -> dict[str, Any]:
+        ver, raw = self.load_records(version)
+        filtered, hidden = self._filter_records(
+            raw,
+            policy,
+            hide_denied_columns=hide_denied_columns,
+            disable_sensitive_samples=disable_sensitive_samples,
+        )
+        return {
+            "version": ver,
+            "available_versions": self.list_versions(),
+            **filtered,
+            "counts": {k: len(v) for k, v in filtered.items()},
+            "hidden_items_for_caller": hidden,
+            "source": "evo_gateway",
+        }
+
     def manifest(self, policy: UserDataPolicy, *, hide_denied_columns: bool = True) -> dict[str, Any]:
         ver, raw = self.load_records()
         filtered, hidden = self._filter_records(raw, policy, hide_denied_columns=hide_denied_columns)
         return {
             "version": ver,
+            "available_versions": self.list_versions(),
             "counts": {k: len(v) for k, v in filtered.items()},
             "hidden_items_for_caller": hidden,
             "tools": ["browse_semantics", "resolve_semantics", "execute_sql", "get_my_permissions"],
+            "source": "evo_gateway",
         }
 
     def browse_semantics(
@@ -396,6 +432,24 @@ class GuardedEvoOntology:
             proposal["published_version"] = next_ver
             proposal["published_by"] = admin_uid
             proposal["published_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            pfile.write_text(json.dumps(proposal, ensure_ascii=False, indent=2), encoding="utf-8")
+            return proposal
+
+    def reject_proposal(self, proposal_id: str, *, admin_uid: str) -> dict[str, Any]:
+        """Admin-only gate: marks a staged proposal as rejected without touching active version."""
+        if not _SAFE_VERSION_RE.match(proposal_id):
+            raise ValueError("Invalid proposal_id")
+        pfile = (self.proposals_dir / f"{proposal_id}.json").resolve()
+        if not str(pfile).startswith(str(self.proposals_dir.resolve()) + "/") or not pfile.is_file():
+            raise FileNotFoundError(f"Proposal {proposal_id} not found")
+
+        with self._lock:
+            proposal = json.loads(pfile.read_text(encoding="utf-8"))
+            if proposal.get("status") != "pending":
+                raise ValueError(f"Proposal already {proposal.get('status')}")
+            proposal["status"] = "rejected"
+            proposal["rejected_by"] = admin_uid
+            proposal["rejected_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             pfile.write_text(json.dumps(proposal, ensure_ascii=False, indent=2), encoding="utf-8")
             return proposal
 
