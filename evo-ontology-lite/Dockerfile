@@ -75,6 +75,8 @@ COPY --from=ui-builder --chown=evorun:evorun /build/node_modules ./node_modules
 COPY --from=ui-builder --chown=evorun:evorun /build/package.json ./package.json
 COPY --from=ui-builder --chown=evorun:evorun /build/server.ts ./server.ts
 COPY --from=ui-builder --chown=evorun:evorun /build/server ./server
+COPY --from=ui-builder --chown=evorun:evorun /build/src ./src
+COPY --from=ui-builder --chown=evorun:evorun /build/tsconfig.json ./tsconfig.json
 
 RUN mkdir -p /app/data && chown -R evorun:evorun /app/data /app/workspace
 
