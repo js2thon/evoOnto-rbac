@@ -1,0 +1,495 @@
+import { useState } from 'react';
+import { Plus, RotateCcw, Eye, EyeOff, Lock, ShieldCheck } from 'lucide-react';
+import {
+  AutoOntologyRole,
+  ColumnAccess,
+  DataphinAccountType,
+  OntologyTableDef,
+  UserProfile,
+} from '../types/governance';
+import { ACCESS_LABELS, ROLE_LABELS } from '../data/seed';
+
+interface PoliciesViewProps {
+  users: UserProfile[];
+  tables: OntologyTableDef[];
+  onUpdateUser: (userId: string, updater: (prev: UserProfile) => UserProfile) => void;
+  onAddUser: (user: UserProfile) => void;
+  onResetDefaults: () => void;
+}
+
+export function PoliciesView({
+  users,
+  tables,
+  onUpdateUser,
+  onAddUser,
+  onResetDefaults,
+}: PoliciesViewProps) {
+  const [selectedUserId, setSelectedUserId] = useState<string>(users[0]?.id ?? '');
+  const [selectedTableId, setSelectedTableId] = useState<string>(tables[0]?.id ?? '');
+  const [showAddForm, setShowAddForm] = useState(false);
+
+  const [newName, setNewName] = useState('');
+  const [newTitle, setNewTitle] = useState('');
+  const [newRegion, setNewRegion] = useState('华南');
+  const [newRole, setNewRole] = useState<AutoOntologyRole>('viewer');
+  const [newAccountType, setNewAccountType] = useState<DataphinAccountType>('SOURCE_USER_ID');
+  const [newDelegationUid, setNewDelegationUid] = useState('');
+
+  const activeUser = users.find((u) => u.id === selectedUserId) ?? users[0];
+  const activeTable = tables.find((t) => t.id === selectedTableId) ?? tables[0];
+  const activePolicy = activeUser?.policies[activeTable.id];
+
+  const handleCreateUser = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newName.trim() || !newDelegationUid.trim()) return;
+
+    const id = `user_${Date.now().toString(36)}`;
+    const defaultPolicies: UserProfile['policies'] = {};
+    for (const t of tables) {
+      const cols: Record<string, ColumnAccess> = {};
+      for (const c of t.columns) {
+        cols[c.name] = c.sensitive ? 'mask' : 'allow';
+      }
+      defaultPolicies[t.id] = {
+        visible: t.id === 'dws_order_summary',
+        allowSampleValues: false,
+        rowRule: t.id === 'dws_order_summary' && newRegion.trim()
+          ? { column: 'region', operator: '=', values: [newRegion.trim()] }
+          : null,
+        columns: cols,
+      };
+    }
+
+    const created: UserProfile = {
+      id,
+      name: newName.trim(),
+      title: newTitle.trim() || '业务分析用户',
+      department: '业务部门',
+      region: newRegion.trim() || '华南',
+      email: `${id}@example.com`,
+      role: newRole,
+      accountType: newAccountType,
+      delegationUid: newDelegationUid.trim(),
+      defaultAuthMethod: 'mcp_oauth_bearer',
+      policies: defaultPolicies,
+    };
+
+    onAddUser(created);
+    setSelectedUserId(created.id);
+    setNewName('');
+    setNewTitle('');
+    setNewDelegationUid('');
+    setShowAddForm(false);
+  };
+
+  const setColumnAccess = (colName: string, access: ColumnAccess) => {
+    onUpdateUser(activeUser.id, (prev) => ({
+      ...prev,
+      policies: {
+        ...prev.policies,
+        [activeTable.id]: {
+          ...prev.policies[activeTable.id],
+          columns: {
+            ...prev.policies[activeTable.id].columns,
+            [colName]: access,
+          },
+        },
+      },
+    }));
+  };
+
+  const updateRowFilter = (value: string) => {
+    const trimmed = value.trim();
+    onUpdateUser(activeUser.id, (prev) => ({
+      ...prev,
+      policies: {
+        ...prev.policies,
+        [activeTable.id]: {
+          ...prev.policies[activeTable.id],
+          rowRule: trimmed
+            ? {
+                column: 'region',
+                operator: trimmed.includes(',') ? 'IN' : '=',
+                values: trimmed
+                  .split(',')
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+              }
+            : null,
+        },
+      },
+    }));
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-6 border-b border-slate-200">
+        <div className="space-y-1.5">
+          <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
+            身份映射与数据权限策略
+          </h1>
+          <p className="text-sm text-slate-600">
+            配置终端用户的 Dataphin 代理标识、表级可见性、样本采集策略、行级过滤条件及列级权限。修改将实时作用于 MCP 仿真器。
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowAddForm((v) => !v)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            新增用户
+          </button>
+          <button
+            type="button"
+            onClick={onResetDefaults}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <RotateCcw className="w-4 h-4" />
+            恢复默认策略
+          </button>
+        </div>
+      </div>
+
+      {/* Inline Add User Form */}
+      {showAddForm && (
+        <form
+          onSubmit={handleCreateUser}
+          className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-1 md:grid-cols-6 gap-4 items-end"
+        >
+          <div className="space-y-1">
+            <label className="block text-xs font-medium text-slate-600">姓名</label>
+            <input
+              type="text"
+              required
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder="如：陈静"
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="block text-xs font-medium text-slate-600">岗位描述</label>
+            <input
+              type="text"
+              value={newTitle}
+              onChange={(e) => setNewTitle(e.target.value)}
+              placeholder="华南销售主管"
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="block text-xs font-medium text-slate-600">account_type</label>
+            <select
+              value={newAccountType}
+              onChange={(e) => setNewAccountType(e.target.value as DataphinAccountType)}
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+            >
+              <option value="SOURCE_USER_ID">SOURCE_USER_ID</option>
+              <option value="ACCOUNT_NAME">ACCOUNT_NAME</option>
+              <option value="USER_ID">USER_ID</option>
+            </select>
+          </div>
+          <div className="space-y-1">
+            <label className="block text-xs font-medium text-slate-600">delegation_uid</label>
+            <input
+              type="text"
+              required
+              value={newDelegationUid}
+              onChange={(e) => setNewDelegationUid(e.target.value)}
+              placeholder="EMP_E2009"
+              className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="block text-xs font-medium text-slate-600">大区行权限（默认）</label>
+            <input
+              type="text"
+              value={newRegion}
+              onChange={(e) => setNewRegion(e.target.value)}
+              placeholder="华南 或 华东,华北"
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+            />
+          </div>
+          <div className="flex items-center gap-2">
+            <select
+              value={newRole}
+              onChange={(e) => setNewRole(e.target.value as AutoOntologyRole)}
+              className="flex-1 px-2.5 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+            >
+              <option value="viewer">只读</option>
+              <option value="editor">编辑</option>
+              <option value="admin">管理</option>
+            </select>
+            <button
+              type="submit"
+              className="px-4 py-2 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer whitespace-nowrap"
+            >
+              添加
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Main Split Workspace */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left: User Directory */}
+        <div className="lg:col-span-4 bg-white border border-slate-200 rounded-xl divide-y divide-slate-200">
+          <div className="px-4 py-3 bg-slate-50 rounded-t-xl">
+            <h2 className="text-xs font-semibold text-slate-600">用户身份目录</h2>
+          </div>
+          {users.map((u) => {
+            const isSelected = u.id === activeUser.id;
+            const visibleCount = tables.filter((t) => u.policies[t.id]?.visible).length;
+            return (
+              <button
+                key={u.id}
+                type="button"
+                onClick={() => setSelectedUserId(u.id)}
+                className={`w-full text-left px-4 py-3.5 transition-colors cursor-pointer ${
+                  isSelected ? 'bg-blue-50/70' : 'hover:bg-slate-50'
+                }`}
+              >
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="text-sm font-semibold text-slate-900">{u.name}</span>
+                  <span className="text-xs text-slate-500">{ROLE_LABELS[u.role]}</span>
+                </div>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  {u.title} · {u.region}
+                </p>
+                <div className="mt-2 flex items-center justify-between text-[11px] font-mono text-slate-500">
+                  <span className="truncate">{u.accountType}={u.delegationUid}</span>
+                  <span className="shrink-0 tabular-nums">可见 {visibleCount}/{tables.length} 表</span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Right: Identity Mapping + Table/Column Matrix */}
+        <div className="lg:col-span-8 space-y-6">
+          {/* Active User Dataphin Proxy Mapping */}
+          <div className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="space-y-1">
+              <label className="block text-xs text-slate-500">Auto-Ontology 平台角色</label>
+              <select
+                value={activeUser.role}
+                onChange={(e) =>
+                  onUpdateUser(activeUser.id, (prev) => ({
+                    ...prev,
+                    role: e.target.value as AutoOntologyRole,
+                  }))
+                }
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+              >
+                <option value="viewer">只读访客（viewer）</option>
+                <option value="editor">建模编辑（editor）</option>
+                <option value="admin">管理员（admin）</option>
+              </select>
+            </div>
+            <div className="space-y-1">
+              <label className="block text-xs text-slate-500">Dataphin account_type</label>
+              <select
+                value={activeUser.accountType}
+                onChange={(e) =>
+                  onUpdateUser(activeUser.id, (prev) => ({
+                    ...prev,
+                    accountType: e.target.value as DataphinAccountType,
+                  }))
+                }
+                className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+              >
+                <option value="SOURCE_USER_ID">SOURCE_USER_ID</option>
+                <option value="ACCOUNT_NAME">ACCOUNT_NAME</option>
+                <option value="USER_ID">USER_ID</option>
+              </select>
+            </div>
+            <div className="space-y-1">
+              <label className="block text-xs text-slate-500">delegation_uid 映射值</label>
+              <input
+                type="text"
+                value={activeUser.delegationUid}
+                onChange={(e) =>
+                  onUpdateUser(activeUser.id, (prev) => ({
+                    ...prev,
+                    delegationUid: e.target.value,
+                  }))
+                }
+                className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+            </div>
+          </div>
+
+          {/* Table Selector Tabs */}
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="flex items-center gap-1 p-2 bg-slate-50 border-b border-slate-200 overflow-x-auto">
+              {tables.map((t) => {
+                const isSelected = t.id === activeTable.id;
+                const isVisible = Boolean(activeUser.policies[t.id]?.visible);
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setSelectedTableId(t.id)}
+                    className={`flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'bg-white text-slate-900 shadow-xs border border-slate-200'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {isVisible ? (
+                      <Eye className="w-3.5 h-3.5 text-emerald-700" />
+                    ) : (
+                      <EyeOff className="w-3.5 h-3.5 text-slate-400" />
+                    )}
+                    <span>{t.displayName}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Table-Level Controls */}
+            {activePolicy && (
+              <div className="p-5 border-b border-slate-200 grid grid-cols-1 md:grid-cols-3 gap-5 items-center">
+                <div className="space-y-1">
+                  <p className="font-mono text-xs text-slate-500">{activeTable.fullName}</p>
+                  <p className="text-sm text-slate-700">{activeTable.description}</p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-5">
+                  <label className="inline-flex items-center gap-2 text-sm text-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={activePolicy.visible}
+                      onChange={(e) =>
+                        onUpdateUser(activeUser.id, (prev) => ({
+                          ...prev,
+                          policies: {
+                            ...prev.policies,
+                            [activeTable.id]: {
+                              ...prev.policies[activeTable.id],
+                              visible: e.target.checked,
+                            },
+                          },
+                        }))
+                      }
+                      className="w-4 h-4 accent-blue-700 rounded"
+                    />
+                    本体召回可见
+                  </label>
+                  <label className="inline-flex items-center gap-2 text-sm text-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={activePolicy.allowSampleValues}
+                      onChange={(e) =>
+                        onUpdateUser(activeUser.id, (prev) => ({
+                          ...prev,
+                          policies: {
+                            ...prev.policies,
+                            [activeTable.id]: {
+                              ...prev.policies[activeTable.id],
+                              allowSampleValues: e.target.checked,
+                            },
+                          },
+                        }))
+                      }
+                      className="w-4 h-4 accent-blue-700 rounded"
+                    />
+                    允许非敏样本
+                  </label>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-xs text-slate-500">
+                    行级过滤值（region 字段，留空表示全量）
+                  </label>
+                  <input
+                    type="text"
+                    disabled={!activeTable.columns.some((c) => c.name === 'region')}
+                    value={activePolicy.rowRule ? activePolicy.rowRule.values.join(', ') : ''}
+                    onChange={(e) => updateRowFilter(e.target.value)}
+                    placeholder={
+                      activeTable.columns.some((c) => c.name === 'region')
+                        ? '例：华东 或 华东, 华北'
+                        : '该表无 region 行权限字段'
+                    }
+                    className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-lg disabled:bg-slate-100 disabled:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Column ACL Grid */}
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse min-w-[620px]">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-600">
+                    <th className="py-2.5 px-4">字段名</th>
+                    <th className="py-2.5 px-4">业务含义 / 类型</th>
+                    <th className="py-2.5 px-4">敏感级别</th>
+                    <th className="py-2.5 px-4 text-right">列级访问策略</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 text-sm">
+                  {activeTable.columns.map((col) => {
+                    const current = activePolicy?.columns[col.name] ?? 'allow';
+                    return (
+                      <tr key={col.name} className="hover:bg-slate-50/60">
+                        <td className="py-3 px-4 font-mono text-xs text-slate-900">{col.name}</td>
+                        <td className="py-3 px-4">
+                          <span className="text-slate-900 font-medium">{col.label}</span>
+                          <span className="text-slate-400 mx-1.5">·</span>
+                          <span className="font-mono text-xs text-slate-500">{col.type}</span>
+                        </td>
+                        <td className="py-3 px-4 text-xs">
+                          {col.sensitive ? (
+                            <span className="inline-flex items-center gap-1 text-amber-800 font-medium">
+                              <Lock className="w-3.5 h-3.5" />
+                              敏感（禁样本）
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-slate-500">
+                              <ShieldCheck className="w-3.5 h-3.5 text-slate-400" />
+                              常规字段
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-right">
+                          <div className="inline-flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg">
+                            {(['allow', 'mask', 'deny'] as ColumnAccess[]).map((opt) => {
+                              const active = current === opt;
+                              return (
+                                <button
+                                  key={opt}
+                                  type="button"
+                                  onClick={() => setColumnAccess(col.name, opt)}
+                                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                                    active
+                                      ? opt === 'allow'
+                                        ? 'bg-white text-emerald-800 shadow-xs'
+                                        : opt === 'mask'
+                                          ? 'bg-white text-amber-800 shadow-xs'
+                                          : 'bg-white text-red-700 shadow-xs'
+                                      : 'text-slate-500 hover:text-slate-900'
+                                  }`}
+                                >
+                                  {ACCESS_LABELS[opt]}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

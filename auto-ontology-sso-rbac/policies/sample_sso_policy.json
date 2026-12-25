@@ -1,0 +1,25 @@
+{
+  "description": "按 SSO 用户标识（delegation_uid）映射本体表可见性与字段可见/脱敏/不可见示例策略",
+  "users": [
+    {
+      "sso_subject": "EMP_E1001",
+      "account_type": "SOURCE_USER_ID",
+      "delegation_uid": "EMP_E1001",
+      "role": "viewer",
+      "allowed_tables": [
+        "dw_sales.dws_order_summary",
+        "dw_sales.dim_customer_profile"
+      ],
+      "column_access": {
+        "dw_sales.dws_order_summary.order_date": "allow",
+        "dw_sales.dws_order_summary.region": "allow",
+        "dw_sales.dws_order_summary.channel": "allow",
+        "dw_sales.dws_order_summary.order_cnt": "allow",
+        "dw_sales.dws_order_summary.gmv_amount": "allow",
+        "dw_sales.dws_order_summary.net_margin": "deny",
+        "dw_sales.dim_customer_profile.mobile": "mask",
+        "dw_sales.dim_customer_profile.id_card_no": "deny"
+      }
+    }
+  ]
+}

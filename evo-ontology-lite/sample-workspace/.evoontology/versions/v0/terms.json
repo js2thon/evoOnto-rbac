@@ -1,0 +1,42 @@
+[
+  {
+    "id": "term_order_gmv",
+    "name": "订单成交额",
+    "type": "metric",
+    "definition": "汇总口径下的有效订单成交金额（GMV）。",
+    "scope": "sales",
+    "aliases": ["GMV", "销售额", "order_amount"],
+    "evidence_refs": ["ev_order_01"],
+    "lifecycle": { "state": "active" }
+  },
+  {
+    "id": "term_net_margin",
+    "name": "订单毛利率",
+    "type": "metric",
+    "definition": "扣除成本后的净毛利指标，仅授权财务与管理角色可见。",
+    "scope": "sales_confidential",
+    "aliases": ["net_margin", "毛利率"],
+    "evidence_refs": ["ev_margin_01"],
+    "lifecycle": { "state": "active" }
+  },
+  {
+    "id": "term_customer_mobile",
+    "name": "客户手机号",
+    "type": "attribute",
+    "definition": "客户主数据联系电话，默认按角色脱敏输出。",
+    "scope": "crm_pii",
+    "aliases": ["mobile", "手机号", "联系电话"],
+    "evidence_refs": ["ev_cust_01"],
+    "lifecycle": { "state": "active" }
+  },
+  {
+    "id": "term_employee_salary",
+    "name": "员工基本薪资",
+    "type": "metric",
+    "definition": "HR 薪酬表敏感字段，仅限 HR 或管理员访问。",
+    "scope": "hr_confidential",
+    "aliases": ["base_salary", "工资", "薪资"],
+    "evidence_refs": ["ev_hr_01"],
+    "lifecycle": { "state": "active" }
+  }
+]

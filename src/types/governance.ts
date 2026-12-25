@@ -1,0 +1,169 @@
+export type NavView =
+  | 'overview'
+  | 'sso'
+  | 'users'
+  | 'policies'
+  | 'simulator'
+  | 'blueprint'
+  | 'audit';
+
+export type AutoOntologyRole = 'admin' | 'editor' | 'viewer';
+
+export type AuthMethod =
+  | 'session_cookie'
+  | 'api_token'
+  | 'mcp_oauth_bearer'
+  | 'sso_id_token';
+
+export type DataphinAccountType = 'SOURCE_USER_ID' | 'ACCOUNT_NAME' | 'USER_ID';
+
+export type ColumnAccess = 'allow' | 'mask' | 'deny';
+
+export type MaskStrategy = 'phone' | 'id_card' | 'name' | 'currency' | 'email';
+
+export interface TableColumnDef {
+  name: string;
+  label: string;
+  type: string;
+  sensitive: boolean;
+  maskStrategy?: MaskStrategy;
+  sampleValues: string[];
+  description: string;
+}
+
+export interface OntologyTableDef {
+  id: string;
+  catalog: string;
+  project: string;
+  tableName: string;
+  fullName: string;
+  displayName: string;
+  domain: string;
+  description: string;
+  terms: string[];
+  disableSelectStar: boolean;
+  columns: TableColumnDef[];
+  rows: Record<string, string | number>[];
+}
+
+export interface RowPredicateRule {
+  column: string;
+  operator: '=' | 'IN';
+  values: string[];
+}
+
+export interface TablePolicy {
+  visible: boolean;
+  allowSampleValues: boolean;
+  rowRule: RowPredicateRule | null; // null means no RLS filter (all rows)
+  columns: Record<string, ColumnAccess>;
+}
+
+export interface UserProfile {
+  id: string;
+  name: string;
+  title: string;
+  department: string;
+  region: string;
+  email: string;
+  role: AutoOntologyRole;
+  accountType: DataphinAccountType;
+  delegationUid: string;
+  defaultAuthMethod: AuthMethod;
+  policies: Record<string, TablePolicy>;
+}
+
+export interface SimulatorOptions {
+  enableMetadataPrefilter: boolean;
+  blockSelectStar: boolean;
+  disableSensitiveSamples: boolean;
+  enableJdbcDelegation: boolean;
+  dataphinHost: string;
+  tenantId: string;
+  computeProject: string;
+}
+
+export type DecisionStatus = 'allow' | 'filtered' | 'deny';
+
+export interface PipelineStepResult {
+  step: number;
+  title: string;
+  status: DecisionStatus;
+  summary: string;
+  details: string[];
+}
+
+export interface EvaluationTrace {
+  id: string;
+  timestamp: string;
+  userId: string;
+  userName: string;
+  userRole: AutoOntologyRole;
+  authMethod: AuthMethod;
+  question: string;
+  inputSql: string;
+  effectiveSql: string;
+  referencedTables: string[];
+  referencedColumns: string[];
+  jdbcUrlMasked: string;
+  delegationEnabled: boolean;
+  accountType: DataphinAccountType;
+  delegationUid: string;
+  decision: DecisionStatus;
+  decisionReason: string;
+  httpStatus: 200 | 403;
+  visibleTables: string[];
+  hiddenTables: string[];
+  hiddenColumns: string[];
+  strippedSampleColumns: string[];
+  maskedColumns: string[];
+  deniedColumns: string[];
+  appliedRowFilters: string[];
+  resultColumns: string[];
+  resultRows: Record<string, string | number>[];
+  emptyDueToRls: boolean;
+  totalSourceRows: number;
+  steps: PipelineStepResult[];
+  optionsSnapshot: SimulatorOptions;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: string;
+  userName: string;
+  delegationUid: string;
+  role: AutoOntologyRole;
+  authMethod: AuthMethod;
+  targetTables: string[];
+  question: string;
+  sql: string;
+  delegationEnabled: boolean;
+  decision: DecisionStatus;
+  httpStatus: 200 | 403;
+  returnedRows: number;
+  summary: string;
+  isBaseline: boolean;
+  trace?: EvaluationTrace;
+}
+
+export interface PresetScenario {
+  id: string;
+  label: string;
+  description: string;
+  recommendedUserId: string;
+  question: string;
+  sql: string;
+}
+
+export interface ArchitectureStage {
+  id: string;
+  index: string;
+  title: string;
+  subtitle: string;
+  boundary: string;
+  targetFile: string;
+  responsibilities: string[];
+  inputContract: string;
+  outputContract: string;
+  riskPrevented: string;
+}

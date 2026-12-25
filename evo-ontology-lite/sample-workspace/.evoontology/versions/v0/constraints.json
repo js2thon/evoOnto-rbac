@@ -1,0 +1,24 @@
+[
+  {
+    "id": "cst_no_select_star",
+    "target": "term_order_gmv",
+    "constraint_type": "security",
+    "trigger_keywords": ["订单", "GMV", "全部字段"],
+    "severity": "block",
+    "scope": "sql_generation",
+    "description": "禁止生成 SELECT *，必须显式列出当前用户可见字段。",
+    "evidence_refs": ["ev_order_01"],
+    "lifecycle": { "state": "active" }
+  },
+  {
+    "id": "cst_mobile_mask",
+    "target": "term_customer_mobile",
+    "constraint_type": "privacy",
+    "trigger_keywords": ["手机", "电话", "mobile"],
+    "severity": "warn",
+    "scope": "output_masking",
+    "description": "对非管理员账号按 partial 策略脱敏输出手机号。",
+    "evidence_refs": ["ev_cust_01"],
+    "lifecycle": { "state": "active" }
+  }
+]

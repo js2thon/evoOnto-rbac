@@ -1,0 +1,23 @@
+# Single-container ultra-lightweight deployment (fits 1–2 vCPU / 2–4GB RAM)
+# Usage:
+#   cp evo-ontology-lite/.env.example evo-ontology-lite/.env
+#   # Put version-matching Dataphin driver at ./drivers/dataphin-jdbc-driver.jar
+#   docker compose -f evo-ontology-lite/docker-compose.yml up --build -d
+
+services:
+  evo-ontology-rbac:
+    build:
+      context: ..
+      dockerfile: evo-ontology-lite/Dockerfile
+      args:
+        WITH_DATAPHIN_JAVA: ${WITH_DATAPHIN_JAVA:-true}
+    env_file:
+      - .env
+    ports:
+      - "${HOST_PORT:-3000}:3000"
+    volumes:
+      - ./data:/app/data
+      - ./workspace/.evoontology:/app/workspace/.evoontology
+      - ./drivers/dataphin-jdbc-driver.jar:/opt/drivers/dataphin-jdbc-driver.jar:ro
+    restart: unless-stopped
+    mem_limit: 2g

@@ -1,0 +1,6 @@
+{
+  "name": "Auto-Ontology Dataphin 权限管控方案工作台",
+  "description": "基于 NVIDIA auto-ontology 与 Dataphin JDBC 代理模式的本体 MCP 问答数据权限管控架构、策略配置、链路仿真与实施代码蓝图。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

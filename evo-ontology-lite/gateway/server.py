@@ -1,0 +1,391 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Lightweight FastAPI HTTP MCP + REST gateway combining EvoOntology, RBAC, and Dataphin JDBC."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+
+from .dataphin_jdbc import DataphinJdbcExecutor, SqliteReadOnlyExecutor
+from .evo_adapter import GuardedEvoOntology
+from .ontology_guard import (
+    CallerContext,
+    SecurityGuardError,
+    mask_result_rows,
+    validate_readonly_sql,
+    verify_proxy_headers,
+)
+from .policy_store import GovernancePolicyStore
+
+WORKSPACE_PATH = os.environ.get("EVO_WORKSPACE_PATH", "/app/workspace/.evoontology")
+STATE_PATH = os.environ.get("GOVERNANCE_STATE_PATH", "/app/data/governance-state.json")
+AUDIT_PATH = os.environ.get("EVO_AUDIT_PATH", "/app/data/evo-audit.jsonl")
+EXECUTION_BACKEND = os.environ.get("EXECUTION_BACKEND", "dataphin").strip().lower()
+SQLITE_DEMO_PATH = os.environ.get("SQLITE_DEMO_PATH", "/app/data/demo.sqlite")
+
+app = FastAPI(title="EvoOntology Permission Gateway", version="1.0.0")
+
+ontology = GuardedEvoOntology(WORKSPACE_PATH)
+policy_store = GovernancePolicyStore(STATE_PATH, AUDIT_PATH)
+
+
+def _get_executor() -> DataphinJdbcExecutor | SqliteReadOnlyExecutor:
+    if EXECUTION_BACKEND == "sqlite":
+        return SqliteReadOnlyExecutor(SQLITE_DEMO_PATH)
+    return DataphinJdbcExecutor()
+
+
+def _authenticate(request: Request) -> CallerContext:
+    try:
+        return verify_proxy_headers(request.headers)
+    except SecurityGuardError as exc:
+        code = 401 if exc.code in (
+            "UNAUTHENTICATED",
+            "SIGNATURE_EXPIRED",
+            "INVALID_SIGNATURE",
+            "INVALID_TIMESTAMP",
+            "SIGNING_SECRET_MISSING",
+        ) else 403
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
+
+
+def _require_admin(caller: CallerContext) -> None:
+    if caller.role.lower() != "admin":
+        raise HTTPException(status_code=403, detail="Admin role required")
+
+
+def _execute_guarded_sql(sql: str, caller: CallerContext) -> dict[str, Any]:
+    policy = policy_store.resolve_policy(caller)
+    opts = policy_store.get_options()
+    dialect = "sqlite" if EXECUTION_BACKEND == "sqlite" else "spark"
+
+    try:
+        safe_sql, tables, masked_selected = validate_readonly_sql(
+            sql,
+            policy,
+            block_select_star=opts["block_select_star"],
+            enforce_rls=opts["enforce_rls_predicates"],
+            dialect=dialect,
+        )
+    except SecurityGuardError as exc:
+        policy_store.record_audit(
+            caller=caller,
+            action="execute_sql",
+            decision="deny",
+            reason_code=exc.code,
+            detail=str(exc),
+        )
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    try:
+        raw_result = _get_executor().execute_query(safe_sql, caller)
+    except SecurityGuardError as exc:
+        policy_store.record_audit(
+            caller=caller,
+            action="execute_sql",
+            decision="deny",
+            reason_code=exc.code,
+            detail=str(exc),
+            tables=tables,
+        )
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    rows, applied = mask_result_rows(raw_result["rows"], policy, tables)
+    raw_result["rows"] = rows
+    raw_result["executed_sql"] = safe_sql
+    raw_result["masked_columns"] = sorted(set(masked_selected) | set(applied))
+
+    policy_store.record_audit(
+        caller=caller,
+        action="execute_sql",
+        decision="allow",
+        reason_code="OK",
+        detail=safe_sql,
+        tables=tables,
+        masked_columns=raw_result["masked_columns"],
+        row_count=raw_result["row_count"],
+    )
+    ontology.record_sanitized_trajectory(caller, "execute_sql", f"tables={','.join(tables)}")
+    return raw_result
+
+
+class BrowseBody(BaseModel):
+    query: str = ""
+    kind: str = "all"
+    limit: int = Field(default=6, ge=1, le=12)
+    version: str | None = None
+
+
+class ResolveBody(BaseModel):
+    mentions: list[str] = Field(default_factory=list)
+    context: str = ""
+    version: str | None = None
+
+
+class SqlBody(BaseModel):
+    sql: str
+
+
+class ProposalBody(BaseModel):
+    family: str
+    operation: str = "upsert"
+    record: dict[str, Any]
+    reason: str = ""
+
+
+@app.get("/health")
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "ontology_version": ontology.active_version(),
+        "execution_backend": EXECUTION_BACKEND,
+        "workspace_exists": Path(WORKSPACE_PATH).is_dir(),
+    }
+
+
+@app.get("/api/evo/manifest")
+def api_manifest(request: Request) -> dict[str, Any]:
+    caller = _authenticate(request)
+    policy = policy_store.resolve_policy(caller)
+    opts = policy_store.get_options()
+    return ontology.manifest(policy, hide_denied_columns=opts["hide_denied_columns"])
+
+
+@app.post("/api/evo/browse")
+def api_browse(request: Request, body: BrowseBody) -> dict[str, Any]:
+    caller = _authenticate(request)
+    policy = policy_store.resolve_policy(caller)
+    opts = policy_store.get_options()
+    res = ontology.browse_semantics(
+        body.query,
+        policy,
+        kind=body.kind,
+        limit=body.limit,
+        version=body.version,
+        hide_denied_columns=opts["hide_denied_columns"],
+        disable_sensitive_samples=opts["disable_sensitive_samples"],
+    )
+    ontology.record_sanitized_trajectory(caller, "browse_semantics", body.query)
+    policy_store.record_audit(
+        caller=caller,
+        action="browse_semantics",
+        decision="allow",
+        reason_code="OK",
+        detail=body.query,
+        hidden_items=res["hidden_items_for_caller"],
+    )
+    return res
+
+
+@app.post("/api/evo/resolve")
+def api_resolve(request: Request, body: ResolveBody) -> dict[str, Any]:
+    caller = _authenticate(request)
+    policy = policy_store.resolve_policy(caller)
+    opts = policy_store.get_options()
+    res = ontology.resolve_semantics(
+        body.mentions,
+        policy,
+        context=body.context,
+        version=body.version,
+        hide_denied_columns=opts["hide_denied_columns"],
+        disable_sensitive_samples=opts["disable_sensitive_samples"],
+    )
+    ontology.record_sanitized_trajectory(caller, "resolve_semantics", ",".join(body.mentions))
+    policy_store.record_audit(
+        caller=caller,
+        action="resolve_semantics",
+        decision="allow",
+        reason_code="OK",
+        detail=",".join(body.mentions),
+        hidden_items=res["hidden_items_for_caller"],
+    )
+    return res
+
+
+@app.post("/api/evo/sql")
+def api_sql(request: Request, body: SqlBody) -> dict[str, Any]:
+    caller = _authenticate(request)
+    return _execute_guarded_sql(body.sql, caller)
+
+
+@app.get("/api/evo/evolution/proposals")
+def api_list_proposals(request: Request) -> dict[str, Any]:
+    caller = _authenticate(request)
+    _require_admin(caller)
+    return {"data": ontology.list_proposals()}
+
+
+@app.post("/api/evo/evolution/propose")
+def api_propose(request: Request, body: ProposalBody) -> dict[str, Any]:
+    caller = _authenticate(request)
+    try:
+        proposal = ontology.stage_evolution_proposal(
+            caller=caller,
+            family=body.family,
+            operation=body.operation,
+            record=body.record,
+            reason=body.reason,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"data": proposal}
+
+
+@app.post("/api/evo/evolution/publish/{proposal_id}")
+def api_publish(request: Request, proposal_id: str) -> dict[str, Any]:
+    caller = _authenticate(request)
+    _require_admin(caller)
+    try:
+        published = ontology.publish_proposal(proposal_id, admin_uid=caller.delegation_uid)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"data": published}
+
+
+@app.get("/api/evo/audit")
+def api_audit(request: Request, limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
+    caller = _authenticate(request)
+    _require_admin(caller)
+    return {"data": policy_store.list_audit(limit=limit)}
+
+
+# --- Streamable JSON-RPC 2.0 HTTP MCP Endpoint ---
+
+MCP_TOOLS = [
+    {
+        "name": "browse_semantics",
+        "description": "Search the permission-filtered EvoOntology layer for relevant terms, mappings, relations, and constraints.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "kind": {"type": "string", "enum": ["term", "mapping", "relation", "constraint", "all"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 12},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "resolve_semantics",
+        "description": "Resolve business concept mentions to authorized table/column mappings and constraints.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mentions": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
+                "context": {"type": "string"},
+            },
+            "required": ["mentions"],
+        },
+    },
+    {
+        "name": "execute_sql",
+        "description": "Execute a validated read-only SQL query via Dataphin JDBC Delegation (enforces column visibility, masking, and RLS).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"sql": {"type": "string"}},
+            "required": ["sql"],
+        },
+    },
+    {
+        "name": "get_my_permissions",
+        "description": "Return the signed-in caller's effective table, column, masking, and RLS permissions.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+
+@app.post("/mcp")
+async def mcp_endpoint(request: Request) -> dict[str, Any]:
+    caller = _authenticate(request)
+    payload = await request.json()
+    rpc_id = payload.get("id")
+    method = str(payload.get("method") or "")
+    params = payload.get("params") or {}
+
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": {
+                "protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "evoontology-rbac-gateway", "version": "1.0.0"},
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": rpc_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": MCP_TOOLS}}
+
+    if method == "tools/call":
+        import json
+
+        name = str(params.get("name") or "")
+        args = params.get("arguments") or {}
+        policy = policy_store.resolve_policy(caller)
+        opts = policy_store.get_options()
+        is_error = False
+        try:
+            if name == "browse_semantics":
+                result = ontology.browse_semantics(
+                    str(args.get("query") or ""),
+                    policy,
+                    kind=str(args.get("kind") or "all"),
+                    limit=int(args.get("limit") or 6),
+                    hide_denied_columns=opts["hide_denied_columns"],
+                    disable_sensitive_samples=opts["disable_sensitive_samples"],
+                )
+            elif name == "resolve_semantics":
+                result = ontology.resolve_semantics(
+                    list(args.get("mentions") or []),
+                    policy,
+                    context=str(args.get("context") or ""),
+                    hide_denied_columns=opts["hide_denied_columns"],
+                    disable_sensitive_samples=opts["disable_sensitive_samples"],
+                )
+            elif name == "execute_sql":
+                result = _execute_guarded_sql(str(args.get("sql") or ""), caller)
+            elif name == "get_my_permissions":
+                result = {
+                    "user_id": caller.user_id,
+                    "delegation_uid": caller.delegation_uid,
+                    "role": caller.role,
+                    "allowed_tables": sorted(policy.allowed_tables),
+                    "denied_tables": sorted(policy.denied_tables),
+                    "column_access": dict(policy.column_access),
+                    "is_admin_bypass": policy.is_admin_bypass,
+                }
+            else:
+                result = {"error": f"Unknown tool: {name}"}
+                is_error = True
+        except HTTPException as exc:
+            result = {"error": exc.detail, "status_code": exc.status_code}
+            is_error = True
+        except Exception as exc:
+            result = {"error": str(exc)}
+            is_error = True
+
+        return {
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, default=str)}],
+                "isError": is_error,
+            },
+        }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }

@@ -1,0 +1,22 @@
+[
+  {
+    "id": "rel_order_customer",
+    "source": "term_order_gmv",
+    "relation_type": "belongs_to",
+    "target": "term_customer_mobile",
+    "connection_condition": "dws_order_summary.customer_id = dim_customer_profile.customer_id",
+    "description": "订单汇总关联客户联系方式维度。",
+    "evidence_refs": ["ev_order_01"],
+    "lifecycle": { "state": "active" }
+  },
+  {
+    "id": "rel_order_margin",
+    "source": "term_order_gmv",
+    "relation_type": "composed_with",
+    "target": "term_net_margin",
+    "connection_condition": "同表指标 dws_order_summary",
+    "description": "订单毛利率与成交额同属订单汇总表，无权时该关系会被自动隐藏。",
+    "evidence_refs": ["ev_margin_01"],
+    "lifecycle": { "state": "active" }
+  }
+]

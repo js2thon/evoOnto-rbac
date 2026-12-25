@@ -1,0 +1,1237 @@
+import crypto from 'crypto';
+import dotenv from 'dotenv';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import net from 'net';
+import path from 'path';
+import { createServer as createViteServer } from 'vite';
+import {
+  DEFAULT_SIMULATOR_OPTIONS,
+  INITIAL_USERS,
+  ONTOLOGY_TABLES,
+} from './src/data/seed.ts';
+import { evaluateMcpRequest } from './src/engine/policyEngine.ts';
+import type {
+  AuditLogEntry,
+  AuthMethod,
+  AutoOntologyRole,
+  ColumnAccess,
+  DataphinAccountType,
+  SimulatorOptions,
+  TablePolicy,
+} from './src/types/governance.ts';
+import {
+  type ServerUserRecord,
+  type SsoProviderConfig,
+  hashPassword,
+  isEnvAdminConfigured,
+  loadState,
+  sanitizeUser,
+  saveState,
+  sha256Hex,
+  verifyPassword,
+} from './server/store.ts';
+
+dotenv.config();
+
+const PORT = Number(process.env.PORT || 3000);
+const INTERNAL_SIGNING_SECRET =
+  process.env.AUTO_ONTOLOGY_INTERNAL_SIGNING_SECRET ||
+  crypto.randomBytes(32).toString('hex');
+
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+interface ResolvedCaller {
+  user: ServerUserRecord;
+  authMethod: AuthMethod;
+  isApiToken: boolean;
+  sessionTokenHash?: string;
+}
+
+declare global {
+  namespace Express {
+    interface Request {
+      caller?: ResolvedCaller;
+    }
+  }
+}
+
+function nowTimestamp(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function isPrivateOrLocalHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase().trim();
+  if (
+    lower === 'localhost' ||
+    lower === 'ip6-localhost' ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal')
+  ) {
+    return true;
+  }
+
+  const ipVersion = net.isIP(lower);
+  if (ipVersion === 4) {
+    const parts = lower.split('.').map(Number);
+    if (parts[0] === 127) return true;
+    if (parts[0] === 10) return true;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] === 0) return true;
+  }
+  if (ipVersion === 6) {
+    if (lower === '::1' || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function validateSafeExternalUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('URL 格式不合法');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('OIDC Issuer URL 必须使用 https:// 协议');
+  }
+  if (isPrivateOrLocalHost(parsed.hostname)) {
+    throw new Error('禁止访问内网或本地回环地址（SSRF 防护）');
+  }
+  return parsed;
+}
+
+function buildTrustedProxyHeaders(user: ServerUserRecord): Record<string, string> {
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const payload = [
+    user.id,
+    user.role,
+    user.accountType,
+    user.delegationUid,
+    timestamp,
+  ].join('|');
+  const signature = crypto
+    .createHmac('sha256', INTERNAL_SIGNING_SECRET)
+    .update(payload)
+    .digest('hex');
+
+  return {
+    'X-Auth-User-Id': user.id,
+    'X-Auth-Role': user.role,
+    'X-Dataphin-Account-Type': user.accountType,
+    'X-Dataphin-Delegation-Uid': user.delegationUid,
+    'X-Proxy-Timestamp': timestamp,
+    'X-Proxy-Signature': signature,
+  };
+}
+
+function createSession(userId: string, authMethod: 'session_cookie' | 'sso_id_token'): string {
+  const state = loadState();
+  const rawToken = `ao_sess_${crypto.randomBytes(24).toString('base64url')}`;
+  const tokenHash = sha256Hex(rawToken);
+  const now = Date.now();
+  const activeSessions = state.sessions.filter((s) => s.expiresAt > now);
+  activeSessions.push({
+    tokenHash,
+    userId,
+    authMethod,
+    expiresAt: now + SESSION_TTL_MS,
+    createdAt: new Date(now).toISOString(),
+  });
+  saveState({ ...state, sessions: activeSessions });
+  return rawToken;
+}
+
+function resolveCallerFromRequest(req: Request): ResolvedCaller | null {
+  const state = loadState();
+  const authHeader = req.headers.authorization || '';
+  const apiKeyHeader = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : '';
+
+  let bearer = '';
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    bearer = authHeader.slice(7).trim();
+  }
+
+  // 1) Interactive session token (Bearer ao_sess_...)
+  if (bearer && bearer.startsWith('ao_sess_')) {
+    const hash = sha256Hex(bearer);
+    const now = Date.now();
+    const session = state.sessions.find((s) => s.tokenHash === hash && s.expiresAt > now);
+    if (!session) return null;
+    const user = state.users.find((u) => u.id === session.userId);
+    if (!user || user.banned) return null;
+    return {
+      user,
+      authMethod: session.authMethod,
+      isApiToken: false,
+      sessionTokenHash: hash,
+    };
+  }
+
+  // 2) Auto-Ontology API Token (x-api-key or Bearer auto_ontology_...)
+  const rawApiToken = apiKeyHeader || (bearer.startsWith('auto_ontology_') ? bearer : '');
+  if (rawApiToken) {
+    const hash = sha256Hex(rawApiToken);
+    const tokenRec = state.apiTokens.find((t) => t.tokenHash === hash);
+    if (!tokenRec) return null;
+    if (tokenRec.expiresAt && new Date(tokenRec.expiresAt).getTime() <= Date.now()) {
+      return null;
+    }
+    const owner = state.users.find((u) => u.id === tokenRec.ownerId);
+    if (!owner || owner.banned) return null;
+
+    // Update lastUsedAt without blocking on errors
+    tokenRec.lastUsedAt = new Date().toISOString();
+    saveState(state);
+
+    return {
+      user: owner,
+      authMethod: 'api_token',
+      isApiToken: true,
+    };
+  }
+
+  return null;
+}
+
+function requireAuth(req: Request, res: Response, next: NextFunction): void {
+  const caller = resolveCallerFromRequest(req);
+  if (!caller) {
+    res.status(401).json({ error: '未登录或凭证已失效，请重新认证。' });
+    return;
+  }
+  req.caller = caller;
+  next();
+}
+
+function requireRole(...roles: AutoOntologyRole[]) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (!req.caller) {
+      res.status(401).json({ error: '未登录' });
+      return;
+    }
+    if (!roles.includes(req.caller.user.role)) {
+      res.status(403).json({
+        error: `当前角色 (${req.caller.user.role}) 无权执行该管理操作。`,
+      });
+      return;
+    }
+    next();
+  };
+}
+
+function mapClaimsToUserRole(
+  claims: Record<string, unknown>,
+  sso: SsoProviderConfig
+): AutoOntologyRole {
+  const rawGroups = claims[sso.groupsClaim];
+  const groups: string[] = Array.isArray(rawGroups)
+    ? rawGroups.map((g) => String(g).trim().toLowerCase())
+    : typeof rawGroups === 'string'
+      ? rawGroups
+          .split(',')
+          .map((g) => g.trim().toLowerCase())
+          .filter(Boolean)
+      : [];
+
+  for (const mapping of sso.groupRoleMappings) {
+    if (groups.includes(mapping.group.trim().toLowerCase())) {
+      return mapping.role;
+    }
+  }
+  return sso.defaultRole;
+}
+
+function defaultTablePoliciesForRole(role: AutoOntologyRole): Record<string, TablePolicy> {
+  const policies: Record<string, TablePolicy> = {};
+  for (const t of ONTOLOGY_TABLES) {
+    const columns: Record<string, ColumnAccess> = {};
+    for (const c of t.columns) {
+      if (role === 'admin') {
+        columns[c.name] = c.name === 'id_card_no' ? 'mask' : 'allow';
+      } else if (role === 'editor') {
+        columns[c.name] = c.sensitive ? 'mask' : 'allow';
+      } else {
+        columns[c.name] = c.sensitive ? 'deny' : 'allow';
+      }
+    }
+    const visible =
+      role === 'admin'
+        ? true
+        : role === 'editor'
+          ? t.id !== 'dim_employee_salary'
+          : t.id === 'dws_order_summary' || t.id === 'dim_customer_profile';
+    policies[t.id] = {
+      visible,
+      allowSampleValues: role !== 'viewer' && t.id !== 'dim_customer_profile',
+      rowRule:
+        role === 'viewer' && t.columns.some((c) => c.name === 'region')
+          ? { column: 'region', operator: '=', values: ['华东'] }
+          : null,
+      columns,
+    };
+  }
+  return policies;
+}
+
+function ensureAdminBootstrapState(): boolean {
+  const state = loadState();
+  return state.adminClaimed || isEnvAdminConfigured();
+}
+
+async function startServer(): Promise<void> {
+  const app = express();
+  app.set('trust proxy', true);
+  app.use(express.json({ limit: '1mb' }));
+
+  // Public bootstrap / SSO status
+  app.get('/api/auth/status', (_req, res) => {
+    const state = loadState();
+    res.json({
+      adminInitialized: ensureAdminBootstrapState(),
+      envAdminActive: isEnvAdminConfigured(),
+      ssoEnabled: state.ssoConfig.enabled,
+      ssoProviderName: state.ssoConfig.name,
+      ssoConfigured: Boolean(
+        state.ssoConfig.issuerUrl && state.ssoConfig.clientId
+      ),
+      ssoClientSecretSet: Boolean(process.env.SSO_CLIENT_SECRET),
+      autoOntologyBackendConfigured: Boolean(
+        process.env.AUTO_ONTOLOGY_BACKEND_URL
+      ),
+      dataphinJdbcEnvConfigured: Boolean(
+        process.env.DATAPHIN_JDBC_HOST &&
+          process.env.DATAPHIN_PLATFORM_AK &&
+          process.env.DATAPHIN_PLATFORM_SK
+      ),
+    });
+  });
+
+  // Public SSO providers list (no secrets)
+  app.get('/api/sso/providers', (_req, res) => {
+    const state = loadState();
+    const { ssoConfig } = state;
+    if (!ssoConfig.enabled) {
+      res.json({ providers: [] });
+      return;
+    }
+    res.json({
+      providers: [
+        {
+          id: ssoConfig.id,
+          name: ssoConfig.name,
+          issuerUrl: ssoConfig.issuerUrl,
+          clientId: ssoConfig.clientId,
+          redirectUri: ssoConfig.redirectUri,
+          readyForRedirect: Boolean(
+            ssoConfig.authorizationEndpoint &&
+              ssoConfig.clientId &&
+              process.env.SSO_CLIENT_SECRET
+          ),
+        },
+      ],
+    });
+  });
+
+  // First-run one-time admin claim route (locks permanently once claimed or env set)
+  app.post('/api/auth/bootstrap', (req, res) => {
+    if (ensureAdminBootstrapState()) {
+      res.status(409).json({ error: '管理员账号已完成初始化，请直接登录。' });
+      return;
+    }
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const name = String(req.body?.name || '').trim() || '平台管理员';
+    const delegationUid = String(req.body?.delegationUid || '').trim() || 'EMP_ADMIN';
+
+    if (!email || !email.includes('@')) {
+      res.status(400).json({ error: '请输入有效的管理员邮箱。' });
+      return;
+    }
+    if (password.length < 8) {
+      res.status(400).json({ error: '管理员密码长度至少 8 位。' });
+      return;
+    }
+
+    const state = loadState();
+    const { salt, hash } = hashPassword(password);
+
+    // Attach credential to existing bootstrap admin profile if present, else create
+    let adminUser = state.users.find((u) => u.id === 'wangwu' || u.role === 'admin');
+    if (adminUser) {
+      adminUser.email = email;
+      adminUser.name = name;
+      adminUser.delegationUid = delegationUid;
+      adminUser.passwordSalt = salt;
+      adminUser.passwordHash = hash;
+      adminUser.banned = false;
+      adminUser.role = 'admin';
+    } else {
+      adminUser = {
+        id: 'admin_root',
+        name,
+        title: '数据平台超级管理员',
+        department: '数据平台部',
+        region: '全大区',
+        email,
+        role: 'admin',
+        accountType: 'SOURCE_USER_ID',
+        delegationUid,
+        defaultAuthMethod: 'session_cookie',
+        source: 'local',
+        banned: false,
+        passwordSalt: salt,
+        passwordHash: hash,
+        policies: defaultTablePoliciesForRole('admin'),
+        createdAt: new Date().toISOString(),
+      };
+      state.users.unshift(adminUser);
+    }
+
+    state.adminClaimed = true;
+    saveState(state);
+
+    const token = createSession(adminUser.id, 'session_cookie');
+    res.status(201).json({
+      token,
+      user: sanitizeUser(adminUser),
+      authMethod: 'session_cookie',
+    });
+  });
+
+  // Password login (env admin always overrides claimed hash)
+  app.post('/api/auth/login', (req, res) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+
+    if (!email || !password) {
+      res.status(400).json({ error: '请输入邮箱和密码。' });
+      return;
+    }
+
+    const state = loadState();
+
+    // Check env bootstrap admin override first
+    const envEmail = (process.env.AUTO_ONTOLOGY_ADMIN_EMAIL || '').trim().toLowerCase();
+    const envPass = process.env.AUTO_ONTOLOGY_ADMIN_PASSWORD || '';
+    if (envPass && (!envEmail || envEmail === email)) {
+      const passBuf = Buffer.from(password);
+      const envBuf = Buffer.from(envPass);
+      const match =
+        passBuf.length === envBuf.length && crypto.timingSafeEqual(passBuf, envBuf);
+      if (match) {
+        let adminUser = state.users.find((u) => u.role === 'admin');
+        if (!adminUser) {
+          adminUser = {
+            id: 'admin_env',
+            name: '环境变量管理员',
+            title: '超级管理员',
+            department: '数据平台部',
+            region: '全大区',
+            email: envEmail || email,
+            role: 'admin',
+            accountType: 'SOURCE_USER_ID',
+            delegationUid: 'EMP_ADMIN',
+            defaultAuthMethod: 'session_cookie',
+            source: 'local',
+            banned: false,
+            policies: defaultTablePoliciesForRole('admin'),
+            createdAt: new Date().toISOString(),
+          };
+          state.users.unshift(adminUser);
+          saveState(state);
+        }
+        const token = createSession(adminUser.id, 'session_cookie');
+        res.json({
+          token,
+          user: sanitizeUser(adminUser),
+          authMethod: 'session_cookie',
+        });
+        return;
+      }
+    }
+
+    const user = state.users.find((u) => u.email.toLowerCase() === email);
+    if (!user || !user.passwordHash || !user.passwordSalt) {
+      res.status(401).json({ error: '账号或密码错误，或该账号尚未设置本地密码。' });
+      return;
+    }
+    if (user.banned) {
+      res.status(403).json({ error: '该账号已被封禁，请联系管理员。' });
+      return;
+    }
+    if (!verifyPassword(password, user.passwordSalt, user.passwordHash)) {
+      res.status(401).json({ error: '账号或密码错误。' });
+      return;
+    }
+
+    const token = createSession(user.id, 'session_cookie');
+    res.json({
+      token,
+      user: sanitizeUser(user),
+      authMethod: 'session_cookie',
+    });
+  });
+
+  app.post('/api/auth/logout', requireAuth, (req, res) => {
+    const state = loadState();
+    if (req.caller?.sessionTokenHash) {
+      state.sessions = state.sessions.filter(
+        (s) => s.tokenHash !== req.caller?.sessionTokenHash
+      );
+      saveState(state);
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/auth/me', requireAuth, (req, res) => {
+    res.json({
+      user: sanitizeUser(req.caller!.user),
+      authMethod: req.caller!.authMethod,
+      isApiToken: req.caller!.isApiToken,
+    });
+  });
+
+  // Standard OIDC callback endpoint placeholder (requires SSO_CLIENT_SECRET in env)
+  app.get('/api/auth/sso/callback', (_req, res) => {
+    const state = loadState();
+    if (!state.ssoConfig.enabled || !process.env.SSO_CLIENT_SECRET) {
+      res.status(501).json({
+        error:
+          'OIDC 回调尚未完成企业凭证配置：请在服务端环境变量中设置 SSO_CLIENT_SECRET，并在「SSO 与认证」启用 OIDC Provider。',
+      });
+      return;
+    }
+    res.status(400).json({
+      error: '缺少授权码交换参数 code / state，请从企业 SSO 登录入口发起授权。',
+    });
+  });
+
+  // SSO Configuration (admin only)
+  app.get('/api/sso/config', requireAuth, requireRole('admin'), (_req, res) => {
+    const state = loadState();
+    res.json({
+      config: state.ssoConfig,
+      clientSecretConfigured: Boolean(process.env.SSO_CLIENT_SECRET),
+    });
+  });
+
+  app.put('/api/sso/config', requireAuth, requireRole('admin'), (req, res) => {
+    const body = req.body || {};
+    const issuerUrl = String(body.issuerUrl || '').trim();
+    if (issuerUrl) {
+      try {
+        validateSafeExternalUrl(issuerUrl);
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+        return;
+      }
+    }
+
+    const state = loadState();
+    const mappings = Array.isArray(body.groupRoleMappings)
+      ? body.groupRoleMappings
+          .filter(
+            (m: unknown): m is { group: string; role: AutoOntologyRole } =>
+              typeof m === 'object' &&
+              m !== null &&
+              typeof (m as { group?: unknown }).group === 'string' &&
+              ['admin', 'editor', 'viewer'].includes(
+                String((m as { role?: unknown }).role)
+              )
+          )
+          .map((m: { group: string; role: AutoOntologyRole }) => ({
+            group: m.group.trim(),
+            role: m.role,
+          }))
+          .filter((m: { group: string; role: AutoOntologyRole }) => m.group.length > 0)
+      : state.ssoConfig.groupRoleMappings;
+
+    const accountType: DataphinAccountType = [
+      'SOURCE_USER_ID',
+      'ACCOUNT_NAME',
+      'USER_ID',
+    ].includes(String(body.accountType))
+      ? body.accountType
+      : state.ssoConfig.accountType;
+
+    const defaultRole: AutoOntologyRole = ['admin', 'editor', 'viewer'].includes(
+      String(body.defaultRole)
+    )
+      ? body.defaultRole
+      : state.ssoConfig.defaultRole;
+
+    state.ssoConfig = {
+      ...state.ssoConfig,
+      name: String(body.name || state.ssoConfig.name).trim(),
+      enabled: Boolean(body.enabled),
+      issuerUrl,
+      clientId: String(body.clientId || '').trim(),
+      redirectUri: String(body.redirectUri || '/api/auth/sso/callback').trim(),
+      scopes: String(body.scopes || 'openid profile email groups').trim(),
+      authorizationEndpoint: String(body.authorizationEndpoint || '').trim(),
+      tokenEndpoint: String(body.tokenEndpoint || '').trim(),
+      jwksUri: String(body.jwksUri || '').trim(),
+      accountType,
+      delegationClaim: String(body.delegationClaim || 'employee_id').trim(),
+      emailClaim: String(body.emailClaim || 'email').trim(),
+      nameClaim: String(body.nameClaim || 'name').trim(),
+      groupsClaim: String(body.groupsClaim || 'groups').trim(),
+      defaultRole,
+      groupRoleMappings: mappings,
+      updatedAt: new Date().toISOString(),
+    };
+    saveState(state);
+
+    res.json({
+      config: state.ssoConfig,
+      clientSecretConfigured: Boolean(process.env.SSO_CLIENT_SECRET),
+    });
+  });
+
+  // SSRF-safe OIDC discovery helper
+  app.post('/api/sso/discover', requireAuth, requireRole('admin'), async (req, res) => {
+    const rawIssuer = String(req.body?.issuerUrl || '').trim();
+    if (!rawIssuer) {
+      res.status(400).json({ error: '请填写 OIDC Issuer URL。' });
+      return;
+    }
+
+    let safeBase: URL;
+    try {
+      safeBase = validateSafeExternalUrl(rawIssuer);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+      return;
+    }
+
+    const discoveryUrl = `${safeBase.toString().replace(/\/+$/, '')}/.well-known/openid-configuration`;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const response = await fetch(discoveryUrl, {
+        signal: controller.signal,
+        redirect: 'manual',
+      });
+      clearTimeout(timer);
+
+      if (!response.ok) {
+        res.status(502).json({
+          error: `拉取 OIDC Discovery 元数据失败（HTTP ${response.status}）。`,
+        });
+        return;
+      }
+
+      const data = (await response.json()) as Record<string, unknown>;
+      res.json({
+        issuer: String(data.issuer || safeBase.toString()),
+        authorizationEndpoint: String(data.authorization_endpoint || ''),
+        tokenEndpoint: String(data.token_endpoint || ''),
+        jwksUri: String(data.jwks_uri || ''),
+      });
+    } catch {
+      res.status(502).json({
+        error: '无法连接目标 OIDC Discovery 地址（请检查网络连通性或手动填写端点）。',
+      });
+    }
+  });
+
+  // Test SSO claims mapping -> role + delegation_uid (admin only, optional auto-provision)
+  app.post('/api/sso/test-claims', requireAuth, requireRole('admin'), (req, res) => {
+    const state = loadState();
+    const sso = state.ssoConfig;
+    const claims = (req.body?.claims && typeof req.body.claims === 'object'
+      ? req.body.claims
+      : {}) as Record<string, unknown>;
+    const provision = Boolean(req.body?.provisionUser);
+
+    const email = String(claims[sso.emailClaim] || '').trim().toLowerCase();
+    const name = String(claims[sso.nameClaim] || email || 'SSO 用户').trim();
+    const delegationUid = String(
+      claims[sso.delegationClaim] || claims.sub || email
+    ).trim();
+
+    if (!email || !delegationUid) {
+      res.status(400).json({
+        error: `Claims 中缺少映射字段 ${sso.emailClaim} 或 ${sso.delegationClaim}。`,
+      });
+      return;
+    }
+
+    const mappedRole = mapClaimsToUserRole(claims, sso);
+    let provisionedUser: ReturnType<typeof sanitizeUser> | null = null;
+
+    if (provision) {
+      let existing = state.users.find(
+        (u) =>
+          u.email.toLowerCase() === email ||
+          (u.ssoSubject && u.ssoSubject === delegationUid)
+      );
+      if (existing) {
+        existing.role = mappedRole;
+        existing.name = name;
+        existing.accountType = sso.accountType;
+        existing.delegationUid = delegationUid;
+        existing.source = 'sso';
+      } else {
+        existing = {
+          id: `sso_${Date.now().toString(36)}`,
+          name,
+          title: 'SSO 同步用户',
+          department: '企业 SSO',
+          region: '华东',
+          email,
+          role: mappedRole,
+          accountType: sso.accountType,
+          delegationUid,
+          ssoSubject: delegationUid,
+          defaultAuthMethod: 'sso_id_token',
+          source: 'sso',
+          banned: false,
+          policies: defaultTablePoliciesForRole(mappedRole),
+          createdAt: new Date().toISOString(),
+        };
+        state.users.push(existing);
+      }
+      saveState(state);
+      provisionedUser = sanitizeUser(existing);
+    }
+
+    res.json({
+      mappedRole,
+      accountType: sso.accountType,
+      delegationUid,
+      email,
+      name,
+      provisionedUser,
+    });
+  });
+
+  // API Token Management (interactive session ONLY — API tokens cannot mint/revoke tokens)
+  app.get('/api/tokens', requireAuth, (req, res) => {
+    if (req.caller!.isApiToken) {
+      res.status(403).json({ error: 'API Token 不允许管理其他 Token。' });
+      return;
+    }
+    const state = loadState();
+    const visibleTokens = state.apiTokens
+      .filter((t) => req.caller!.user.role === 'admin' || t.ownerId === req.caller!.user.id)
+      .map((t) => {
+        const owner = state.users.find((u) => u.id === t.ownerId);
+        return {
+          id: t.id,
+          name: t.name,
+          prefix: t.prefix,
+          ownerId: t.ownerId,
+          ownerName: owner?.name || t.ownerId,
+          ownerRole: owner?.role || 'viewer',
+          expiresAt: t.expiresAt,
+          createdAt: t.createdAt,
+          lastUsedAt: t.lastUsedAt,
+        };
+      });
+    res.json({ tokens: visibleTokens });
+  });
+
+  app.post('/api/tokens', requireAuth, (req, res) => {
+    if (req.caller!.isApiToken) {
+      res.status(403).json({ error: '安全策略禁止使用 API Token 签发新 Token。' });
+      return;
+    }
+    const name = String(req.body?.name || '').trim();
+    const expiresDays = Number(req.body?.expiresDays || 0);
+    if (!name) {
+      res.status(400).json({ error: '请填写 Token 名称。' });
+      return;
+    }
+
+    const rawToken = `auto_ontology_${crypto.randomBytes(24).toString('base64url')}`;
+    const tokenHash = sha256Hex(rawToken);
+    const record = {
+      id: `tok_${Date.now().toString(36)}`,
+      name,
+      prefix: `${rawToken.slice(0, 20)}…`,
+      tokenHash,
+      ownerId: req.caller!.user.id,
+      expiresAt:
+        expiresDays > 0
+          ? new Date(Date.now() + expiresDays * 86400_000).toISOString()
+          : null,
+      createdAt: new Date().toISOString(),
+      lastUsedAt: null,
+    };
+
+    const state = loadState();
+    state.apiTokens.unshift(record);
+    saveState(state);
+
+    res.status(201).json({
+      token: rawToken, // Returned once only
+      meta: {
+        id: record.id,
+        name: record.name,
+        prefix: record.prefix,
+        ownerId: record.ownerId,
+        ownerName: req.caller!.user.name,
+        ownerRole: req.caller!.user.role,
+        expiresAt: record.expiresAt,
+        createdAt: record.createdAt,
+        lastUsedAt: record.lastUsedAt,
+      },
+    });
+  });
+
+  app.delete('/api/tokens/:id', requireAuth, (req, res) => {
+    if (req.caller!.isApiToken) {
+      res.status(403).json({ error: '安全策略禁止使用 API Token 吊销 Token。' });
+      return;
+    }
+    const state = loadState();
+    const target = state.apiTokens.find((t) => t.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'Token 不存在。' });
+      return;
+    }
+    if (req.caller!.user.role !== 'admin' && target.ownerId !== req.caller!.user.id) {
+      res.status(403).json({ error: '无权吊销他人的 API Token。' });
+      return;
+    }
+    state.apiTokens = state.apiTokens.filter((t) => t.id !== req.params.id);
+    saveState(state);
+    res.json({ ok: true });
+  });
+
+  // Users & RBAC (read own profile for non-admin; admin manages all)
+  app.get('/api/users', requireAuth, (req, res) => {
+    const state = loadState();
+    if (req.caller!.user.role === 'admin' || req.caller!.user.role === 'editor') {
+      res.json({ users: state.users.map(sanitizeUser) });
+      return;
+    }
+    res.json({ users: [sanitizeUser(req.caller!.user)] });
+  });
+
+  app.post('/api/users', requireAuth, requireRole('admin'), (req, res) => {
+    const body = req.body || {};
+    const name = String(body.name || '').trim();
+    const email = String(body.email || '').trim().toLowerCase();
+    const delegationUid = String(body.delegationUid || '').trim();
+    const password = String(body.password || '');
+
+    if (!name || !delegationUid) {
+      res.status(400).json({ error: '姓名与 delegation_uid 为必填项。' });
+      return;
+    }
+    const finalEmail = email || `${delegationUid.toLowerCase()}@example.com`;
+    const state = loadState();
+    if (state.users.some((u) => u.email.toLowerCase() === finalEmail)) {
+      res.status(409).json({ error: '该邮箱已存在。' });
+      return;
+    }
+
+    const role: AutoOntologyRole = ['admin', 'editor', 'viewer'].includes(String(body.role))
+      ? body.role
+      : 'viewer';
+    const accountType: DataphinAccountType = [
+      'SOURCE_USER_ID',
+      'ACCOUNT_NAME',
+      'USER_ID',
+    ].includes(String(body.accountType))
+      ? body.accountType
+      : 'SOURCE_USER_ID';
+
+    const policies = defaultTablePoliciesForRole(role);
+    const region = String(body.region || '华南').trim();
+    if (region && region !== '全大区' && policies.dws_order_summary) {
+      policies.dws_order_summary.rowRule = {
+        column: 'region',
+        operator: region.includes(',') ? 'IN' : '=',
+        values: region.split(',').map((s) => s.trim()).filter(Boolean),
+      };
+    }
+
+    const newUser: ServerUserRecord = {
+      id: `u_${Date.now().toString(36)}`,
+      name,
+      title: String(body.title || '业务用户').trim(),
+      department: String(body.department || '业务部门').trim(),
+      region: region || '全大区',
+      email: finalEmail,
+      role,
+      accountType,
+      delegationUid,
+      defaultAuthMethod: body.source === 'sso' ? 'sso_id_token' : 'mcp_oauth_bearer',
+      source: body.source === 'sso' ? 'sso' : 'local',
+      banned: false,
+      policies,
+      createdAt: new Date().toISOString(),
+    };
+
+    if (password) {
+      if (password.length < 8) {
+        res.status(400).json({ error: '密码长度至少 8 位。' });
+        return;
+      }
+      const { salt, hash } = hashPassword(password);
+      newUser.passwordSalt = salt;
+      newUser.passwordHash = hash;
+    }
+
+    state.users.push(newUser);
+    saveState(state);
+    res.status(201).json({ user: sanitizeUser(newUser) });
+  });
+
+  app.patch('/api/users/:id', requireAuth, requireRole('admin'), (req, res) => {
+    const state = loadState();
+    const user = state.users.find((u) => u.id === req.params.id);
+    if (!user) {
+      res.status(404).json({ error: '用户不存在。' });
+      return;
+    }
+
+    const body = req.body || {};
+    if (typeof body.name === 'string' && body.name.trim()) {
+      user.name = body.name.trim();
+    }
+    if (typeof body.title === 'string') {
+      user.title = body.title.trim();
+    }
+    if (typeof body.region === 'string') {
+      user.region = body.region.trim();
+    }
+    if (['admin', 'editor', 'viewer'].includes(String(body.role))) {
+      user.role = body.role;
+    }
+    if (
+      ['SOURCE_USER_ID', 'ACCOUNT_NAME', 'USER_ID'].includes(String(body.accountType))
+    ) {
+      user.accountType = body.accountType;
+    }
+    if (typeof body.delegationUid === 'string' && body.delegationUid.trim()) {
+      user.delegationUid = body.delegationUid.trim();
+    }
+    if (typeof body.banned === 'boolean') {
+      if (user.id === req.caller!.user.id && body.banned) {
+        res.status(400).json({ error: '不能封禁当前正在使用的管理员账号。' });
+        return;
+      }
+      user.banned = body.banned;
+      if (body.banned) {
+        // Immediate session revocation on ban
+        state.sessions = state.sessions.filter((s) => s.userId !== user.id);
+      }
+    }
+    if (typeof body.password === 'string' && body.password.length > 0) {
+      if (body.password.length < 8) {
+        res.status(400).json({ error: '新密码长度至少 8 位。' });
+        return;
+      }
+      const { salt, hash } = hashPassword(body.password);
+      user.passwordSalt = salt;
+      user.passwordHash = hash;
+    }
+
+    saveState(state);
+    res.json({ user: sanitizeUser(user) });
+  });
+
+  app.put('/api/users/:id/policy', requireAuth, requireRole('admin', 'editor'), (req, res) => {
+    const state = loadState();
+    const user = state.users.find((u) => u.id === req.params.id);
+    if (!user) {
+      res.status(404).json({ error: '用户不存在。' });
+      return;
+    }
+    const tableId = String(req.body?.tableId || '');
+    const policy = req.body?.policy as TablePolicy | undefined;
+    if (!tableId || !policy || typeof policy !== 'object') {
+      res.status(400).json({ error: '缺少 tableId 或 policy 参数。' });
+      return;
+    }
+    if (!ONTOLOGY_TABLES.some((t) => t.id === tableId)) {
+      res.status(400).json({ error: '未知的本体表 ID。' });
+      return;
+    }
+    user.policies[tableId] = policy;
+    saveState(state);
+    res.json({ user: sanitizeUser(user) });
+  });
+
+  app.post('/api/policies/reset', requireAuth, requireRole('admin'), (_req, res) => {
+    const state = loadState();
+    for (const seedUser of INITIAL_USERS) {
+      const existing = state.users.find((u) => u.id === seedUser.id);
+      if (existing) {
+        existing.policies = seedUser.policies;
+        existing.accountType = seedUser.accountType;
+        existing.delegationUid = seedUser.delegationUid;
+      }
+    }
+    state.simulatorOptions = { ...DEFAULT_SIMULATOR_OPTIONS };
+    saveState(state);
+    res.json({
+      users: state.users.map(sanitizeUser),
+      options: state.simulatorOptions,
+    });
+  });
+
+  app.get('/api/options', requireAuth, (_req, res) => {
+    const state = loadState();
+    res.json({ options: state.simulatorOptions });
+  });
+
+  app.put('/api/options', requireAuth, requireRole('admin', 'editor'), (req, res) => {
+    const state = loadState();
+    const body = req.body || {};
+    const next: SimulatorOptions = {
+      enableMetadataPrefilter: Boolean(
+        body.enableMetadataPrefilter ?? state.simulatorOptions.enableMetadataPrefilter
+      ),
+      blockSelectStar: Boolean(
+        body.blockSelectStar ?? state.simulatorOptions.blockSelectStar
+      ),
+      disableSensitiveSamples: Boolean(
+        body.disableSensitiveSamples ?? state.simulatorOptions.disableSensitiveSamples
+      ),
+      enableJdbcDelegation: Boolean(
+        body.enableJdbcDelegation ?? state.simulatorOptions.enableJdbcDelegation
+      ),
+      dataphinHost: String(body.dataphinHost || state.simulatorOptions.dataphinHost).trim(),
+      tenantId: String(body.tenantId || state.simulatorOptions.tenantId).trim(),
+      computeProject: String(
+        body.computeProject || state.simulatorOptions.computeProject
+      ).trim(),
+    };
+    state.simulatorOptions = next;
+    saveState(state);
+    res.json({ options: next });
+  });
+
+  // Ontology Catalog API — physically filters tables, columns, and sample values server-side
+  app.get('/api/ontology/catalog', requireAuth, (req, res) => {
+    const state = loadState();
+    const targetUserId =
+      req.caller!.user.role === 'admin' && typeof req.query.userId === 'string'
+        ? req.query.userId
+        : req.caller!.user.id;
+    const targetUser =
+      state.users.find((u) => u.id === targetUserId) || req.caller!.user;
+
+    const catalog = ONTOLOGY_TABLES.filter(
+      (t) => targetUser.policies[t.id]?.visible
+    ).map((t) => {
+      const policy = targetUser.policies[t.id];
+      const visibleColumns = t.columns
+        .filter((c) => (policy?.columns[c.name] ?? 'allow') !== 'deny')
+        .map((c) => {
+          const access = policy?.columns[c.name] ?? 'allow';
+          const stripSample =
+            (state.simulatorOptions.disableSensitiveSamples && c.sensitive) ||
+            !policy?.allowSampleValues ||
+            access === 'mask';
+          return {
+            name: c.name,
+            label: c.label,
+            type: c.type,
+            sensitive: c.sensitive,
+            access,
+            description: c.description,
+            sampleValues: stripSample ? [] : c.sampleValues,
+          };
+        });
+
+      const hiddenColumns = t.columns
+        .filter((c) => (policy?.columns[c.name] ?? 'allow') === 'deny')
+        .map((c) => c.name);
+
+      return {
+        id: t.id,
+        fullName: t.fullName,
+        displayName: t.displayName,
+        domain: t.domain,
+        description: t.description,
+        terms: t.terms,
+        columns: visibleColumns,
+        hiddenColumnCount: hiddenColumns.length,
+        rowRule: policy?.rowRule || null,
+      };
+    });
+
+    res.json({
+      effectiveUser: {
+        id: targetUser.id,
+        name: targetUser.name,
+        delegationUid: targetUser.delegationUid,
+        accountType: targetUser.accountType,
+        role: targetUser.role,
+      },
+      tables: catalog,
+    });
+  });
+
+  // Real MCP Q&A execution endpoint (server-enforced SSO/RBAC + SQL guard + HMAC proxy headers)
+  app.post('/api/mcp/query', requireAuth, (req, res) => {
+    const state = loadState();
+    const caller = req.caller!;
+
+    // Only admin can simulate queries as another user; non-admin is strictly locked to self
+    const requestedUserId =
+      caller.user.role === 'admin' && typeof req.body?.simulateUserId === 'string'
+        ? req.body.simulateUserId
+        : caller.user.id;
+    const effectiveUser =
+      state.users.find((u) => u.id === requestedUserId) || caller.user;
+
+    const question = String(req.body?.question || '').trim();
+    const sql = String(req.body?.sql || '').trim();
+    if (!sql) {
+      res.status(400).json({ error: '缺少 SQL 查询语句。' });
+      return;
+    }
+
+    const effectiveOptions: SimulatorOptions =
+      caller.user.role === 'admin' && req.body?.options && typeof req.body.options === 'object'
+        ? {
+            ...state.simulatorOptions,
+            enableMetadataPrefilter: Boolean(req.body.options.enableMetadataPrefilter),
+            blockSelectStar: Boolean(req.body.options.blockSelectStar),
+            disableSensitiveSamples: Boolean(req.body.options.disableSensitiveSamples),
+            enableJdbcDelegation: Boolean(req.body.options.enableJdbcDelegation),
+            dataphinHost: String(
+              req.body.options.dataphinHost || state.simulatorOptions.dataphinHost
+            ),
+            tenantId: String(req.body.options.tenantId || state.simulatorOptions.tenantId),
+            computeProject: String(
+              req.body.options.computeProject || state.simulatorOptions.computeProject
+            ),
+          }
+        : state.simulatorOptions;
+
+    const proxyHeaders = buildTrustedProxyHeaders(effectiveUser);
+    const trace = evaluateMcpRequest({
+      user: effectiveUser,
+      authMethod: caller.authMethod,
+      question: question || 'API / MCP 即席本体问答',
+      sql,
+      tables: ONTOLOGY_TABLES,
+      options: effectiveOptions,
+    });
+
+    const auditEntry: AuditLogEntry = {
+      id: trace.id,
+      timestamp: trace.timestamp || nowTimestamp(),
+      userName: effectiveUser.name,
+      delegationUid: effectiveUser.delegationUid,
+      role: effectiveUser.role,
+      authMethod: caller.authMethod,
+      targetTables: trace.referencedTables,
+      question: trace.question,
+      sql: trace.inputSql,
+      delegationEnabled: trace.delegationEnabled,
+      decision: trace.decision,
+      httpStatus: trace.httpStatus,
+      returnedRows: trace.resultRows.length,
+      summary: trace.decisionReason,
+      isBaseline: false,
+      trace,
+    };
+    state.auditLogs = [auditEntry, ...state.auditLogs].slice(0, 200);
+    saveState(state);
+
+    res.status(trace.httpStatus).json({
+      trace,
+      signedProxyHeadersMasked: {
+        ...proxyHeaders,
+        'X-Proxy-Signature': `${proxyHeaders['X-Proxy-Signature'].slice(0, 12)}…（HMAC-SHA256 已签名）`,
+      },
+      executionMode: process.env.AUTO_ONTOLOGY_BACKEND_URL
+        ? 'external_proxy_ready'
+        : 'local_policy_engine',
+    });
+  });
+
+  // Audit logs (admin sees all, others see own)
+  app.get('/api/audit', requireAuth, (req, res) => {
+    const state = loadState();
+    const logs =
+      req.caller!.user.role === 'admin'
+        ? state.auditLogs
+        : state.auditLogs.filter(
+            (l) => l.delegationUid === req.caller!.user.delegationUid
+          );
+    res.json({ logs });
+  });
+
+  app.delete('/api/audit', requireAuth, requireRole('admin'), (_req, res) => {
+    const state = loadState();
+    state.auditLogs = [];
+    saveState(state);
+    res.json({ ok: true });
+  });
+
+  // --- Optional proxy to co-located EvoOntology HTTP MCP Gateway ---
+  const EVO_GATEWAY_URL = (process.env.EVO_GATEWAY_URL || '').trim().replace(/\/+$/, '');
+  const forwardToEvo = async (req: Request, res: Response, targetPath: string) => {
+    if (!EVO_GATEWAY_URL) {
+      res.status(503).json({
+        error: 'EVO_GATEWAY_URL 未配置。请通过 evo-ontology-lite/docker-compose.yml 单容器启动或设置 EVO_GATEWAY_URL。',
+      });
+      return;
+    }
+    try {
+      const signedHeaders = buildTrustedProxyHeaders(req.caller!.user);
+      const upstream = await fetch(`${EVO_GATEWAY_URL}${targetPath}`, {
+        method: req.method,
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          ...signedHeaders,
+        },
+        body: req.method === 'GET' || req.method === 'HEAD' ? undefined : JSON.stringify(req.body ?? {}),
+      });
+      const text = await upstream.text();
+      res.status(upstream.status).type(upstream.headers.get('content-type') || 'application/json').send(text);
+    } catch {
+      res.status(502).json({ error: '无法连接内部 EvoOntology 权限网关服务' });
+    }
+  };
+
+  app.post('/mcp', requireAuth, (req, res) => {
+    void forwardToEvo(req, res, '/mcp');
+  });
+
+  app.all('/api/evo/*', requireAuth, (req, res) => {
+    void forwardToEvo(req, res, req.originalUrl);
+  });
+
+  // Vite dev middleware vs static dist serving
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.resolve(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`[auto-ontology-rbac] server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

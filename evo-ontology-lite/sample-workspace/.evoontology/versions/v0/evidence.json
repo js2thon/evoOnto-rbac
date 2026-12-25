@@ -1,0 +1,34 @@
+[
+  {
+    "id": "ev_order_01",
+    "source": "dataphin_catalog",
+    "query": "SELECT SUM(gmv_amount) FROM dw_sales.dws_order_summary WHERE region = '华东'",
+    "result": "sample_row_redacted",
+    "validation_method": "schema_check",
+    "timestamp": "2026-12-25T00:00:00Z"
+  },
+  {
+    "id": "ev_margin_01",
+    "source": "dataphin_catalog",
+    "query": "SELECT AVG(net_margin) FROM dw_sales.dws_order_summary",
+    "result": "0.284",
+    "validation_method": "schema_check",
+    "timestamp": "2026-12-25T00:00:00Z"
+  },
+  {
+    "id": "ev_cust_01",
+    "source": "dataphin_catalog",
+    "query": "SELECT mobile FROM dw_sales.dim_customer_profile LIMIT 1",
+    "result": "13800138000",
+    "validation_method": "schema_check",
+    "timestamp": "2026-12-25T00:00:00Z"
+  },
+  {
+    "id": "ev_hr_01",
+    "source": "dataphin_catalog",
+    "query": "SELECT base_salary FROM dw_hr.dwd_employee_payroll LIMIT 1",
+    "result": "35000",
+    "validation_method": "schema_check",
+    "timestamp": "2026-12-25T00:00:00Z"
+  }
+]

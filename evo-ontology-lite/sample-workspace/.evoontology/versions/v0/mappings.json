@@ -1,0 +1,46 @@
+[
+  {
+    "id": "map_order_gmv",
+    "term_id": "term_order_gmv",
+    "database_source": "dataphin",
+    "table": "dw_sales.dws_order_summary",
+    "column": "gmv_amount",
+    "aggregation_semantics": "SUM(gmv_amount)",
+    "grain": "region, order_date",
+    "validation": { "confidence": "high", "evidence": ["ev_order_01"] },
+    "lifecycle": { "state": "active" }
+  },
+  {
+    "id": "map_net_margin",
+    "term_id": "term_net_margin",
+    "database_source": "dataphin",
+    "table": "dw_sales.dws_order_summary",
+    "column": "net_margin",
+    "aggregation_semantics": "AVG(net_margin)",
+    "grain": "region, order_date",
+    "validation": { "confidence": "high", "evidence": ["ev_margin_01"] },
+    "lifecycle": { "state": "active" }
+  },
+  {
+    "id": "map_customer_mobile",
+    "term_id": "term_customer_mobile",
+    "database_source": "dataphin",
+    "table": "dw_sales.dim_customer_profile",
+    "column": "mobile",
+    "grain": "customer_id",
+    "sample_values": ["13800138000", "13912345678"],
+    "validation": { "confidence": "high", "evidence": ["ev_cust_01"] },
+    "lifecycle": { "state": "active" }
+  },
+  {
+    "id": "map_employee_salary",
+    "term_id": "term_employee_salary",
+    "database_source": "dataphin",
+    "table": "dw_hr.dwd_employee_payroll",
+    "column": "base_salary",
+    "aggregation_semantics": "SUM(base_salary)",
+    "grain": "employee_id, pay_month",
+    "validation": { "confidence": "high", "evidence": ["ev_hr_01"] },
+    "lifecycle": { "state": "active" }
+  }
+]

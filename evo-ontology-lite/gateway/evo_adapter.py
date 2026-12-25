@@ -1,0 +1,407 @@
+# SPDX-License-Identifier: Apache-2.0
+"""EvoOntology workspace adapter with per-caller RBAC filtering and evolution isolation."""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from .ontology_guard import CallerContext, UserDataPolicy, is_sensitive_column_name
+
+VERSION_FILES = (
+    "terms.json",
+    "mappings.json",
+    "relations.json",
+    "constraints.json",
+    "evidence.json",
+)
+
+_SAFE_VERSION_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+
+
+def _tokenize(text: str) -> set[str]:
+    normalized = str(text or "").lower().replace("_", " ")
+    tokens: set[str] = set()
+    for tok in re.findall(r"\w+", normalized, flags=re.UNICODE):
+        if len(tok) <= 1:
+            continue
+        if len(tok) > 4 and tok.endswith("ies"):
+            tok = tok[:-3] + "y"
+        elif len(tok) > 3 and tok.endswith("s") and not tok.endswith(("ss", "us", "is")):
+            tok = tok[:-1]
+        tokens.add(tok)
+    return tokens
+
+
+class GuardedEvoOntology:
+    """Loads a real EvoOntology versioned workspace and enforces per-user RBAC filtering.
+
+    Compatible with ``ruc-datalab/EvoOntology`` v1.1.0 disk layout:
+      ``<workspace>/active.json``
+      ``<workspace>/versions/<v>/{terms,mappings,relations,constraints,evidence}.json``
+
+    Evolution isolation:
+      User queries NEVER mutate the active ontology directly. Candidate edits are staged
+      under ``<workspace>/evolution_proposals/`` (sanitized of sensitive results) and only
+      an admin can publish a new version ``vN+1``.
+    """
+
+    def __init__(self, workspace_path: str | Path) -> None:
+        self.workspace = Path(workspace_path).resolve()
+        self.proposals_dir = self.workspace / "evolution_proposals"
+        self.trajectories_dir = self.workspace / "sanitized_trajectories"
+        self._lock = threading.Lock()
+
+    def active_version(self) -> str:
+        active_file = self.workspace / "active.json"
+        if not active_file.is_file():
+            return "uninitialized"
+        data = json.loads(active_file.read_text(encoding="utf-8"))
+        return str(data.get("active_version") or data.get("version") or "uninitialized")
+
+    def _safe_version(self, version: str | None) -> str:
+        ver = (version or self.active_version()).strip()
+        if ver == "uninitialized":
+            return ver
+        if not _SAFE_VERSION_RE.match(ver) or ".." in ver:
+            raise ValueError(f"Invalid ontology version identifier: {ver!r}")
+        return ver
+
+    def load_records(self, version: str | None = None) -> tuple[str, dict[str, list[dict[str, Any]]]]:
+        ver = self._safe_version(version)
+        if ver == "uninitialized":
+            return ver, {name[:-5]: [] for name in VERSION_FILES}
+        vdir = (self.workspace / "versions" / ver).resolve()
+        if not str(vdir).startswith(str(self.workspace) + "/"):
+            raise ValueError("Ontology version path escapes workspace")
+        records: dict[str, list[dict[str, Any]]] = {}
+        for fname in VERSION_FILES:
+            fpath = vdir / fname
+            records[fname[:-5]] = json.loads(fpath.read_text(encoding="utf-8")) if fpath.is_file() else []
+        return ver, records
+
+    def _filter_records(
+        self,
+        records: dict[str, list[dict[str, Any]]],
+        policy: UserDataPolicy,
+        *,
+        hide_denied_columns: bool = True,
+        disable_sensitive_samples: bool = True,
+    ) -> tuple[dict[str, list[dict[str, Any]]], int]:
+        """Strip unauthorized mappings, terms, relations, constraints, and evidence."""
+        if policy.is_admin_bypass:
+            return records, 0
+
+        hidden_count = 0
+        allowed_mappings: list[dict[str, Any]] = []
+        allowed_term_ids: set[str] = set()
+        blocked_term_ids: set[str] = set()
+        all_term_ids_with_mapping: set[str] = set()
+
+        for m in records.get("mappings", []):
+            term_id = str(m.get("term_id") or m.get("target_term") or "")
+            if term_id:
+                all_term_ids_with_mapping.add(term_id)
+            tbl = str(m.get("table") or "").strip().lower()
+            col = str(m.get("column") or "").strip().lower()
+            if not tbl or not policy.is_table_allowed(tbl):
+                hidden_count += 1
+                continue
+            if col and hide_denied_columns and policy.column_mode(tbl, col) == "deny":
+                hidden_count += 1
+                continue
+
+            m_copy = dict(m)
+            mode = policy.column_mode(tbl, col) if col else "allow"
+            if mode == "mask":
+                m_copy["masked_for_user"] = True
+                m_copy.pop("sample_values", None)
+            elif disable_sensitive_samples and col and is_sensitive_column_name(col):
+                m_copy.pop("sample_values", None)
+            allowed_mappings.append(m_copy)
+            if term_id:
+                allowed_term_ids.add(term_id)
+
+        blocked_term_ids = all_term_ids_with_mapping - allowed_term_ids
+
+        allowed_terms: list[dict[str, Any]] = []
+        allowed_evidence_refs: set[str] = set()
+        for t in records.get("terms", []):
+            tid = str(t.get("id") or "")
+            if tid in blocked_term_ids:
+                hidden_count += 1
+                continue
+            allowed_terms.append(dict(t))
+            for ref in t.get("evidence_refs") or t.get("evidence") or []:
+                allowed_evidence_refs.add(str(ref))
+
+        for m in allowed_mappings:
+            for ref in m.get("evidence_refs") or []:
+                allowed_evidence_refs.add(str(ref))
+            validation = m.get("validation")
+            if isinstance(validation, dict):
+                for ref in validation.get("evidence") or []:
+                    allowed_evidence_refs.add(str(ref))
+
+        valid_term_ids = {str(t.get("id")) for t in allowed_terms}
+
+        allowed_relations = [
+            dict(r)
+            for r in records.get("relations", [])
+            if str(r.get("source") or r.get("from_term") or "") in valid_term_ids
+            and str(r.get("target") or r.get("to_term") or "") in valid_term_ids
+        ]
+        hidden_count += len(records.get("relations", [])) - len(allowed_relations)
+
+        allowed_constraints = [
+            dict(c)
+            for c in records.get("constraints", [])
+            if not c.get("target") or str(c.get("target")) in valid_term_ids
+        ]
+        hidden_count += len(records.get("constraints", [])) - len(allowed_constraints)
+
+        # Strip evidence entries belonging to denied items AND redact raw query result previews
+        allowed_evidence: list[dict[str, Any]] = []
+        for ev in records.get("evidence", []):
+            if str(ev.get("id")) not in allowed_evidence_refs:
+                hidden_count += 1
+                continue
+            ev_copy = dict(ev)
+            if disable_sensitive_samples:
+                ev_copy["result"] = "[redacted_for_policy]"
+            allowed_evidence.append(ev_copy)
+
+        return (
+            {
+                "terms": allowed_terms,
+                "mappings": allowed_mappings,
+                "relations": allowed_relations,
+                "constraints": allowed_constraints,
+                "evidence": allowed_evidence,
+            },
+            hidden_count,
+        )
+
+    def manifest(self, policy: UserDataPolicy, *, hide_denied_columns: bool = True) -> dict[str, Any]:
+        ver, raw = self.load_records()
+        filtered, hidden = self._filter_records(raw, policy, hide_denied_columns=hide_denied_columns)
+        return {
+            "version": ver,
+            "counts": {k: len(v) for k, v in filtered.items()},
+            "hidden_items_for_caller": hidden,
+            "tools": ["browse_semantics", "resolve_semantics", "execute_sql", "get_my_permissions"],
+        }
+
+    def browse_semantics(
+        self,
+        query: str,
+        policy: UserDataPolicy,
+        *,
+        kind: str = "all",
+        limit: int = 6,
+        version: str | None = None,
+        hide_denied_columns: bool = True,
+        disable_sensitive_samples: bool = True,
+    ) -> dict[str, Any]:
+        ver, raw = self.load_records(version)
+        filtered, hidden = self._filter_records(
+            raw,
+            policy,
+            hide_denied_columns=hide_denied_columns,
+            disable_sensitive_samples=disable_sensitive_samples,
+        )
+        q_tokens = _tokenize(query)
+        max_items = max(1, min(int(limit), 12))
+        families = (
+            [f"{kind}s"] if kind in ("term", "mapping", "relation", "constraint") else ["terms", "mappings", "relations", "constraints"]
+        )
+
+        scored: list[tuple[int, str, dict[str, Any]]] = []
+        for fam in families:
+            for item in filtered.get(fam, []):
+                haystack = json.dumps(item, ensure_ascii=False).lower()
+                i_tokens = _tokenize(haystack)
+                score = len(q_tokens & i_tokens) if q_tokens else 1
+                if not q_tokens or score > 0 or (query.lower() in haystack):
+                    scored.append((score, fam[:-1], item))
+
+        scored.sort(key=lambda pair: (-pair[0], str(pair[2].get("id", ""))))
+        results = [{"kind": k, **item} for _, k, item in scored[:max_items]]
+        return {
+            "version": ver,
+            "query": query,
+            "items": results,
+            "hidden_items_for_caller": hidden,
+        }
+
+    def resolve_semantics(
+        self,
+        mentions: list[str],
+        policy: UserDataPolicy,
+        *,
+        context: str = "",
+        version: str | None = None,
+        hide_denied_columns: bool = True,
+        disable_sensitive_samples: bool = True,
+    ) -> dict[str, Any]:
+        ver, raw = self.load_records(version)
+        filtered, hidden = self._filter_records(
+            raw,
+            policy,
+            hide_denied_columns=hide_denied_columns,
+            disable_sensitive_samples=disable_sensitive_samples,
+        )
+        resolved: list[dict[str, Any]] = []
+        for mention in mentions[:5]:
+            m_low = str(mention).strip().lower()
+            if not m_low:
+                continue
+            matched_terms = [
+                t
+                for t in filtered["terms"]
+                if m_low in str(t.get("name", "")).lower()
+                or m_low in str(t.get("id", "")).lower()
+                or any(m_low in str(a).lower() for a in t.get("aliases") or [])
+            ]
+            term_ids = {str(t.get("id")) for t in matched_terms}
+            mappings = [m for m in filtered["mappings"] if str(m.get("term_id")) in term_ids]
+            relations = [
+                r
+                for r in filtered["relations"]
+                if str(r.get("source")) in term_ids or str(r.get("target")) in term_ids
+            ]
+            constraints = [c for c in filtered["constraints"] if str(c.get("target")) in term_ids]
+            resolved.append(
+                {
+                    "mention": mention,
+                    "terms": matched_terms,
+                    "mappings": mappings,
+                    "relations": relations,
+                    "constraints": constraints,
+                }
+            )
+        return {
+            "version": ver,
+            "context": context,
+            "resolved": resolved,
+            "hidden_items_for_caller": hidden,
+        }
+
+    # --- Safe self-evolution isolation (never mutates active version automatically) ---
+
+    def record_sanitized_trajectory(
+        self,
+        caller: CallerContext,
+        tool_name: str,
+        summary: str,
+    ) -> None:
+        """Record minimal tool-call metadata (no raw result rows or denied secrets)."""
+        self.trajectories_dir.mkdir(parents=True, exist_ok=True)
+        path = self.trajectories_dir / "trajectories.jsonl"
+        entry = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "role": caller.role,
+            "tool": tool_name,
+            "summary": summary[:200],
+            "ontology_version": self.active_version(),
+        }
+        with self._lock:
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def stage_evolution_proposal(
+        self,
+        *,
+        caller: CallerContext,
+        family: str,
+        operation: str,
+        record: dict[str, Any],
+        reason: str = "",
+    ) -> dict[str, Any]:
+        if family not in ("terms", "mappings", "relations", "constraints"):
+            raise ValueError(f"Unsupported ontology family: {family}")
+        if operation not in ("upsert", "delete"):
+            raise ValueError(f"Unsupported operation: {operation}")
+        if not record.get("id"):
+            raise ValueError("record.id is required")
+
+        self.proposals_dir.mkdir(parents=True, exist_ok=True)
+        pid = str(uuid.uuid4())
+        proposal = {
+            "id": pid,
+            "status": "pending",
+            "base_version": self.active_version(),
+            "family": family,
+            "operation": operation,
+            "record": record,
+            "reason": reason[:400],
+            "proposed_by": caller.delegation_uid,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        (self.proposals_dir / f"{pid}.json").write_text(
+            json.dumps(proposal, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return proposal
+
+    def list_proposals(self) -> list[dict[str, Any]]:
+        if not self.proposals_dir.is_dir():
+            return []
+        out = []
+        for f in sorted(self.proposals_dir.glob("*.json"), reverse=True):
+            try:
+                out.append(json.loads(f.read_text(encoding="utf-8")))
+            except Exception:
+                continue
+        return out
+
+    def publish_proposal(self, proposal_id: str, *, admin_uid: str) -> dict[str, Any]:
+        """Admin-only gate: applies a staged proposal and publishes ontology vN+1."""
+        if not _SAFE_VERSION_RE.match(proposal_id):
+            raise ValueError("Invalid proposal_id")
+        pfile = (self.proposals_dir / f"{proposal_id}.json").resolve()
+        if not str(pfile).startswith(str(self.proposals_dir.resolve()) + "/") or not pfile.is_file():
+            raise FileNotFoundError(f"Proposal {proposal_id} not found")
+
+        with self._lock:
+            proposal = json.loads(pfile.read_text(encoding="utf-8"))
+            if proposal.get("status") != "pending":
+                raise ValueError(f"Proposal already {proposal.get('status')}")
+
+            cur_ver, records = self.load_records()
+            fam = proposal["family"]
+            rec_id = str(proposal["record"]["id"])
+            items = [item for item in records[fam] if str(item.get("id")) != rec_id]
+            if proposal["operation"] == "upsert":
+                items.append(proposal["record"])
+            records[fam] = items
+
+            next_ver = _bump_version(cur_ver)
+            next_dir = self.workspace / "versions" / next_ver
+            next_dir.mkdir(parents=True, exist_ok=True)
+            for fname in VERSION_FILES:
+                (next_dir / fname).write_text(
+                    json.dumps(records[fname[:-5]], ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            (self.workspace / "active.json").write_text(
+                json.dumps({"active_version": next_ver}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            proposal["status"] = "published"
+            proposal["published_version"] = next_ver
+            proposal["published_by"] = admin_uid
+            proposal["published_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            pfile.write_text(json.dumps(proposal, ensure_ascii=False, indent=2), encoding="utf-8")
+            return proposal
+
+
+def _bump_version(cur: str) -> str:
+    match = re.match(r"^v(\d+)$", cur)
+    if match:
+        return f"v{int(match.group(1)) + 1}"
+    return "v1"

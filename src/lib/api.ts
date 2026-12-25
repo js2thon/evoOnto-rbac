@@ -1,0 +1,272 @@
+import type {
+  AuditLogEntry,
+  AutoOntologyRole,
+  DataphinAccountType,
+  EvaluationTrace,
+  RowPredicateRule,
+  SimulatorOptions,
+  TablePolicy,
+  UserProfile,
+} from '../types/governance';
+
+export interface AuthUser extends UserProfile {
+  source: 'local' | 'sso';
+  banned: boolean;
+  createdAt?: string;
+}
+
+export interface AuthStatus {
+  adminInitialized: boolean;
+  envAdminActive: boolean;
+  ssoEnabled: boolean;
+  ssoProviderName: string;
+  ssoConfigured: boolean;
+  ssoClientSecretSet: boolean;
+  autoOntologyBackendConfigured: boolean;
+  dataphinJdbcEnvConfigured: boolean;
+}
+
+export interface SsoGroupRoleMapping {
+  group: string;
+  role: AutoOntologyRole;
+}
+
+export interface SsoProviderConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  issuerUrl: string;
+  clientId: string;
+  redirectUri: string;
+  scopes: string;
+  authorizationEndpoint: string;
+  tokenEndpoint: string;
+  jwksUri: string;
+  accountType: DataphinAccountType;
+  delegationClaim: string;
+  emailClaim: string;
+  nameClaim: string;
+  groupsClaim: string;
+  defaultRole: AutoOntologyRole;
+  groupRoleMappings: SsoGroupRoleMapping[];
+  updatedAt: string;
+}
+
+export interface ApiTokenMeta {
+  id: string;
+  name: string;
+  prefix: string;
+  ownerId: string;
+  ownerName: string;
+  ownerRole: AutoOntologyRole;
+  expiresAt: string | null;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+export interface FilteredCatalogTable {
+  id: string;
+  fullName: string;
+  displayName: string;
+  domain: string;
+  description: string;
+  terms: string[];
+  columns: {
+    name: string;
+    label: string;
+    type: string;
+    sensitive: boolean;
+    access: 'allow' | 'mask';
+    description: string;
+    sampleValues: string[];
+  }[];
+  hiddenColumnCount: number;
+  rowRule: RowPredicateRule | null;
+}
+
+let inMemoryToken: string | null = null;
+
+export function setAuthToken(token: string | null) {
+  inMemoryToken = token;
+}
+
+export function getAuthToken(): string | null {
+  return inMemoryToken;
+}
+
+async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init.headers as Record<string, string>) || {}),
+  };
+  if (inMemoryToken) {
+    headers.Authorization = `Bearer ${inMemoryToken}`;
+  }
+  const resp = await fetch(url, { ...init, headers });
+  const data = (await resp.json().catch(() => ({}))) as T & { error?: string };
+  if (!resp.ok) {
+    const err = new Error(data.error || `请求失败（HTTP ${resp.status}）`) as Error & {
+      status?: number;
+      data?: T;
+    };
+    err.status = resp.status;
+    err.data = data;
+    throw err;
+  }
+  return data;
+}
+
+export const api = {
+  authStatus: () => requestJson<AuthStatus>('/api/auth/status'),
+  bootstrapAdmin: (payload: {
+    email: string;
+    password: string;
+    name: string;
+    delegationUid: string;
+  }) =>
+    requestJson<{ token: string; user: AuthUser }>('/api/auth/bootstrap', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  login: (email: string, password: string) =>
+    requestJson<{ token: string; user: AuthUser }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    }),
+  logout: () => requestJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  me: () =>
+    requestJson<{ user: AuthUser; authMethod: string; isApiToken: boolean }>('/api/auth/me'),
+
+  getSsoConfig: () =>
+    requestJson<{ config: SsoProviderConfig; clientSecretConfigured: boolean }>(
+      '/api/sso/config'
+    ),
+  saveSsoConfig: (config: Partial<SsoProviderConfig>) =>
+    requestJson<{ config: SsoProviderConfig; clientSecretConfigured: boolean }>(
+      '/api/sso/config',
+      { method: 'PUT', body: JSON.stringify(config) }
+    ),
+  discoverOidc: (issuerUrl: string) =>
+    requestJson<{
+      issuer: string;
+      authorizationEndpoint: string;
+      tokenEndpoint: string;
+      jwksUri: string;
+    }>('/api/sso/discover', {
+      method: 'POST',
+      body: JSON.stringify({ issuerUrl }),
+    }),
+  testSsoClaims: (claims: Record<string, unknown>, provisionUser: boolean) =>
+    requestJson<{
+      mappedRole: AutoOntologyRole;
+      accountType: DataphinAccountType;
+      delegationUid: string;
+      email: string;
+      name: string;
+      provisionedUser: AuthUser | null;
+    }>('/api/sso/test-claims', {
+      method: 'POST',
+      body: JSON.stringify({ claims, provisionUser }),
+    }),
+
+  listTokens: () => requestJson<{ tokens: ApiTokenMeta[] }>('/api/tokens'),
+  createToken: (name: string, expiresDays: number) =>
+    requestJson<{ token: string; meta: ApiTokenMeta }>('/api/tokens', {
+      method: 'POST',
+      body: JSON.stringify({ name, expiresDays }),
+    }),
+  revokeToken: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/tokens/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  listUsers: () => requestJson<{ users: AuthUser[] }>('/api/users'),
+  createUser: (payload: {
+    name: string;
+    email: string;
+    title: string;
+    region: string;
+    role: AutoOntologyRole;
+    accountType: DataphinAccountType;
+    delegationUid: string;
+    source: 'local' | 'sso';
+    password?: string;
+  }) =>
+    requestJson<{ user: AuthUser }>('/api/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateUser: (
+    id: string,
+    payload: Partial<{
+      name: string;
+      title: string;
+      region: string;
+      role: AutoOntologyRole;
+      accountType: DataphinAccountType;
+      delegationUid: string;
+      banned: boolean;
+      password: string;
+    }>
+  ) =>
+    requestJson<{ user: AuthUser }>(`/api/users/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  saveUserPolicy: (userId: string, tableId: string, policy: TablePolicy) =>
+    requestJson<{ user: AuthUser }>(`/api/users/${encodeURIComponent(userId)}/policy`, {
+      method: 'PUT',
+      body: JSON.stringify({ tableId, policy }),
+    }),
+  resetPolicies: () =>
+    requestJson<{ users: AuthUser[]; options: SimulatorOptions }>('/api/policies/reset', {
+      method: 'POST',
+    }),
+
+  getOptions: () => requestJson<{ options: SimulatorOptions }>('/api/options'),
+  saveOptions: (options: SimulatorOptions) =>
+    requestJson<{ options: SimulatorOptions }>('/api/options', {
+      method: 'PUT',
+      body: JSON.stringify(options),
+    }),
+
+  getCatalog: (userId?: string) =>
+    requestJson<{
+      effectiveUser: {
+        id: string;
+        name: string;
+        delegationUid: string;
+        accountType: DataphinAccountType;
+        role: AutoOntologyRole;
+      };
+      tables: FilteredCatalogTable[];
+    }>(userId ? `/api/ontology/catalog?userId=${encodeURIComponent(userId)}` : '/api/ontology/catalog'),
+
+  runMcpQuery: async (payload: {
+    question: string;
+    sql: string;
+    simulateUserId?: string;
+    options?: SimulatorOptions;
+  }): Promise<{
+    trace: EvaluationTrace;
+    signedProxyHeadersMasked: Record<string, string>;
+    executionMode: string;
+  }> => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (inMemoryToken) headers.Authorization = `Bearer ${inMemoryToken}`;
+    const resp = await fetch('/api/mcp/query', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    // Both 200 and 403 carry a full structured EvaluationTrace!
+    if (!resp.ok && !data?.trace) {
+      throw new Error(data?.error || `查询失败（HTTP ${resp.status}）`);
+    }
+    return data;
+  },
+
+  listAudit: () => requestJson<{ logs: AuditLogEntry[] }>('/api/audit'),
+  clearAudit: () => requestJson<{ ok: boolean }>('/api/audit', { method: 'DELETE' }),
+};
