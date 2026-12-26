@@ -4,29 +4,27 @@ import {
   Database,
   Download,
   GitBranch,
-  Link2,
   Plus,
   RefreshCw,
   Search,
-  ShieldAlert,
   Sparkles,
   Upload,
   X,
 } from 'lucide-react';
 import {
   api,
-  type EvoConstraint,
-  type EvoMapping,
   type EvoProposal,
-  type EvoRelation,
   type EvoResolveResponse,
-  type EvoTerm,
   type EvoWorkspaceSnapshot,
   type ExternalImportResponse,
   type PgIntrospectBundle,
 } from '../lib/api';
 import type { AutoOntologyRole } from '../types/governance';
 import { EvolutionPanel } from './EvolutionPanel';
+import { TermsVisualView } from './ontology/TermsVisualView';
+import { MappingsVisualView } from './ontology/MappingsVisualView';
+import { RelationsGraphView } from './ontology/RelationsGraphView';
+import type { SaveOntologyChangeInput } from './ontology/ontologyVisualUtils';
 
 interface OntologyViewProps {
   currentUserRole: AutoOntologyRole;
@@ -64,6 +62,7 @@ export function OntologyView({
 
   const [activeTab, setActiveTab] = useState<OntologyTab>('terms');
   const [searchQuery, setSearchQuery] = useState('');
+  const [focusTermId, setFocusTermId] = useState<string | null>(null);
 
   // Concept resolver state
   const [resolveInput, setResolveInput] = useState('');
@@ -421,23 +420,35 @@ export function OntologyView({
     }
   };
 
-  const termMap = useMemo(() => {
-    const map = new Map<string, EvoTerm>();
-    for (const t of snapshot?.terms || []) map.set(t.id, t);
-    return map;
-  }, [snapshot]);
-
-  const mappingsByTerm = useMemo(() => {
-    const map = new Map<string, EvoMapping[]>();
-    for (const m of snapshot?.mappings || []) {
-      const key = m.term_id || '';
-      if (!key) continue;
-      const list = map.get(key) || [];
-      list.push(m);
-      map.set(key, list);
+  const handleSaveVisualChange = async (input: SaveOntologyChangeInput) => {
+    setActionMessage(null);
+    try {
+      const staged = await api.proposeEvoChange({
+        family: input.family,
+        operation: input.operation,
+        record: input.record,
+        reason: input.reason,
+      });
+      if (input.publishImmediately && isAdmin) {
+        const pub = await api.publishEvoProposal(staged.data.id);
+        const nextVer = pub.data.published_version;
+        setActionMessage(`已保存并发布新本体版本 ${nextVer || ''}。`);
+        await Promise.all([loadWorkspace(), loadProposals()]);
+        if (nextVer) setSelectedVersion(nextVer);
+        onOntologyUpdated?.();
+      } else {
+        setActionMessage(
+          isAdmin
+            ? '变更提案已提交至待审核队列，可在「版本演进」中审核发布。'
+            : '变更提案已提交至待审核队列，需管理员审批后发布为新版本。'
+        );
+        if (isAdmin) await loadProposals();
+      }
+    } catch (err) {
+      setActionMessage((err as Error).message || '保存本体变更失败。');
+      throw err;
     }
-    return map;
-  }, [snapshot]);
+  };
 
   const q = searchQuery.trim().toLowerCase();
 
@@ -457,13 +468,13 @@ export function OntologyView({
     );
   }, [snapshot, q]);
 
-  const filteredRelations = useMemo<EvoRelation[]>(() => {
+  const filteredRelations = useMemo(() => {
     const list = snapshot?.relations || [];
     if (!q) return list;
     return list.filter((r) => JSON.stringify(r).toLowerCase().includes(q));
   }, [snapshot, q]);
 
-  const filteredConstraints = useMemo<EvoConstraint[]>(() => {
+  const filteredConstraints = useMemo(() => {
     const list = snapshot?.constraints || [];
     if (!q) return list;
     return list.filter((c) => JSON.stringify(c).toLowerCase().includes(q));
@@ -1358,210 +1369,48 @@ export function OntologyView({
           </div>
         )}
 
-        {/* Terms Tab */}
+        {/* Terms Tab (Visual) */}
         {!loading && snapshot && activeTab === 'terms' && (
-          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-            {filteredTerms.length === 0 ? (
-              <div className="p-10 text-center space-y-2">
-                <p className="text-sm font-medium text-slate-900">
-                  没有符合条件的业务术语
-                </p>
-                <p className="text-xs text-slate-500">
-                  可能是关键词无匹配，或当前角色无权访问对应的数据表。
-                </p>
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-200">
-                {filteredTerms.map((term) => {
-                  const linkedMappings = mappingsByTerm.get(term.id) || [];
-                  return (
-                    <article key={term.id} className="p-5 space-y-2 hover:bg-slate-50/70 transition-colors">
-                      <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-1">
-                        <div className="flex items-baseline gap-2.5 flex-wrap">
-                          <h3 className="text-sm font-semibold text-slate-900">
-                            {term.name || term.id}
-                          </h3>
-                          <span className="font-mono text-xs text-slate-500">
-                            {term.id}
-                          </span>
-                        </div>
-                        <p className="text-xs text-slate-500">
-                          {term.type || 'term'}
-                          <span className="mx-1.5">·</span>
-                          {term.scope || 'default'}
-                          <span className="mx-1.5">·</span>
-                          证据 {term.evidence_refs?.length ?? 0}
-                        </p>
-                      </div>
-                      <p className="text-xs text-slate-600 leading-relaxed">
-                        {term.definition || '暂无定义说明。'}
-                      </p>
-                      <div className="flex flex-col sm:flex-row sm:items-center gap-x-6 gap-y-1 text-xs text-slate-500 pt-1">
-                        {term.aliases && term.aliases.length > 0 && (
-                          <span>别名：{term.aliases.join(' / ')}</span>
-                        )}
-                        {linkedMappings.length > 0 && (
-                          <span className="font-mono text-[11px] text-slate-700">
-                            映射：
-                            {linkedMappings
-                              .map(
-                                (m) =>
-                                  `${m.table}.${m.column}${m.masked_for_user ? ' [脱敏]' : ''}`
-                              )
-                              .join(' · ')}
-                          </span>
-                        )}
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+          <TermsVisualView
+            terms={filteredTerms}
+            mappings={snapshot.mappings}
+            relations={snapshot.relations}
+            constraints={snapshot.constraints}
+            isAdmin={isAdmin}
+            onSaveChange={handleSaveVisualChange}
+            onJumpToMapping={(termId) => {
+              setFocusTermId(termId);
+              setActiveTab('mappings');
+            }}
+            onJumpToRelation={(termId) => {
+              setFocusTermId(termId);
+              setActiveTab('relations');
+            }}
+          />
         )}
 
-        {/* Mappings Tab */}
+        {/* Mappings Tab (Visual Lineage) */}
         {!loading && snapshot && activeTab === 'mappings' && (
-          <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
-            {filteredMappings.length === 0 ? (
-              <div className="p-10 text-center text-xs text-slate-500">
-                当前筛选或权限下没有可见的物理映射记录。
-              </div>
-            ) : (
-              <table className="w-full text-left border-collapse min-w-[760px]">
-                <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
-                    <th className="py-3 px-4">映射 ID / 关联术语</th>
-                    <th className="py-3 px-4">数据源 / 物理表.字段</th>
-                    <th className="py-3 px-4">聚合语义</th>
-                    <th className="py-3 px-4">统计粒度</th>
-                    <th className="py-3 px-4">样例 / 脱敏策略</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 text-xs">
-                  {filteredMappings.map((m) => {
-                    const term = m.term_id ? termMap.get(m.term_id) : undefined;
-                    return (
-                      <tr key={m.id} className="hover:bg-slate-50/70">
-                        <td className="py-3 px-4">
-                          <p className="font-mono font-medium text-slate-900">{m.id}</p>
-                          <p className="text-slate-500 mt-0.5">
-                            {term?.name || m.term_id || '—'}
-                          </p>
-                        </td>
-                        <td className="py-3 px-4">
-                          <p className="font-mono text-slate-900">
-                            {m.table}.{m.column}
-                          </p>
-                          <p className="text-slate-500 mt-0.5">
-                            {m.database_source || 'dataphin'}
-                            <span className="mx-1.5">·</span>
-                            置信度 {m.validation?.confidence || '—'}
-                          </p>
-                        </td>
-                        <td className="py-3 px-4 font-mono text-slate-700">
-                          {m.aggregation_semantics || '—'}
-                        </td>
-                        <td className="py-3 px-4 font-mono text-slate-600">
-                          {m.grain || '—'}
-                        </td>
-                        <td className="py-3 px-4 text-slate-600">
-                          {m.masked_for_user ? (
-                            <span className="text-amber-700 font-medium">
-                              已按策略脱敏（隐藏样例）
-                            </span>
-                          ) : m.sample_values && m.sample_values.length > 0 ? (
-                            <span className="font-mono">
-                              {m.sample_values.join(', ')}
-                            </span>
-                          ) : (
-                            <span className="text-slate-400">未公开样例值</span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            )}
-          </div>
+          <MappingsVisualView
+            terms={snapshot.terms}
+            mappings={filteredMappings}
+            isAdmin={isAdmin}
+            focusTermId={focusTermId}
+            onClearFocus={() => setFocusTermId(null)}
+            onSaveChange={handleSaveVisualChange}
+          />
         )}
 
-        {/* Relations & Constraints Tab */}
+        {/* Relations & Constraints Tab (Interactive Graph) */}
         {!loading && snapshot && activeTab === 'relations' && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
-            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-              <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center gap-2">
-                <Link2 className="w-4 h-4 text-slate-600" />
-                <h3 className="text-xs font-semibold text-slate-900">
-                  实体关系 ({filteredRelations.length})
-                </h3>
-              </div>
-              {filteredRelations.length === 0 ? (
-                <div className="p-8 text-center text-xs text-slate-500">
-                  当前权限下无可见关系记录。
-                </div>
-              ) : (
-                <div className="divide-y divide-slate-200">
-                  {filteredRelations.map((r) => (
-                    <div key={r.id} className="p-4 space-y-1.5 text-xs">
-                      <p className="font-mono font-medium text-slate-900">
-                        {r.source} <span className="text-slate-400">──{r.relation_type}──→</span>{' '}
-                        {r.target}
-                      </p>
-                      {r.connection_condition && (
-                        <p className="font-mono text-[11px] text-slate-600">
-                          {r.connection_condition}
-                        </p>
-                      )}
-                      {r.description && (
-                        <p className="text-slate-500">{r.description}</p>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-              <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center gap-2">
-                <ShieldAlert className="w-4 h-4 text-slate-600" />
-                <h3 className="text-xs font-semibold text-slate-900">
-                  安全与口径约束 ({filteredConstraints.length})
-                </h3>
-              </div>
-              {filteredConstraints.length === 0 ? (
-                <div className="p-8 text-center text-xs text-slate-500">
-                  当前权限下无可见约束记录。
-                </div>
-              ) : (
-                <div className="divide-y divide-slate-200">
-                  {filteredConstraints.map((c) => (
-                    <div key={c.id} className="p-4 space-y-1.5 text-xs">
-                      <div className="flex items-baseline justify-between gap-2">
-                        <span className="font-mono font-medium text-slate-900">{c.id}</span>
-                        <span className="text-slate-500">
-                          {c.severity === 'block' ? '阻断' : '告警'}
-                          <span className="mx-1.5">·</span>
-                          {c.scope || 'global'}
-                        </span>
-                      </div>
-                      <p className="text-slate-700">{c.description}</p>
-                      <p className="text-[11px] text-slate-500">
-                        目标：{c.target || '全局'}
-                        {c.trigger_keywords && c.trigger_keywords.length > 0 && (
-                          <>
-                            <span className="mx-1.5">·</span>
-                            关键词：{c.trigger_keywords.join(' / ')}
-                          </>
-                        )}
-                      </p>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
+          <RelationsGraphView
+            terms={snapshot.terms}
+            relations={filteredRelations}
+            constraints={filteredConstraints}
+            isAdmin={isAdmin}
+            focusTermId={focusTermId}
+            onSaveChange={handleSaveVisualChange}
+          />
         )}
 
         {/* Evidence Tab */}
