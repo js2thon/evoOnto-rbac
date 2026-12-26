@@ -575,3 +575,275 @@ export async function enrichIntrospectedTerms(
     };
   });
 }
+
+export type EvolutionCandidateFamily = 'terms' | 'mappings' | 'relations' | 'constraints';
+
+export interface EvolutionCandidate {
+  family: EvolutionCandidateFamily;
+  operation: 'upsert';
+  record: Record<string, unknown>;
+  reason: string;
+  evidence_trajectory_ids: string[];
+}
+
+export interface VerifiedEvolutionCandidate extends EvolutionCandidate {
+  verdict: 'accept' | 'revise' | 'reject';
+  confidence: number;
+  critique: string;
+}
+
+const VALID_EVO_FAMILIES = new Set<EvolutionCandidateFamily>([
+  'terms',
+  'mappings',
+  'relations',
+  'constraints',
+]);
+
+function compactOntologyForAgent(ontology: {
+  version: string;
+  terms: Record<string, unknown>[];
+  mappings: Record<string, unknown>[];
+  relations: Record<string, unknown>[];
+  constraints: Record<string, unknown>[];
+}) {
+  return {
+    version: ontology.version,
+    terms: ontology.terms.slice(0, 60).map((t) => ({
+      id: t.id,
+      name: t.name,
+      definition: t.definition,
+      aliases: t.aliases,
+    })),
+    mappings: ontology.mappings.slice(0, 80).map((m) => ({
+      id: m.id,
+      term_id: m.term_id,
+      table: m.table,
+      column: m.column,
+      agg: m.aggregation_semantics,
+    })),
+    relations: ontology.relations.slice(0, 40).map((r) => ({
+      id: r.id,
+      source: r.source,
+      type: r.relation_type,
+      target: r.target,
+      on: r.connection_condition,
+    })),
+    constraints: ontology.constraints.slice(0, 40).map((c) => ({
+      id: c.id,
+      target: c.target,
+      severity: c.severity,
+      desc: c.description,
+    })),
+  };
+}
+
+export async function mineTrajectoryEvolutionRound(params: {
+  round: number;
+  totalRounds: number;
+  ontology: {
+    version: string;
+    terms: Record<string, unknown>[];
+    mappings: Record<string, unknown>[];
+    relations: Record<string, unknown>[];
+    constraints: Record<string, unknown>[];
+  };
+  trajectories: {
+    id: string;
+    question: string;
+    sql: string;
+    targetTables: string[];
+    decision: string;
+    httpStatus: number;
+    summary: string;
+  }[];
+  previousFindings: string[];
+}): Promise<{ summary: string; candidates: EvolutionCandidate[] }> {
+  const cfg = requireEffectiveConfig();
+  const compactTrj = params.trajectories.slice(0, 35).map((t) => ({
+    id: t.id,
+    q: t.question,
+    sql: t.sql.slice(0, 400),
+    tables: t.targetTables,
+    status: t.decision,
+    code: t.httpStatus,
+    note: t.summary.slice(0, 180),
+  }));
+
+  const res = await callChatCompletions({
+    ...cfg,
+    timeoutSec: Math.max(cfg.timeoutSec, 45),
+    expectJsonObject: true,
+    messages: [
+      {
+        role: 'system',
+        content: [
+          '你是 EvoOntology 离线自进化系统的「挖掘 Agent（Miner）」。',
+          `当前正在执行第 ${params.round}/${params.totalRounds} 轮演进挖掘。`,
+          '请仔细分析历史查询轨迹中的高频提问别名、SQL 聚合口径、隐式 JOIN 关联关系、重复出现的 WHERE 业务过滤条件，以及失败/澄清/拦截原因。',
+          '只提炼「当前本体中缺失或口径不完整」且有明确轨迹证据支撑的增量候选，严禁重复已有记录，严禁猜测无依据的表名或字段，严禁绕过 RBAC 权限限制。',
+          '输出格式为严格合法的 JSON 对象（不要包含 Markdown）：',
+          '{"summary": "本轮挖掘核心发现的简洁中文总结", "candidates": [{"family": "terms"|"mappings"|"relations"|"constraints", "operation": "upsert", "record": {"id": "...", ...}, "reason": "发现依据与业务价值", "evidence_trajectory_ids": ["trj_..."]}]}',
+          '其中：',
+          '- terms.record: {"id","name","type":"metric|entity|attribute","definition","scope","aliases":[]}',
+          '- mappings.record: {"id","term_id","database_source","table","column","aggregation_semantics","grain"}',
+          '- relations.record: {"id","source","relation_type","target","connection_condition","description"}',
+          '- constraints.record: {"id","target","severity":"warning|strict","trigger_keywords":[],"description"}',
+          '单轮最多输出 8 条高质量候选；如果轨迹没有新信息，candidates 返回空数组 []。',
+        ].join('\n'),
+      },
+      {
+        role: 'user',
+        content: JSON.stringify(
+          {
+            current_ontology: compactOntologyForAgent(params.ontology),
+            previous_round_findings: params.previousFindings.slice(-12),
+            trajectories: compactTrj,
+          },
+          null,
+          2
+        ),
+      },
+    ],
+  });
+
+  const parsed = JSON.parse(extractJsonText(res.text)) as {
+    summary?: string;
+    candidates?: unknown[];
+  };
+  const validTrjIds = new Set(params.trajectories.map((t) => t.id));
+  const rawList = Array.isArray(parsed.candidates) ? parsed.candidates : [];
+  const candidates: EvolutionCandidate[] = [];
+
+  for (const item of rawList.slice(0, 10)) {
+    if (!item || typeof item !== 'object') continue;
+    const c = item as Record<string, unknown>;
+    const family = String(c.family || '') as EvolutionCandidateFamily;
+    if (!VALID_EVO_FAMILIES.has(family)) continue;
+    if (!c.record || typeof c.record !== 'object' || Array.isArray(c.record)) continue;
+    const evidenceIds = Array.isArray(c.evidence_trajectory_ids)
+      ? c.evidence_trajectory_ids.map(String).filter((id) => validTrjIds.has(id))
+      : [];
+    candidates.push({
+      family,
+      operation: 'upsert',
+      record: c.record as Record<string, unknown>,
+      reason: String(c.reason || '基于历史查询轨迹挖掘').slice(0, 400),
+      evidence_trajectory_ids: evidenceIds,
+    });
+  }
+
+  return {
+    summary: String(parsed.summary || `第 ${params.round} 轮共提出 ${candidates.length} 条演进候选。`).slice(0, 400),
+    candidates,
+  };
+}
+
+export async function critiqueEvolutionCandidates(params: {
+  round: number;
+  ontology: {
+    version: string;
+    terms: Record<string, unknown>[];
+    mappings: Record<string, unknown>[];
+    relations: Record<string, unknown>[];
+    constraints: Record<string, unknown>[];
+  };
+  candidates: EvolutionCandidate[];
+  trajectories: {
+    id: string;
+    question: string;
+    sql: string;
+    decision: string;
+    summary: string;
+  }[];
+}): Promise<{ summary: string; verified: VerifiedEvolutionCandidate[] }> {
+  const cfg = requireEffectiveConfig();
+  const res = await callChatCompletions({
+    ...cfg,
+    timeoutSec: Math.max(cfg.timeoutSec, 45),
+    expectJsonObject: true,
+    messages: [
+      {
+        role: 'system',
+        content: [
+          '你是 EvoOntology 离线自进化系统的「审校 Agent（Critic）」。',
+          `请严格审查第 ${params.round} 轮挖掘 Agent 提交的候选本体变更。`,
+          '审查标准：',
+          '1. 证据充分性：必须能从引用的历史轨迹中找到支持依据（无依据或过度臆测直接 reject）；',
+          '2. 一致性与去重：不能与当前已有本体矛盾或纯重复；',
+          '3. 安全合规性：不能建议绕过权限策略、不能放开敏感字段限制；',
+          '4. 如需小幅修正字段/措辞使之更准确，标记为 revise 并给出修订后的 record。',
+          '请输出严格合法 JSON 对象：',
+          '{"summary": "本轮审校结论简洁总结", "reviews": [{"index": 0, "verdict": "accept"|"revise"|"reject", "confidence": 0.0~1.0, "critique": "简洁中文理由", "revised_record": {...可选}}]}',
+        ].join('\n'),
+      },
+      {
+        role: 'user',
+        content: JSON.stringify(
+          {
+            current_ontology: compactOntologyForAgent(params.ontology),
+            candidates: params.candidates.map((c, idx) => ({
+              index: idx,
+              family: c.family,
+              record: c.record,
+              reason: c.reason,
+              evidence_trajectory_ids: c.evidence_trajectory_ids,
+            })),
+            trajectories: params.trajectories.slice(0, 35).map((t) => ({
+              id: t.id,
+              q: t.question,
+              sql: t.sql.slice(0, 350),
+              status: t.decision,
+              note: t.summary.slice(0, 150),
+            })),
+          },
+          null,
+          2
+        ),
+      },
+    ],
+  });
+
+  const parsed = JSON.parse(extractJsonText(res.text)) as {
+    summary?: string;
+    reviews?: {
+      index?: number;
+      verdict?: string;
+      confidence?: number;
+      critique?: string;
+      revised_record?: Record<string, unknown>;
+    }[];
+  };
+
+  const reviewByIdx = new Map<number, NonNullable<typeof parsed.reviews>[number]>();
+  if (Array.isArray(parsed.reviews)) {
+    for (const r of parsed.reviews) {
+      if (typeof r.index === 'number') reviewByIdx.set(r.index, r);
+    }
+  }
+
+  const verified: VerifiedEvolutionCandidate[] = params.candidates.map((c, idx) => {
+    const rev = reviewByIdx.get(idx);
+    const rawVerdict = String(rev?.verdict || 'reject').toLowerCase();
+    const verdict: VerifiedEvolutionCandidate['verdict'] =
+      rawVerdict === 'accept' ? 'accept' : rawVerdict === 'revise' ? 'revise' : 'reject';
+    const rawConf = Number(rev?.confidence ?? (verdict === 'accept' ? 0.75 : 0.4));
+    const confidence = Math.max(0, Math.min(Number.isFinite(rawConf) ? rawConf : 0.5, 1));
+    const finalRecord =
+      verdict === 'revise' && rev?.revised_record && typeof rev.revised_record === 'object'
+        ? rev.revised_record
+        : c.record;
+    return {
+      ...c,
+      record: finalRecord,
+      verdict,
+      confidence,
+      critique: String(rev?.critique || '审校模型未给出详细理由').slice(0, 300),
+    };
+  });
+
+  return {
+    summary: String(parsed.summary || `审校完成：共评审 ${verified.length} 条候选。`).slice(0, 400),
+    verified,
+  };
+}
+

@@ -64,6 +64,15 @@ import {
   testLlmConnection,
   validateLlmBaseUrl,
 } from './server/llmService.ts';
+import {
+  clearTrajectories,
+  computeTrajectoryStats,
+  importExternalTrajectories,
+  listEvolutionRuns,
+  recordQueryTrajectory,
+  runOfflineEvolutionLoop,
+  syncTrajectoriesFromAuditLogs,
+} from './server/evolutionEngine.ts';
 
 dotenv.config();
 
@@ -1187,6 +1196,21 @@ async function startServer(): Promise<void> {
     state.auditLogs = [auditEntry, ...state.auditLogs].slice(0, 200);
     saveState(state);
 
+    recordQueryTrajectory({
+      sourceId: `mcp:${auditEntry.id}`,
+      origin: 'mcp_query',
+      role: effectiveUser.role,
+      question: trace.question,
+      sql: trace.inputSql,
+      targetTables: trace.referencedTables,
+      executionMode: process.env.AUTO_ONTOLOGY_BACKEND_URL ? 'external_proxy_ready' : 'local_policy_engine',
+      decision: trace.decision,
+      httpStatus: trace.httpStatus,
+      returnedRows: trace.resultRows.length,
+      maskedColumns: trace.maskedColumns,
+      summary: trace.decisionReason,
+    });
+
     res.status(trace.httpStatus).json({
       trace,
       signedProxyHeadersMasked: {
@@ -1399,6 +1423,74 @@ async function startServer(): Promise<void> {
       }
     }
   );
+
+  // --- Offline Trajectory-Driven Multi-Round Self-Evolution (admin only) ---
+  app.get('/api/evo/trajectories', requireAuth, requireRole('admin'), (_req, res) => {
+    try {
+      res.json(computeTrajectoryStats());
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '读取查询轨迹失败。' });
+    }
+  });
+
+  app.post('/api/evo/trajectories/sync-audit', requireAuth, requireRole('admin'), (_req, res) => {
+    try {
+      const state = loadState();
+      const result = syncTrajectoriesFromAuditLogs(state.auditLogs);
+      res.json({ ...result, stats: computeTrajectoryStats() });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '同步审计轨迹失败。' });
+    }
+  });
+
+  app.post('/api/evo/trajectories/import', requireAuth, requireRole('admin'), (req, res) => {
+    try {
+      const content = String(req.body?.content || '');
+      const result = importExternalTrajectories(content);
+      res.json({ ...result, stats: computeTrajectoryStats() });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message || '导入轨迹文件失败。' });
+    }
+  });
+
+  app.delete('/api/evo/trajectories', requireAuth, requireRole('admin'), (_req, res) => {
+    try {
+      clearTrajectories();
+      res.json({ ok: true, stats: computeTrajectoryStats() });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '清空轨迹失败。' });
+    }
+  });
+
+  app.get('/api/evo/evolution/runs', requireAuth, requireRole('admin'), (_req, res) => {
+    try {
+      res.json({ runs: listEvolutionRuns() });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '读取自进化历史失败。' });
+    }
+  });
+
+  app.post('/api/evo/evolution/run', requireAuth, requireRole('admin'), async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        rounds?: number;
+        minConfidence?: number;
+        maxTrajectories?: number;
+        mode?: 'stage_proposals' | 'auto_publish';
+      };
+      const run = await runOfflineEvolutionLoop({
+        adminUser: req.caller!.user,
+        rounds: Number(body.rounds || 2),
+        minConfidence: Number(body.minConfidence ?? 0.7),
+        maxTrajectories: Number(body.maxTrajectories || 40),
+        mode: body.mode === 'auto_publish' ? 'auto_publish' : 'stage_proposals',
+      });
+      res.json({ run });
+    } catch (err) {
+      const status = (err as Error & { status?: number }).status || 500;
+      res.status(status).json({ error: (err as Error).message || '离线自进化执行失败。' });
+    }
+  });
 
   app.get('/api/evo/introspect/postgres/status', requireAuth, requireRole('admin'), (_req, res) => {
     res.json({
@@ -1623,6 +1715,18 @@ async function startServer(): Promise<void> {
       });
 
       if (plan.needs_clarification || !plan.sql.trim()) {
+        recordQueryTrajectory({
+          origin: 'ai_ask',
+          role: caller.role,
+          question,
+          sql: '',
+          usedTerms: plan.used_terms || [],
+          executionMode: 'clarification',
+          decision: 'clarification',
+          httpStatus: 200,
+          returnedRows: 0,
+          summary: plan.clarification_question || plan.reasoning || '授权本体不足以生成 SQL',
+        });
         res.json({
           answer: plan.clarification_question || '当前授权本体范围不足以回答该问题，请补充信息或联系管理员授权。',
           sql: '',
@@ -1688,6 +1792,18 @@ async function startServer(): Promise<void> {
             isBaseline: false,
           });
           saveState(state);
+          recordQueryTrajectory({
+            origin: 'ai_ask',
+            role: caller.role,
+            question,
+            sql,
+            usedTerms: plan.used_terms || [],
+            executionMode: 'postgres_live',
+            decision: errStatus === 403 ? 'deny' : 'error',
+            httpStatus: errStatus,
+            returnedRows: 0,
+            summary: errMsg,
+          });
           res.status(errStatus).json({ error: errMsg, sql, usedTerms: plan.used_terms });
           return;
         }
@@ -1729,6 +1845,20 @@ async function startServer(): Promise<void> {
             trace,
           });
           saveState(state);
+          recordQueryTrajectory({
+            origin: 'ai_ask',
+            role: caller.role,
+            question,
+            sql: executedSql,
+            targetTables: trace.referencedTables,
+            usedTerms: plan.used_terms || [],
+            executionMode,
+            decision: 'deny',
+            httpStatus: 403,
+            returnedRows: 0,
+            maskedColumns,
+            summary: trace.decisionReason,
+          });
           res.json({
             answer: `权限策略已拦截该查询：${trace.decisionReason}`,
             sql: executedSql,
@@ -1778,6 +1908,20 @@ async function startServer(): Promise<void> {
         isBaseline: false,
       });
       saveState(state);
+
+      recordQueryTrajectory({
+        origin: 'ai_ask',
+        role: caller.role,
+        question,
+        sql: executedSql,
+        usedTerms: plan.used_terms || [],
+        executionMode,
+        decision,
+        httpStatus,
+        returnedRows: rows.length,
+        maskedColumns,
+        summary: `AI 智能问答 (${executionMode}) · 返回 ${rows.length} 行`,
+      });
 
       res.json({
         answer,

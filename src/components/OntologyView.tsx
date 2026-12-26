@@ -26,6 +26,7 @@ import {
   type PgIntrospectBundle,
 } from '../lib/api';
 import type { AutoOntologyRole } from '../types/governance';
+import { EvolutionPanel } from './EvolutionPanel';
 
 interface OntologyViewProps {
   currentUserRole: AutoOntologyRole;
@@ -33,7 +34,7 @@ interface OntologyViewProps {
   onOntologyUpdated?: () => void;
 }
 
-type OntologyTab = 'terms' | 'mappings' | 'relations' | 'evidence' | 'proposals';
+type OntologyTab = 'terms' | 'mappings' | 'relations' | 'evidence' | 'evolution' | 'proposals';
 type ProposalFamily = 'terms' | 'mappings' | 'relations' | 'constraints';
 
 const FAMILY_LABELS: Record<ProposalFamily, string> = {
@@ -1305,6 +1306,7 @@ export function OntologyView({
                   })`,
                 ],
                 ['evidence', `验证证据 (${snapshot?.counts.evidence ?? 0})`],
+                ['evolution', '轨迹自进化'],
                 [
                   'proposals',
                   `版本演进${isAdmin && pendingCount > 0 ? ` (${pendingCount})` : ''}`,
@@ -1326,7 +1328,7 @@ export function OntologyView({
             ))}
           </div>
 
-          {activeTab !== 'proposals' && (
+          {activeTab !== 'proposals' && activeTab !== 'evolution' && (
             <div className="relative w-full md:w-72">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
@@ -1603,6 +1605,25 @@ export function OntologyView({
               </div>
             )}
           </div>
+        )}
+
+        {/* Offline Trajectory Self-Evolution Tab */}
+        {activeTab === 'evolution' && (
+          <EvolutionPanel
+            isAdmin={isAdmin}
+            onProposalsCreated={() => {
+              void loadProposals();
+            }}
+            onVersionPublished={(version) => {
+              void loadWorkspace();
+              setSelectedVersion(version);
+              onOntologyUpdated?.();
+            }}
+            onGoToProposals={() => {
+              void loadProposals();
+              setActiveTab('proposals');
+            }}
+          />
         )}
 
         {/* Evolution Proposals Tab */}

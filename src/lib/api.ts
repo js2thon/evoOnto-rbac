@@ -367,7 +367,106 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  getTrajectories: () => requestJson<TrajectoryStats>('/api/evo/trajectories'),
+  syncAuditTrajectories: () =>
+    requestJson<{ added: number; total: number; stats: TrajectoryStats }>(
+      '/api/evo/trajectories/sync-audit',
+      { method: 'POST' }
+    ),
+  importTrajectories: (content: string) =>
+    requestJson<{ added: number; total: number; skipped: number; stats: TrajectoryStats }>(
+      '/api/evo/trajectories/import',
+      { method: 'POST', body: JSON.stringify({ content }) }
+    ),
+  clearTrajectories: () =>
+    requestJson<{ ok: boolean; stats: TrajectoryStats }>('/api/evo/trajectories', {
+      method: 'DELETE',
+    }),
+  listEvolutionRuns: () =>
+    requestJson<{ runs: EvolutionRunReport[] }>('/api/evo/evolution/runs'),
+  runOfflineEvolution: (payload: {
+    rounds: number;
+    minConfidence: number;
+    maxTrajectories: number;
+    mode: 'stage_proposals' | 'auto_publish';
+  }) =>
+    requestJson<{ run: EvolutionRunReport }>('/api/evo/evolution/run', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };
+
+export interface QueryTrajectory {
+  id: string;
+  sourceId?: string;
+  timestamp: string;
+  origin: 'ai_ask' | 'mcp_query' | 'audit_sync' | 'imported';
+  role: string;
+  question: string;
+  sql: string;
+  targetTables: string[];
+  usedTerms: string[];
+  executionMode: string;
+  decision: 'allow' | 'filtered' | 'deny' | 'error' | 'clarification';
+  httpStatus: number;
+  returnedRows: number;
+  maskedColumns: string[];
+  summary: string;
+}
+
+export interface TrajectoryStats {
+  total: number;
+  allowCount: number;
+  filteredCount: number;
+  denyCount: number;
+  errorOrClarifyCount: number;
+  topTables: { table: string; count: number }[];
+  frequentWhereClauses: { clause: string; count: number }[];
+  frequentJoinPairs: { pair: string; count: number }[];
+  recent: QueryTrajectory[];
+}
+
+export interface EvolutionCandidateItem {
+  family: 'terms' | 'mappings' | 'relations' | 'constraints';
+  operation: 'upsert';
+  record: Record<string, unknown>;
+  reason: string;
+  evidence_trajectory_ids: string[];
+  verdict: 'accept' | 'revise' | 'reject';
+  confidence: number;
+  critique: string;
+}
+
+export interface EvolutionRoundReport {
+  round: number;
+  trajectoriesAnalyzed: number;
+  minerSummary: string;
+  criticSummary: string;
+  proposedCount: number;
+  acceptedCount: number;
+  revisedCount: number;
+  rejectedCount: number;
+  durationMs: number;
+  candidates: EvolutionCandidateItem[];
+}
+
+export interface EvolutionRunReport {
+  id: string;
+  startedAt: string;
+  finishedAt: string;
+  triggeredBy: string;
+  baseVersion: string;
+  publishedVersion: string | null;
+  mode: 'stage_proposals' | 'auto_publish';
+  roundsRequested: number;
+  minConfidence: number;
+  trajectoriesConsidered: number;
+  stagedProposalIds: string[];
+  totalAccepted: number;
+  totalRejected: number;
+  status: 'completed' | 'completed_no_changes';
+  rounds: EvolutionRoundReport[];
+}
 
 export interface LlmConfigPublic {
   enabled: boolean;
