@@ -3,6 +3,7 @@ import type {
   AutoOntologyRole,
   DataphinAccountType,
   EvaluationTrace,
+  OntologyTableDef,
   RowPredicateRule,
   SimulatorOptions,
   TablePolicy,
@@ -312,7 +313,67 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  getOntologyTables: () =>
+    requestJson<{ tables: OntologyTableDef[] }>('/api/ontology/tables'),
+  importExternalOntology: (payload: {
+    content: string;
+    format: 'auto' | 'evo_json' | 'json_ld' | 'turtle' | 'yaml';
+    commit: boolean;
+  }) =>
+    requestJson<ExternalImportResponse>('/api/evo/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  exportEvoVersion: (version?: string) =>
+    requestJson<Record<string, unknown>>(
+      version
+        ? `/api/evo/export?version=${encodeURIComponent(version)}`
+        : '/api/evo/export'
+    ),
+  getAiStatus: () =>
+    requestJson<{ geminiConfigured: boolean; pgConfigured: boolean; model: string }>(
+      '/api/ai/status'
+    ),
+  askOntologyAi: (question: string) =>
+    requestJson<AiAskResponse>('/api/ai/ask', {
+      method: 'POST',
+      body: JSON.stringify({ question }),
+    }),
 };
+
+export interface ExternalImportResponse {
+  bundle: {
+    detected_format: 'evo_json' | 'json_ld' | 'turtle' | 'yaml';
+    terms: EvoTerm[];
+    mappings: EvoMapping[];
+    relations: EvoRelation[];
+    constraints: EvoConstraint[];
+    evidence: EvoEvidence[];
+    warnings: string[];
+  };
+  committed: {
+    base_version: string;
+    published_version: string;
+    published_by: string;
+    merged_counts: Record<string, number>;
+  } | null;
+}
+
+export interface AiAskResponse {
+  answer: string;
+  sql: string;
+  executionMode: 'postgres_live' | 'local_policy_engine' | 'sql_only' | 'clarification';
+  usedTerms: string[];
+  reasoning: string;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  maskedColumns: string[];
+  appliedFilters: string[];
+  decision?: 'allow' | 'filtered' | 'deny';
+  httpStatus?: number;
+  ontologyVersion: string;
+  hiddenItemsForCaller: number;
+}
 
 export interface PgIntrospectRequest {
   useEnv?: boolean;
@@ -326,6 +387,7 @@ export interface PgIntrospectRequest {
   tableFilter?: string;
   maxTables?: number;
   commit?: boolean;
+  enrichWithAi?: boolean;
 }
 
 export interface PgIntrospectBundle {

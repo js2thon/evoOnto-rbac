@@ -18,10 +18,12 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Network,
+  MessageSquare,
 } from 'lucide-react';
 import {
   AuditLogEntry,
   NavView,
+  OntologyTableDef,
   SimulatorOptions,
   UserProfile,
 } from './types/governance';
@@ -45,6 +47,7 @@ import { SimulatorView } from './components/SimulatorView';
 import { BlueprintView } from './components/BlueprintView';
 import { AuditView } from './components/AuditView';
 import { OntologyView } from './components/OntologyView';
+import { AskView } from './components/AskView';
 
 interface NavSection {
   key: string;
@@ -60,6 +63,7 @@ const NAV_SECTIONS: NavSection[] = [
     subtitle: 'Ontology Studio',
     items: [
       { id: 'ontology', label: '本体中心', routeHint: '/ontology', icon: Network },
+      { id: 'ask', label: '智能问答', routeHint: '/ask', icon: MessageSquare },
     ],
   },
   {
@@ -94,6 +98,7 @@ const NAV_SECTIONS: NavSection[] = [
 
 const VIEW_TITLES: Record<NavView, string> = {
   ontology: 'EvoOntology 本体中心',
+  ask: '本体智能问答',
   overview: '方案架构总览',
   sso: 'SSO 单点登录与 API Token 管理',
   users: '用户目录与 RBAC 角色管理',
@@ -105,6 +110,7 @@ const VIEW_TITLES: Record<NavView, string> = {
 
 const VIEW_SECTION_LABELS: Record<NavView, string> = {
   ontology: '本体管理',
+  ask: '本体管理',
   overview: '内容配置',
   simulator: '内容配置',
   blueprint: '内容配置',
@@ -124,6 +130,7 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
   const [users, setUsers] = useState<AuthUser[]>([]);
+  const [ontologyTables, setOntologyTables] = useState<OntologyTableDef[]>(ONTOLOGY_TABLES);
   const [options, setOptions] = useState<SimulatorOptions>(DEFAULT_SIMULATOR_OPTIONS);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
 
@@ -134,15 +141,28 @@ export default function App() {
       .catch((err) => setBootError((err as Error).message || '无法连接后端服务。'));
   }, []);
 
+  const refreshOntologyTables = useCallback(async () => {
+    try {
+      const res = await api.getOntologyTables();
+      if (Array.isArray(res.tables) && res.tables.length > 0) {
+        setOntologyTables(res.tables);
+      }
+    } catch {
+      // Keep current tables on transient error
+    }
+  }, []);
+
   const refreshWorkspace = useCallback(async () => {
-    const [usersRes, optionsRes, auditRes] = await Promise.all([
+    const [usersRes, optionsRes, auditRes, tablesRes] = await Promise.all([
       api.listUsers(),
       api.getOptions(),
       api.listAudit(),
+      api.getOntologyTables().catch(() => ({ tables: ONTOLOGY_TABLES })),
     ]);
     setUsers(usersRes.users);
     setOptions(optionsRes.options);
     setAuditLogs(auditRes.logs);
+    setOntologyTables(tablesRes.tables);
   }, []);
 
   const handleAuthenticated = async (user: AuthUser) => {
@@ -197,10 +217,10 @@ export default function App() {
         .catch(() => refreshWorkspace());
     }
 
-    for (const tbl of ONTOLOGY_TABLES) {
+    for (const tbl of ontologyTables) {
       const prevPolicy = existing.policies[tbl.id];
       const nextPolicy = updated.policies[tbl.id];
-      if (JSON.stringify(prevPolicy) !== JSON.stringify(nextPolicy)) {
+      if (nextPolicy && JSON.stringify(prevPolicy) !== JSON.stringify(nextPolicy)) {
         api.saveUserPolicy(userId, tbl.id, nextPolicy).catch(() => refreshWorkspace());
       }
     }
@@ -471,13 +491,25 @@ export default function App() {
             <OntologyView
               currentUserRole={currentUser.role}
               onNavigatePolicies={() => handleNavigate('policies')}
+              onOntologyUpdated={() => {
+                void refreshOntologyTables();
+              }}
+            />
+          )}
+
+          {activeView === 'ask' && (
+            <AskView
+              onAuditUpdated={() => {
+                api.listAudit().then((r) => setAuditLogs(r.logs)).catch(() => {});
+              }}
+              onNavigateOntology={() => handleNavigate('ontology')}
             />
           )}
 
           {activeView === 'overview' && (
             <OverviewView
               visibleUserCount={users.length}
-              tableCount={ONTOLOGY_TABLES.length}
+              tableCount={ontologyTables.length}
               auditCount={auditLogs.length}
               onNavigate={handleNavigate}
             />
@@ -503,7 +535,7 @@ export default function App() {
           {activeView === 'policies' && (
             <PoliciesView
               users={users}
-              tables={ONTOLOGY_TABLES}
+              tables={ontologyTables}
               onUpdateUser={handleUpdateUserPolicy}
               onAddUser={handleAddUser}
               onResetDefaults={handleResetDefaults}
@@ -514,7 +546,7 @@ export default function App() {
             <SimulatorView
               currentUserRole={currentUser.role}
               users={users}
-              tables={ONTOLOGY_TABLES}
+              tables={ontologyTables}
               options={options}
               onOptionsChange={handleOptionsChange}
               onAuditUpdated={() => {

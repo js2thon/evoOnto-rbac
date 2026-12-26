@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import type { TablePolicy } from '../src/types/governance.ts';
+import type { OntologyTableDef, TableColumnDef, TablePolicy } from '../src/types/governance.ts';
 import type { ServerUserRecord } from './store.ts';
 
 export type EvoFamily = 'terms' | 'mappings' | 'relations' | 'constraints' | 'evidence';
@@ -622,4 +622,125 @@ export function commitLocalBundle(
     published_by: adminUid,
     merged_counts: mergedCounts,
   };
+}
+
+export function exportRawVersion(requestedVersion?: string): {
+  version: string;
+  terms: Record<string, unknown>[];
+  mappings: Record<string, unknown>[];
+  relations: Record<string, unknown>[];
+  constraints: Record<string, unknown>[];
+  evidence: Record<string, unknown>[];
+} {
+  const wsDir = resolveWorkspaceDir();
+  const { version, records } = loadRawRecords(wsDir, requestedVersion);
+  return {
+    version,
+    ...records,
+  };
+}
+
+export function listDynamicOntologyTables(baseTables: OntologyTableDef[]): OntologyTableDef[] {
+  const wsDir = resolveWorkspaceDir();
+  const { records } = loadRawRecords(wsDir);
+  const byFull = new Map<string, OntologyTableDef>();
+  const byShort = new Map<string, OntologyTableDef>();
+
+  for (const t of baseTables) {
+    byFull.set(t.fullName.toLowerCase(), t);
+    byShort.set(t.id.toLowerCase(), t);
+    byShort.set(t.tableName.toLowerCase(), t);
+  }
+
+  const termById = new Map<string, Record<string, unknown>>();
+  for (const t of records.terms) {
+    const id = String(t.id || '');
+    if (id) termById.set(id, t);
+  }
+
+  const grouped = new Map<string, Record<string, unknown>[]>();
+  for (const m of records.mappings) {
+    const full = String(m.table || '').trim();
+    const col = String(m.column || '').trim();
+    if (!full || !col) continue;
+    const list = grouped.get(full) || [];
+    list.push(m);
+    grouped.set(full, list);
+  }
+
+  const merged: OntologyTableDef[] = baseTables.map((t) => ({
+    ...t,
+    columns: [...t.columns],
+    terms: [...t.terms],
+  }));
+
+  for (const [fullName, maps] of grouped.entries()) {
+    const lowFull = fullName.toLowerCase();
+    const parts = fullName.split('.');
+    const schemaName = parts.length > 1 ? parts[0] : 'public';
+    const tableName = parts.length > 1 ? parts[parts.length - 1] : fullName;
+    const existing = byFull.get(lowFull) || byShort.get(tableName.toLowerCase());
+
+    if (existing) {
+      // Skip duplicating baseline demo tables (still enrich missing columns if any)
+      const target = merged.find((t) => t.id === existing.id);
+      if (target) {
+        for (const m of maps) {
+          const colName = String(m.column || '').trim();
+          if (!colName || target.columns.some((c) => c.name.toLowerCase() === colName.toLowerCase())) {
+            continue;
+          }
+          const term = termById.get(String(m.term_id || ''));
+          target.columns.push({
+            name: colName,
+            label: String(term?.name || colName),
+            type: String(term?.type || 'attribute'),
+            sensitive: isSensitiveCol(colName),
+            sampleValues: [],
+            description: String(term?.definition || `来自本体映射 ${fullName}.${colName}`),
+          });
+        }
+      }
+      continue;
+    }
+
+    const columns: TableColumnDef[] = [];
+    const termLabels: string[] = [];
+    const seenCols = new Set<string>();
+    for (const m of maps) {
+      const colName = String(m.column || '').trim();
+      if (!colName || seenCols.has(colName.toLowerCase())) continue;
+      seenCols.add(colName.toLowerCase());
+      const term = termById.get(String(m.term_id || ''));
+      const label = String(term?.name || colName);
+      if (term?.name) termLabels.push(String(term.name));
+      columns.push({
+        name: colName,
+        label,
+        type: String(term?.type || 'attribute'),
+        sensitive: isSensitiveCol(colName),
+        sampleValues: [],
+        description: String(term?.definition || `来自本体映射 ${fullName}.${colName}`),
+      });
+    }
+
+    const id = `${schemaName}_${tableName}`.toLowerCase().replace(/[^a-z0-9_]+/g, '_');
+    const source = String(maps[0]?.database_source || 'postgresql');
+    merged.push({
+      id,
+      catalog: source,
+      project: schemaName,
+      tableName,
+      fullName,
+      displayName: `${tableName}`,
+      domain: schemaName,
+      description: `从本体工作区自动同步的表（数据源：${source}，共 ${columns.length} 列）。`,
+      terms: termLabels.slice(0, 8),
+      disableSelectStar: true,
+      columns,
+      rows: [],
+    });
+  }
+
+  return merged;
 }

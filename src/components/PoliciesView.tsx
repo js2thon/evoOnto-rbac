@@ -37,7 +37,24 @@ export function PoliciesView({
 
   const activeUser = users.find((u) => u.id === selectedUserId) ?? users[0];
   const activeTable = tables.find((t) => t.id === selectedTableId) ?? tables[0];
-  const activePolicy = activeUser?.policies[activeTable.id];
+
+  const makeDefaultPolicy = (table: OntologyTableDef) => {
+    const cols: Record<string, ColumnAccess> = {};
+    for (const c of table.columns) {
+      cols[c.name] = c.sensitive ? 'mask' : 'allow';
+    }
+    return {
+      visible: activeUser?.role === 'admin',
+      allowSampleValues: false,
+      rowRule: null,
+      columns: cols,
+    };
+  };
+
+  const activePolicy =
+    activeUser && activeTable
+      ? activeUser.policies[activeTable.id] || makeDefaultPolicy(activeTable)
+      : undefined;
 
   const handleCreateUser = (e: React.FormEvent) => {
     e.preventDefault();
@@ -83,42 +100,49 @@ export function PoliciesView({
   };
 
   const setColumnAccess = (colName: string, access: ColumnAccess) => {
-    onUpdateUser(activeUser.id, (prev) => ({
-      ...prev,
-      policies: {
-        ...prev.policies,
-        [activeTable.id]: {
-          ...prev.policies[activeTable.id],
-          columns: {
-            ...prev.policies[activeTable.id].columns,
-            [colName]: access,
+    onUpdateUser(activeUser.id, (prev) => {
+      const existing = prev.policies[activeTable.id] || makeDefaultPolicy(activeTable);
+      return {
+        ...prev,
+        policies: {
+          ...prev.policies,
+          [activeTable.id]: {
+            ...existing,
+            columns: {
+              ...existing.columns,
+              [colName]: access,
+            },
           },
         },
-      },
-    }));
+      };
+    });
   };
 
-  const updateRowFilter = (value: string) => {
+  const updateRowFilter = (column: string, value: string) => {
     const trimmed = value.trim();
-    onUpdateUser(activeUser.id, (prev) => ({
-      ...prev,
-      policies: {
-        ...prev.policies,
-        [activeTable.id]: {
-          ...prev.policies[activeTable.id],
-          rowRule: trimmed
-            ? {
-                column: 'region',
-                operator: trimmed.includes(',') ? 'IN' : '=',
-                values: trimmed
-                  .split(',')
-                  .map((s) => s.trim())
-                  .filter(Boolean),
-              }
-            : null,
+    const targetCol = column || (activeTable.columns.some((c) => c.name === 'region') ? 'region' : activeTable.columns[0]?.name || 'region');
+    onUpdateUser(activeUser.id, (prev) => {
+      const existing = prev.policies[activeTable.id] || makeDefaultPolicy(activeTable);
+      return {
+        ...prev,
+        policies: {
+          ...prev.policies,
+          [activeTable.id]: {
+            ...existing,
+            rowRule: trimmed
+              ? {
+                  column: targetCol,
+                  operator: trimmed.includes(',') ? 'IN' : '=',
+                  values: trimmed
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                }
+              : null,
+          },
         },
-      },
-    }));
+      };
+    });
   };
 
   return (
@@ -364,16 +388,19 @@ export function PoliciesView({
                       type="checkbox"
                       checked={activePolicy.visible}
                       onChange={(e) =>
-                        onUpdateUser(activeUser.id, (prev) => ({
-                          ...prev,
-                          policies: {
-                            ...prev.policies,
-                            [activeTable.id]: {
-                              ...prev.policies[activeTable.id],
-                              visible: e.target.checked,
+                        onUpdateUser(activeUser.id, (prev) => {
+                          const existing = prev.policies[activeTable.id] || makeDefaultPolicy(activeTable);
+                          return {
+                            ...prev,
+                            policies: {
+                              ...prev.policies,
+                              [activeTable.id]: {
+                                ...existing,
+                                visible: e.target.checked,
+                              },
                             },
-                          },
-                        }))
+                          };
+                        })
                       }
                       className="w-4 h-4 accent-blue-700 rounded"
                     />
@@ -384,16 +411,19 @@ export function PoliciesView({
                       type="checkbox"
                       checked={activePolicy.allowSampleValues}
                       onChange={(e) =>
-                        onUpdateUser(activeUser.id, (prev) => ({
-                          ...prev,
-                          policies: {
-                            ...prev.policies,
-                            [activeTable.id]: {
-                              ...prev.policies[activeTable.id],
-                              allowSampleValues: e.target.checked,
+                        onUpdateUser(activeUser.id, (prev) => {
+                          const existing = prev.policies[activeTable.id] || makeDefaultPolicy(activeTable);
+                          return {
+                            ...prev,
+                            policies: {
+                              ...prev.policies,
+                              [activeTable.id]: {
+                                ...existing,
+                                allowSampleValues: e.target.checked,
+                              },
                             },
-                          },
-                        }))
+                          };
+                        })
                       }
                       className="w-4 h-4 accent-blue-700 rounded"
                     />
@@ -403,20 +433,46 @@ export function PoliciesView({
 
                 <div className="space-y-1">
                   <label className="block text-xs text-slate-500">
-                    行级过滤值（region 字段，留空表示全量）
+                    行级过滤（字段 + 取值，留空表示全量）
                   </label>
-                  <input
-                    type="text"
-                    disabled={!activeTable.columns.some((c) => c.name === 'region')}
-                    value={activePolicy.rowRule ? activePolicy.rowRule.values.join(', ') : ''}
-                    onChange={(e) => updateRowFilter(e.target.value)}
-                    placeholder={
-                      activeTable.columns.some((c) => c.name === 'region')
-                        ? '例：华东 或 华东, 华北'
-                        : '该表无 region 行权限字段'
-                    }
-                    className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-lg disabled:bg-slate-100 disabled:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600"
-                  />
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={
+                        activePolicy.rowRule?.column ||
+                        (activeTable.columns.some((c) => c.name === 'region')
+                          ? 'region'
+                          : activeTable.columns[0]?.name || '')
+                      }
+                      onChange={(e) =>
+                        updateRowFilter(
+                          e.target.value,
+                          activePolicy.rowRule ? activePolicy.rowRule.values.join(', ') : ''
+                        )
+                      }
+                      className="px-2 py-1.5 text-xs font-mono border border-slate-300 rounded-lg bg-white max-w-[130px]"
+                    >
+                      {activeTable.columns.map((c) => (
+                        <option key={c.name} value={c.name}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      value={activePolicy.rowRule ? activePolicy.rowRule.values.join(', ') : ''}
+                      onChange={(e) =>
+                        updateRowFilter(
+                          activePolicy.rowRule?.column ||
+                            (activeTable.columns.some((c) => c.name === 'region')
+                              ? 'region'
+                              : activeTable.columns[0]?.name || 'region'),
+                          e.target.value
+                        )
+                      }
+                      placeholder="例：华东 或 华东, 华北"
+                      className="flex-1 min-w-0 px-3 py-1.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  </div>
                 </div>
               </div>
             )}

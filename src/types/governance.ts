@@ -1,5 +1,6 @@
 export type NavView =
   | 'ontology'
+  | 'ask'
   | 'overview'
   | 'sso'
   | 'users'

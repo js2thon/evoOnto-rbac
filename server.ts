@@ -33,8 +33,10 @@ import {
 import {
   browseLocalSemantics,
   commitLocalBundle,
+  exportRawVersion,
   getLocalManifest,
   getLocalWorkspaceSnapshot,
+  listDynamicOntologyTables,
   listLocalProposals,
   publishLocalProposal,
   rejectLocalProposal,
@@ -46,6 +48,17 @@ import {
   isPgEnvConfigured,
   type PgIntrospectInput,
 } from './server/pgIntrospector.ts';
+import {
+  type ExternalOntologyFormat,
+  parseExternalOntology,
+} from './server/ontologyImporter.ts';
+import { executeGuardedPostgresQuery } from './server/pgQueryExecutor.ts';
+import {
+  enrichIntrospectedTerms,
+  isGeminiConfigured,
+  planOntologySql,
+  summarizeQueryAnswer,
+} from './server/geminiService.ts';
 
 dotenv.config();
 
@@ -970,13 +983,22 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: '缺少 tableId 或 policy 参数。' });
       return;
     }
-    if (!ONTOLOGY_TABLES.some((t) => t.id === tableId)) {
+    const validTables = listDynamicOntologyTables(ONTOLOGY_TABLES);
+    if (!validTables.some((t) => t.id === tableId)) {
       res.status(400).json({ error: '未知的本体表 ID。' });
       return;
     }
     user.policies[tableId] = policy;
     saveState(state);
     res.json({ user: sanitizeUser(user) });
+  });
+
+  app.get('/api/ontology/tables', requireAuth, (_req, res) => {
+    try {
+      res.json({ tables: listDynamicOntologyTables(ONTOLOGY_TABLES) });
+    } catch {
+      res.json({ tables: ONTOLOGY_TABLES });
+    }
   });
 
   app.post('/api/policies/reset', requireAuth, requireRole('admin'), (_req, res) => {
@@ -1387,22 +1409,309 @@ async function startServer(): Promise<void> {
       return;
     }
     try {
-      const body = (req.body || {}) as PgIntrospectInput & { commit?: boolean };
+      const body = (req.body || {}) as PgIntrospectInput & {
+        commit?: boolean;
+        enrichWithAi?: boolean;
+      };
       const bundle = await introspectPostgresSchema(body);
+      let aiEnriched = false;
+      if (body.enrichWithAi && bundle.terms.length > 0) {
+        bundle.terms = await enrichIntrospectedTerms(bundle.terms);
+        aiEnriched = true;
+      }
       const committed =
         body.commit && bundle.tables_scanned > 0
           ? commitLocalBundle(bundle, req.caller!.user.delegationUid)
           : null;
-      res.json({ bundle, committed });
+      res.json({ bundle, committed, aiEnriched });
     } catch (err) {
       const message = (err as Error).message || 'PostgreSQL 探查失败。';
+      const status = (err as Error & { status?: number }).status;
       const isUserError =
         message.includes('请填写') ||
         message.includes('非法') ||
         message.includes('端口') ||
         message.includes('不允许连接') ||
         message.includes('PG_ONTOLOGY_URL');
-      res.status(isUserError ? 400 : 502).json({ error: message });
+      res.status(status || (isUserError ? 400 : 502)).json({ error: message });
+    }
+  });
+
+  // External ontology import (EvoOntology JSON / JSON-LD / OWL Turtle / YAML)
+  app.post('/api/evo/import', requireAuth, requireRole('admin'), (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        content?: string;
+        format?: ExternalOntologyFormat;
+        commit?: boolean;
+      };
+      const parsed = parseExternalOntology(String(body.content || ''), body.format || 'auto');
+      const totalItems =
+        parsed.terms.length +
+        parsed.mappings.length +
+        parsed.relations.length +
+        parsed.constraints.length;
+      const committed =
+        body.commit && totalItems > 0
+          ? commitLocalBundle(parsed, req.caller!.user.delegationUid)
+          : null;
+      res.json({ bundle: parsed, committed });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message || '外部本体解析失败。' });
+    }
+  });
+
+  // Export active or specified ontology version as downloadable JSON
+  app.get('/api/evo/export', requireAuth, (req, res) => {
+    try {
+      const version = typeof req.query.version === 'string' ? req.query.version : undefined;
+      const exported = exportRawVersion(version);
+      if (req.caller!.user.role !== 'admin') {
+        // Non-admin callers only export their RBAC-filtered view
+        const filtered = getLocalWorkspaceSnapshot(req.caller!.user, getEvoOptions(), version);
+        res.json({
+          version: filtered.version,
+          terms: filtered.terms,
+          mappings: filtered.mappings,
+          relations: filtered.relations,
+          constraints: filtered.constraints,
+          evidence: filtered.evidence,
+        });
+        return;
+      }
+      res.json(exported);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message || '导出失败。' });
+    }
+  });
+
+  // Ontology-grounded AI Q&A status & execution
+  app.get('/api/ai/status', requireAuth, (_req, res) => {
+    res.json({
+      geminiConfigured: isGeminiConfigured(),
+      pgConfigured: isPgEnvConfigured(),
+      model: 'gemini-helium',
+    });
+  });
+
+  app.post('/api/ai/ask', requireAuth, async (req, res) => {
+    const question = String(req.body?.question || '').trim();
+    if (!question) {
+      res.status(400).json({ error: '请输入要查询的业务问题。' });
+      return;
+    }
+
+    const caller = req.caller!.user;
+    const state = loadState();
+    const evoOpts = getEvoOptions();
+
+    try {
+      // 1. Load RBAC-filtered ontology snapshot so unauthorized items never reach the LLM
+      const snap = getLocalWorkspaceSnapshot(caller, evoOpts);
+      const dynamicTables = listDynamicOntologyTables(ONTOLOGY_TABLES);
+      const extraTables = dynamicTables
+        .filter((t) => caller.role === 'admin' || Boolean(caller.policies[t.id]?.visible))
+        .map((t) => ({
+          fullName: t.fullName,
+          displayName: t.displayName,
+          columns: t.columns
+            .filter((c) => caller.role === 'admin' || (caller.policies[t.id]?.columns?.[c.name] || 'allow') !== 'deny')
+            .map((c) => ({
+              name: c.name,
+              label: c.label,
+              type: c.type,
+              access: caller.role === 'admin' ? 'allow' : caller.policies[t.id]?.columns?.[c.name] || 'allow',
+            })),
+        }));
+
+      // 2. Ask Gemini to plan a read-only SQL query grounded ONLY in authorized ontology
+      const plan = await planOntologySql({
+        question,
+        authorizedOntology: {
+          version: snap.version,
+          terms: snap.terms,
+          mappings: snap.mappings,
+          relations: snap.relations,
+          constraints: snap.constraints,
+        },
+        extraTables,
+      });
+
+      if (plan.needs_clarification || !plan.sql.trim()) {
+        res.json({
+          answer: plan.clarification_question || '当前授权本体范围不足以回答该问题，请补充信息或联系管理员授权。',
+          sql: '',
+          executionMode: 'clarification',
+          usedTerms: plan.used_terms || [],
+          reasoning: plan.reasoning || '',
+          columns: [],
+          rows: [],
+          maskedColumns: [],
+          appliedFilters: [],
+          ontologyVersion: snap.version,
+          hiddenItemsForCaller: snap.hidden_items_for_caller,
+        });
+        return;
+      }
+
+      const sql = plan.sql.trim();
+      const sqlLow = sql.toLowerCase();
+      const isBaselineTableQuery = ONTOLOGY_TABLES.some(
+        (t) => sqlLow.includes(t.tableName.toLowerCase()) || sqlLow.includes(t.fullName.toLowerCase())
+      );
+
+      let columns: string[] = [];
+      let rows: Record<string, unknown>[] = [];
+      let maskedColumns: string[] = [];
+      let appliedFilters: string[] = [];
+      let executionMode: 'postgres_live' | 'local_policy_engine' | 'sql_only' = 'sql_only';
+      let executedSql = sql;
+      let decision: 'allow' | 'filtered' | 'deny' = 'allow';
+      let httpStatus: 200 | 403 = 200;
+
+      // 3. Execute against real PostgreSQL (if configured and targeting non-demo table) or local policy engine
+      if (isPgEnvConfigured() && !isBaselineTableQuery) {
+        try {
+          const pgRes = await executeGuardedPostgresQuery(sql, caller, {
+            blockSelectStar: state.simulatorOptions.blockSelectStar,
+            maxRows: 100,
+          });
+          executionMode = 'postgres_live';
+          executedSql = pgRes.executed_sql;
+          columns = pgRes.columns;
+          rows = pgRes.rows;
+          maskedColumns = pgRes.masked_columns;
+          decision = maskedColumns.length > 0 ? 'filtered' : 'allow';
+        } catch (pgErr) {
+          const errStatus = (pgErr as Error & { status?: number }).status || 502;
+          const errMsg = (pgErr as Error).message || 'PostgreSQL 查询执行失败。';
+          state.auditLogs.unshift({
+            id: `aud_${Date.now().toString(36)}`,
+            timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+            userName: caller.name,
+            delegationUid: caller.delegationUid,
+            role: caller.role,
+            authMethod: req.caller!.authMethod,
+            targetTables: [],
+            question,
+            sql,
+            delegationEnabled: false,
+            decision: errStatus === 403 ? 'deny' : 'filtered',
+            httpStatus: errStatus === 403 ? 403 : 200,
+            returnedRows: 0,
+            summary: errMsg,
+            isBaseline: false,
+          });
+          saveState(state);
+          res.status(errStatus).json({ error: errMsg, sql, usedTerms: plan.used_terms });
+          return;
+        }
+      } else if (isBaselineTableQuery) {
+        const trace = evaluateMcpRequest({
+          user: caller,
+          authMethod: req.caller!.authMethod,
+          question,
+          sql,
+          tables: ONTOLOGY_TABLES,
+          options: state.simulatorOptions,
+        });
+        executionMode = 'local_policy_engine';
+        executedSql = trace.effectiveSql;
+        columns = trace.resultColumns;
+        rows = trace.resultRows;
+        maskedColumns = trace.maskedColumns;
+        appliedFilters = trace.appliedRowFilters;
+        decision = trace.decision;
+        httpStatus = trace.httpStatus;
+
+        if (trace.decision === 'deny') {
+          state.auditLogs.unshift({
+            id: `aud_${Date.now().toString(36)}`,
+            timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+            userName: caller.name,
+            delegationUid: caller.delegationUid,
+            role: caller.role,
+            authMethod: req.caller!.authMethod,
+            targetTables: trace.referencedTables,
+            question,
+            sql: executedSql,
+            delegationEnabled: state.simulatorOptions.enableJdbcDelegation,
+            decision: 'deny',
+            httpStatus: 403,
+            returnedRows: 0,
+            summary: trace.decisionReason,
+            isBaseline: false,
+            trace,
+          });
+          saveState(state);
+          res.json({
+            answer: `权限策略已拦截该查询：${trace.decisionReason}`,
+            sql: executedSql,
+            executionMode,
+            usedTerms: plan.used_terms || [],
+            reasoning: plan.reasoning || '',
+            columns: [],
+            rows: [],
+            maskedColumns,
+            appliedFilters,
+            decision,
+            httpStatus,
+            ontologyVersion: snap.version,
+            hiddenItemsForCaller: snap.hidden_items_for_caller,
+          });
+          return;
+        }
+      }
+
+      // 4. Summarize authorized & masked rows into a crisp Chinese answer
+      const answer =
+        executionMode === 'sql_only'
+          ? '已根据当前授权本体生成只读 SQL。配置服务端环境变量 PG_ONTOLOGY_URL 后即可直接回源 PostgreSQL 执行并返回数据结果。'
+          : await summarizeQueryAnswer({
+              question,
+              sql: executedSql,
+              rows,
+              maskedColumns,
+              appliedFilters,
+            });
+
+      state.auditLogs.unshift({
+        id: `aud_${Date.now().toString(36)}`,
+        timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+        userName: caller.name,
+        delegationUid: caller.delegationUid,
+        role: caller.role,
+        authMethod: req.caller!.authMethod,
+        targetTables: [],
+        question,
+        sql: executedSql,
+        delegationEnabled: state.simulatorOptions.enableJdbcDelegation,
+        decision,
+        httpStatus,
+        returnedRows: rows.length,
+        summary: `AI 智能问答 (${executionMode}) · 返回 ${rows.length} 行`,
+        isBaseline: false,
+      });
+      saveState(state);
+
+      res.json({
+        answer,
+        sql: executedSql,
+        executionMode,
+        usedTerms: plan.used_terms || [],
+        reasoning: plan.reasoning || '',
+        columns,
+        rows,
+        maskedColumns,
+        appliedFilters,
+        decision,
+        httpStatus,
+        ontologyVersion: snap.version,
+        hiddenItemsForCaller: snap.hidden_items_for_caller,
+      });
+    } catch (err) {
+      const status = (err as Error & { status?: number }).status || 500;
+      res.status(status).json({ error: (err as Error).message || '智能问答执行失败。' });
     }
   });
 

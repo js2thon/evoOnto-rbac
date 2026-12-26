@@ -2,6 +2,7 @@ import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Database,
+  Download,
   GitBranch,
   Link2,
   Plus,
@@ -9,6 +10,7 @@ import {
   Search,
   ShieldAlert,
   Sparkles,
+  Upload,
   X,
 } from 'lucide-react';
 import {
@@ -20,6 +22,7 @@ import {
   type EvoResolveResponse,
   type EvoTerm,
   type EvoWorkspaceSnapshot,
+  type ExternalImportResponse,
   type PgIntrospectBundle,
 } from '../lib/api';
 import type { AutoOntologyRole } from '../types/governance';
@@ -27,6 +30,7 @@ import type { AutoOntologyRole } from '../types/governance';
 interface OntologyViewProps {
   currentUserRole: AutoOntologyRole;
   onNavigatePolicies: () => void;
+  onOntologyUpdated?: () => void;
 }
 
 type OntologyTab = 'terms' | 'mappings' | 'relations' | 'evidence' | 'proposals';
@@ -48,6 +52,7 @@ const STATUS_LABELS: Record<EvoProposal['status'], string> = {
 export function OntologyView({
   currentUserRole,
   onNavigatePolicies,
+  onOntologyUpdated,
 }: OntologyViewProps) {
   const isAdmin = currentUserRole === 'admin';
 
@@ -99,9 +104,22 @@ export function OntologyView({
   const [pgSsl, setPgSsl] = useState(false);
   const [pgSchema, setPgSchema] = useState('public');
   const [pgTableFilter, setPgTableFilter] = useState('');
+  const [pgEnrichAi, setPgEnrichAi] = useState(false);
   const [pgBusy, setPgBusy] = useState(false);
   const [pgError, setPgError] = useState<string | null>(null);
   const [pgPreview, setPgPreview] = useState<PgIntrospectBundle | null>(null);
+
+  // External ontology import state (admin only)
+  const [importOpen, setImportOpen] = useState(false);
+  const [importFormat, setImportFormat] = useState<
+    'auto' | 'evo_json' | 'json_ld' | 'turtle' | 'yaml'
+  >('auto');
+  const [importContent, setImportContent] = useState('');
+  const [importBusy, setImportBusy] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importPreview, setImportPreview] = useState<ExternalImportResponse['bundle'] | null>(
+    null
+  );
 
   const loadWorkspace = useCallback(
     async (version?: string) => {
@@ -163,15 +181,19 @@ export function OntologyView({
         schema: pgSchema.trim() || 'public',
         tableFilter: pgTableFilter.trim(),
         commit,
+        enrichWithAi: commit ? pgEnrichAi : false,
       });
       setPgPreview(res.bundle);
       if (commit && res.committed) {
         setPgPassword('');
         setActionMessage(
-          `已从 PostgreSQL 导入 ${res.bundle.tables_scanned} 张表、${res.bundle.columns_scanned} 个字段和 ${res.bundle.foreign_keys_found} 条外键关系，并发布新版本 ${res.committed.published_version}。`
+          `已从 PostgreSQL 导入 ${res.bundle.tables_scanned} 张表、${res.bundle.columns_scanned} 个字段和 ${res.bundle.foreign_keys_found} 条外键关系${
+            pgEnrichAi ? '（已完成 AI 语义补全）' : ''
+          }，并发布新版本 ${res.committed.published_version}。`
         );
         await loadWorkspace();
         setSelectedVersion(res.committed.published_version);
+        onOntologyUpdated?.();
       } else if (!commit && res.bundle.tables_scanned === 0) {
         setPgError(`schema "${res.bundle.schema}" 下未找到匹配的表或视图。`);
       }
@@ -179,6 +201,72 @@ export function OntologyView({
       setPgError((err as Error).message || 'PostgreSQL 只读探查失败。');
     } finally {
       setPgBusy(false);
+    }
+  };
+
+  const handleImportFile = async (file: File | undefined) => {
+    if (!file) return;
+    setImportError(null);
+    setImportPreview(null);
+    if (file.size > 2 * 1024 * 1024) {
+      setImportError('文件大小不能超过 2MB。');
+      return;
+    }
+    const text = await file.text();
+    setImportContent(text);
+    const name = file.name.toLowerCase();
+    if (name.endsWith('.ttl') || name.endsWith('.turtle')) setImportFormat('turtle');
+    else if (name.endsWith('.jsonld')) setImportFormat('json_ld');
+    else if (name.endsWith('.yaml') || name.endsWith('.yml')) setImportFormat('yaml');
+    else if (name.endsWith('.json')) setImportFormat('auto');
+  };
+
+  const handleExternalImport = async (commit: boolean) => {
+    if (!importContent.trim()) {
+      setImportError('请先上传或粘贴外部本体内容。');
+      return;
+    }
+    setImportBusy(true);
+    setImportError(null);
+    setActionMessage(null);
+    try {
+      const res = await api.importExternalOntology({
+        content: importContent,
+        format: importFormat,
+        commit,
+      });
+      setImportPreview(res.bundle);
+      if (commit && res.committed) {
+        setActionMessage(
+          `已导入外部本体（${res.bundle.detected_format}）：术语 ${res.bundle.terms.length}、映射 ${res.bundle.mappings.length}、关系 ${res.bundle.relations.length}，发布新版本 ${res.committed.published_version}。`
+        );
+        setImportContent('');
+        await loadWorkspace();
+        setSelectedVersion(res.committed.published_version);
+        onOntologyUpdated?.();
+      }
+    } catch (err) {
+      setImportError((err as Error).message || '外部本体导入失败。');
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  const handleExport = async () => {
+    try {
+      const ver = selectedVersion || snapshot?.version;
+      const data = await api.exportEvoVersion(ver);
+      const blob = new Blob([JSON.stringify(data, null, 2)], {
+        type: 'application/json;charset=utf-8',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `evo-ontology-${ver || 'active'}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setActionMessage((err as Error).message || '导出本体失败。');
     }
   };
 
@@ -313,6 +401,7 @@ export function OntologyView({
       setActionMessage(`已发布新本体版本 ${nextVer || ''}。`);
       await Promise.all([loadWorkspace(), loadProposals()]);
       if (nextVer) setSelectedVersion(nextVer);
+      onOntologyUpdated?.();
     } catch (err) {
       setActionMessage((err as Error).message || '发布提案失败。');
     }
@@ -426,11 +515,36 @@ export function OntologyView({
               <RefreshCw className="w-3.5 h-3.5" />
               刷新
             </button>
+            <button
+              type="button"
+              onClick={() => void handleExport()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              导出 JSON
+            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => {
+                  setImportOpen((prev) => !prev);
+                  setPgPanelOpen(false);
+                  setProposalOpen(false);
+                  setImportError(null);
+                  setActionMessage(null);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                导入外部本体
+              </button>
+            )}
             {isAdmin && (
               <button
                 type="button"
                 onClick={() => {
                   setPgPanelOpen((prev) => !prev);
+                  setImportOpen(false);
                   setProposalOpen(false);
                   setPgError(null);
                   setActionMessage(null);
@@ -446,6 +560,7 @@ export function OntologyView({
               onClick={() => {
                 setProposalOpen((prev) => !prev);
                 setPgPanelOpen(false);
+                setImportOpen(false);
                 setActionMessage(null);
               }}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
@@ -638,6 +753,16 @@ export function OntologyView({
             </div>
           </div>
 
+          <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={pgEnrichAi}
+              onChange={(e) => setPgEnrichAi(e.target.checked)}
+              className="rounded border-slate-300"
+            />
+            导入发布时使用 AI 自动补全中文术语名称、口径定义与检索别名（需配置服务端 GEMINI_API_KEY）
+          </label>
+
           {pgError && (
             <p className="text-xs text-red-700">{pgError}</p>
           )}
@@ -680,6 +805,117 @@ export function OntologyView({
                   </div>
                 ))}
               </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* External Ontology Import Panel */}
+      {isAdmin && importOpen && (
+        <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+          <div className="flex items-start justify-between gap-4">
+            <div className="space-y-1">
+              <h2 className="text-sm font-semibold text-slate-900">
+                导入外部本体（JSON / JSON-LD / OWL Turtle / YAML）
+              </h2>
+              <p className="text-xs text-slate-500">
+                支持上传文件（最大 2MB）或直接粘贴外部本体定义。先预览解析结果，确认后再合并发布为新版本，不覆盖历史快照。
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setImportOpen(false)}
+              className="p-1.5 text-slate-400 hover:text-slate-700 rounded-md cursor-pointer"
+              aria-label="关闭外部导入面板"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+            <label className="inline-flex items-center gap-2 text-xs text-slate-700">
+              <span>格式</span>
+              <select
+                value={importFormat}
+                onChange={(e) =>
+                  setImportFormat(
+                    e.target.value as 'auto' | 'evo_json' | 'json_ld' | 'turtle' | 'yaml'
+                  )
+                }
+                className="h-9 px-2.5 text-xs bg-white border border-slate-300 rounded-lg"
+              >
+                <option value="auto">自动识别</option>
+                <option value="evo_json">EvoOntology JSON</option>
+                <option value="json_ld">JSON-LD (@graph)</option>
+                <option value="turtle">OWL / RDF Turtle (.ttl)</option>
+                <option value="yaml">YAML</option>
+              </select>
+            </label>
+            <label className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap">
+              <Upload className="w-3.5 h-3.5" />
+              选择本地文件
+              <input
+                type="file"
+                accept=".json,.jsonld,.ttl,.turtle,.yaml,.yml,.txt"
+                className="hidden"
+                onChange={(e) => void handleImportFile(e.target.files?.[0])}
+              />
+            </label>
+          </div>
+
+          <textarea
+            value={importContent}
+            onChange={(e) => setImportContent(e.target.value)}
+            rows={7}
+            placeholder={'粘贴 EvoOntology JSON、JSON-LD、OWL Turtle (.ttl) 或 YAML 内容…'}
+            className="w-full p-3 text-xs font-mono bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+          />
+
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={importBusy || !importContent.trim()}
+              onClick={() => void handleExternalImport(false)}
+              className="h-9 px-4 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg disabled:opacity-50 whitespace-nowrap cursor-pointer"
+            >
+              {importBusy ? '解析中…' : '解析预览'}
+            </button>
+            <button
+              type="button"
+              disabled={
+                importBusy ||
+                !importPreview ||
+                importPreview.terms.length +
+                  importPreview.mappings.length +
+                  importPreview.relations.length +
+                  importPreview.constraints.length ===
+                  0
+              }
+              onClick={() => void handleExternalImport(true)}
+              className="h-9 px-4 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-50 whitespace-nowrap cursor-pointer"
+            >
+              导入并发布新版本
+            </button>
+          </div>
+
+          {importError && <p className="text-xs text-red-700">{importError}</p>}
+
+          {importPreview && (
+            <div className="pt-4 border-t border-slate-200 space-y-2 text-xs text-slate-600">
+              <p>
+                识别格式：<span className="font-mono text-slate-900">{importPreview.detected_format}</span>
+                <span className="mx-1.5">·</span>
+                术语 <span className="font-mono tabular-nums text-slate-900">{importPreview.terms.length}</span>
+                <span className="mx-1.5">·</span>
+                映射 <span className="font-mono tabular-nums text-slate-900">{importPreview.mappings.length}</span>
+                <span className="mx-1.5">·</span>
+                关系 <span className="font-mono tabular-nums text-slate-900">{importPreview.relations.length}</span>
+                <span className="mx-1.5">·</span>
+                约束 <span className="font-mono tabular-nums text-slate-900">{importPreview.constraints.length}</span>
+              </p>
+              {importPreview.warnings.map((w, i) => (
+                <p key={i} className="text-amber-700">{w}</p>
+              ))}
             </div>
           )}
         </section>
