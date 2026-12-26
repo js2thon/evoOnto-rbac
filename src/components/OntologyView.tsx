@@ -188,8 +188,10 @@ export function OntologyView({
         setPgPassword('');
         setActionMessage(
           `已从 PostgreSQL 导入 ${res.bundle.tables_scanned} 张表、${res.bundle.columns_scanned} 个字段和 ${res.bundle.foreign_keys_found} 条外键关系${
-            pgEnrichAi ? '（已完成 AI 语义补全）' : ''
-          }，并发布新版本 ${res.committed.published_version}。`
+            res.aiEnriched ? '（已完成 AI 语义补全）' : ''
+          }，并发布新版本 ${res.committed.published_version}。${
+            res.aiWarning ? ` 提示：${res.aiWarning}` : ''
+          }`
         );
         await loadWorkspace();
         setSelectedVersion(res.committed.published_version);
@@ -760,7 +762,7 @@ export function OntologyView({
               onChange={(e) => setPgEnrichAi(e.target.checked)}
               className="rounded border-slate-300"
             />
-            导入发布时使用 AI 自动补全中文术语名称、口径定义与检索别名（需配置服务端 GEMINI_API_KEY）
+            导入发布时使用 AI 自动补全中文术语名称、口径定义与检索别名（需在「大模型配置」中启用 OpenAI 兼容接口）
           </label>
 
           {pgError && (

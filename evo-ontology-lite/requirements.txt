@@ -3,5 +3,5 @@ uvicorn[standard]>=0.30,<1
 sqlglot>=25,<27
 httpx>=0.27,<1
 pydantic>=2.7,<3
-# Optional: enable PostgreSQL read-only schema introspection in Python gateway
-# psycopg[binary]>=3.1,<4
+# PostgreSQL read-only schema introspection in Python gateway
+psycopg[binary]>=3.1,<4

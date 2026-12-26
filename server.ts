@@ -55,10 +55,15 @@ import {
 import { executeGuardedPostgresQuery } from './server/pgQueryExecutor.ts';
 import {
   enrichIntrospectedTerms,
-  isGeminiConfigured,
+  getActiveLlmModelLabel,
+  getPublicLlmConfig,
+  isLlmConfigured,
   planOntologySql,
+  resolveEffectiveLlmConfig,
   summarizeQueryAnswer,
-} from './server/geminiService.ts';
+  testLlmConnection,
+  validateLlmBaseUrl,
+} from './server/llmService.ts';
 
 dotenv.config();
 
@@ -1395,19 +1400,14 @@ async function startServer(): Promise<void> {
     }
   );
 
-  app.get('/api/evo/introspect/postgres/status', requireAuth, requireRole('admin'), (req, res) => {
-    if (EVO_GATEWAY_URL) {
-      void forwardToEvo(req, res, req.originalUrl);
-      return;
-    }
-    res.json({ envConfigured: isPgEnvConfigured(), mode: 'local_workspace' });
+  app.get('/api/evo/introspect/postgres/status', requireAuth, requireRole('admin'), (_req, res) => {
+    res.json({
+      envConfigured: isPgEnvConfigured(),
+      mode: EVO_GATEWAY_URL ? 'evo_gateway_node_pg' : 'local_workspace',
+    });
   });
 
   app.post('/api/evo/introspect/postgres', requireAuth, requireRole('admin'), async (req, res) => {
-    if (EVO_GATEWAY_URL) {
-      void forwardToEvo(req, res, req.originalUrl);
-      return;
-    }
     try {
       const body = (req.body || {}) as PgIntrospectInput & {
         commit?: boolean;
@@ -1415,15 +1415,24 @@ async function startServer(): Promise<void> {
       };
       const bundle = await introspectPostgresSchema(body);
       let aiEnriched = false;
+      let aiWarning: string | undefined;
       if (body.enrichWithAi && bundle.terms.length > 0) {
-        bundle.terms = await enrichIntrospectedTerms(bundle.terms);
-        aiEnriched = true;
+        if (!isLlmConfigured()) {
+          aiWarning = '尚未配置并启用大模型接口，已跳过 AI 语义补全并按数据库原结构处理。';
+        } else {
+          try {
+            bundle.terms = await enrichIntrospectedTerms(bundle.terms);
+            aiEnriched = true;
+          } catch (aiErr) {
+            aiWarning = `AI 语义补全未完成，已按数据库原结构处理：${(aiErr as Error).message}`;
+          }
+        }
       }
       const committed =
         body.commit && bundle.tables_scanned > 0
           ? commitLocalBundle(bundle, req.caller!.user.delegationUid)
           : null;
-      res.json({ bundle, committed, aiEnriched });
+      res.json({ bundle, committed, aiEnriched, aiWarning });
     } catch (err) {
       const message = (err as Error).message || 'PostgreSQL 探查失败。';
       const status = (err as Error & { status?: number }).status;
@@ -1485,12 +1494,88 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // --- OpenAI-compatible LLM configuration & connectivity test (admin only) ---
+  app.get('/api/llm/config', requireAuth, requireRole('admin'), (_req, res) => {
+    res.json(getPublicLlmConfig());
+  });
+
+  app.put('/api/llm/config', requireAuth, requireRole('admin'), (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        enabled?: boolean;
+        baseUrl?: string;
+        model?: string;
+        apiKey?: string;
+        clearApiKey?: boolean;
+        timeoutSec?: number;
+        temperature?: number;
+      };
+      const state = loadState();
+      const rawBaseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : state.llmConfig.baseUrl;
+      const model = typeof body.model === 'string' ? body.model.trim() : state.llmConfig.model;
+      const enabled = typeof body.enabled === 'boolean' ? body.enabled : state.llmConfig.enabled;
+      const timeoutSec = Math.max(5, Math.min(Number(body.timeoutSec ?? state.llmConfig.timeoutSec ?? 30) || 30, 120));
+      const temperature = Math.max(0, Math.min(Number(body.temperature ?? state.llmConfig.temperature ?? 0.1), 2));
+
+      const validatedBaseUrl = rawBaseUrl ? validateLlmBaseUrl(rawBaseUrl) : '';
+      if (enabled && (!validatedBaseUrl || !model)) {
+        res.status(400).json({ error: '启用大模型前请同时填写 Base URL 和模型名称。' });
+        return;
+      }
+
+      let nextApiKey = state.llmConfig.apiKey;
+      if (body.clearApiKey) {
+        nextApiKey = '';
+      } else if (typeof body.apiKey === 'string' && body.apiKey.trim()) {
+        nextApiKey = body.apiKey.trim();
+      }
+
+      state.llmConfig = {
+        enabled,
+        baseUrl: validatedBaseUrl,
+        model,
+        apiKey: nextApiKey,
+        timeoutSec,
+        temperature: Number.isFinite(temperature) ? temperature : 0.1,
+        updatedAt: new Date().toISOString(),
+      };
+      saveState(state);
+      res.json(getPublicLlmConfig());
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message || '大模型配置校验失败。' });
+    }
+  });
+
+  app.post('/api/llm/test', requireAuth, requireRole('admin'), async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        baseUrl?: string;
+        model?: string;
+        apiKey?: string;
+        timeoutSec?: number;
+      };
+      const result = await testLlmConnection(body);
+      res.json(result);
+    } catch (err) {
+      const status = (err as Error & { status?: number }).status;
+      const msg = (err as Error).message || '大模型连通性测试失败。';
+      const isInputErr =
+        msg.includes('请填写') ||
+        msg.includes('格式非法') ||
+        msg.includes('仅支持') ||
+        msg.includes('不允许');
+      res.status(status || (isInputErr ? 400 : 502)).json({ ok: false, error: msg });
+    }
+  });
+
   // Ontology-grounded AI Q&A status & execution
   app.get('/api/ai/status', requireAuth, (_req, res) => {
+    const eff = resolveEffectiveLlmConfig();
     res.json({
-      geminiConfigured: isGeminiConfigured(),
+      llmConfigured: isLlmConfigured(),
       pgConfigured: isPgEnvConfigured(),
-      model: 'gemini-helium',
+      model: getActiveLlmModelLabel(),
+      source: eff.source,
     });
   });
 

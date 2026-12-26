@@ -11,6 +11,7 @@ import { api, type AiAskResponse } from '../lib/api';
 interface AskViewProps {
   onAuditUpdated: () => void;
   onNavigateOntology: () => void;
+  onNavigateLlm: () => void;
 }
 
 interface QaTurn {
@@ -35,8 +36,9 @@ const SUGGESTED_QUESTIONS = [
   '查询员工基本薪资明细',
 ];
 
-export function AskView({ onAuditUpdated, onNavigateOntology }: AskViewProps) {
-  const [geminiReady, setGeminiReady] = useState<boolean | null>(null);
+export function AskView({ onAuditUpdated, onNavigateOntology, onNavigateLlm }: AskViewProps) {
+  const [llmReady, setLlmReady] = useState<boolean | null>(null);
+  const [activeModel, setActiveModel] = useState<string>('');
   const [pgReady, setPgReady] = useState<boolean>(false);
   const [question, setQuestion] = useState('');
   const [asking, setAsking] = useState(false);
@@ -47,11 +49,12 @@ export function AskView({ onAuditUpdated, onNavigateOntology }: AskViewProps) {
     api
       .getAiStatus()
       .then((s) => {
-        setGeminiReady(s.geminiConfigured);
+        setLlmReady(s.llmConfigured);
+        setActiveModel(s.model || '');
         setPgReady(s.pgConfigured);
       })
       .catch(() => {
-        setGeminiReady(false);
+        setLlmReady(false);
       });
   }, []);
 
@@ -102,13 +105,25 @@ export function AskView({ onAuditUpdated, onNavigateOntology }: AskViewProps) {
             基于当前登录账号可见的 EvoOntology 本体自动生成只读 SQL，经过表/列权限、脱敏与行级过滤后回源执行并总结答案。
           </p>
         </div>
-        <div className="flex items-center gap-4 text-xs text-slate-500 shrink-0">
+        <div className="flex flex-wrap items-center gap-4 text-xs text-slate-500 shrink-0">
+          {activeModel && (
+            <span>
+              模型：<span className="font-mono text-slate-800">{activeModel}</span>
+            </span>
+          )}
           <span>
             执行通道：
             <span className="text-slate-800 font-medium">
               {pgReady ? 'PostgreSQL + 示例策略引擎' : '示例策略引擎'}
             </span>
           </span>
+          <button
+            type="button"
+            onClick={onNavigateLlm}
+            className="text-slate-700 hover:text-slate-900 underline underline-offset-4 cursor-pointer whitespace-nowrap"
+          >
+            大模型配置
+          </button>
           <button
             type="button"
             onClick={onNavigateOntology}
@@ -119,9 +134,18 @@ export function AskView({ onAuditUpdated, onNavigateOntology }: AskViewProps) {
         </div>
       </section>
 
-      {geminiReady === false && (
-        <div className="px-4 py-3 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg">
-          当前环境尚未检测到服务端 <span className="font-mono">GEMINI_API_KEY</span>，请在部署环境变量或 Settings 中配置后发起智能问答。
+      {llmReady === false && (
+        <div className="px-4 py-3 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg flex flex-wrap items-center justify-between gap-2">
+          <span>
+            尚未配置并启用 OpenAI 兼容大模型接口，请先配置 Base URL、模型名称与 API Key 后发起智能问答。
+          </span>
+          <button
+            type="button"
+            onClick={onNavigateLlm}
+            className="font-medium text-amber-900 underline underline-offset-4 cursor-pointer whitespace-nowrap"
+          >
+            前往配置大模型
+          </button>
         </div>
       )}
 

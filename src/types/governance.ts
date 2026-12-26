@@ -2,6 +2,7 @@ export type NavView =
   | 'ontology'
   | 'ask'
   | 'overview'
+  | 'llm'
   | 'sso'
   | 'users'
   | 'policies'

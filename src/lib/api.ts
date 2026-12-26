@@ -104,9 +104,23 @@ async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
     headers.Authorization = `Bearer ${inMemoryToken}`;
   }
   const resp = await fetch(url, { ...init, headers });
-  const data = (await resp.json().catch(() => ({}))) as T & { error?: string };
+  const data = (await resp.json().catch(() => ({}))) as T & {
+    error?: string;
+    detail?: string | { msg?: string }[];
+  };
   if (!resp.ok) {
-    const err = new Error(data.error || `请求失败（HTTP ${resp.status}）`) as Error & {
+    let detailMsg = '';
+    if (typeof data.detail === 'string') {
+      detailMsg = data.detail;
+    } else if (Array.isArray(data.detail) && data.detail.length > 0) {
+      detailMsg = data.detail
+        .map((item) => item?.msg)
+        .filter(Boolean)
+        .join('；');
+    }
+    const err = new Error(
+      data.error || detailMsg || `请求失败（HTTP ${resp.status}）`
+    ) as Error & {
       status?: number;
       data?: T;
     };
@@ -331,15 +345,78 @@ export const api = {
         : '/api/evo/export'
     ),
   getAiStatus: () =>
-    requestJson<{ geminiConfigured: boolean; pgConfigured: boolean; model: string }>(
-      '/api/ai/status'
-    ),
+    requestJson<{
+      llmConfigured: boolean;
+      pgConfigured: boolean;
+      model: string;
+      source: 'web' | 'env' | 'none';
+    }>('/api/ai/status'),
   askOntologyAi: (question: string) =>
     requestJson<AiAskResponse>('/api/ai/ask', {
       method: 'POST',
       body: JSON.stringify({ question }),
     }),
+  getLlmConfig: () => requestJson<LlmConfigPublic>('/api/llm/config'),
+  saveLlmConfig: (payload: LlmConfigUpdateRequest) =>
+    requestJson<LlmConfigPublic>('/api/llm/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  testLlmConfig: (payload: LlmTestRequest) =>
+    requestJson<LlmTestResponse>('/api/llm/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };
+
+export interface LlmConfigPublic {
+  enabled: boolean;
+  configured: boolean;
+  baseUrl: string;
+  model: string;
+  timeoutSec: number;
+  temperature: number;
+  apiKeySet: boolean;
+  apiKeyMasked: string;
+  envFallback: {
+    baseUrlSet: boolean;
+    modelSet: boolean;
+    apiKeySet: boolean;
+  };
+  source: 'web' | 'env' | 'none';
+  updatedAt: string;
+}
+
+export interface LlmConfigUpdateRequest {
+  enabled: boolean;
+  baseUrl: string;
+  model: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  timeoutSec: number;
+  temperature: number;
+}
+
+export interface LlmTestRequest {
+  baseUrl: string;
+  model: string;
+  apiKey?: string;
+  timeoutSec?: number;
+}
+
+export interface LlmTestResponse {
+  ok: boolean;
+  latencyMs: number;
+  endpoint: string;
+  model: string;
+  reply: string;
+  usage?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    total_tokens?: number;
+  };
+  error?: string;
+}
 
 export interface ExternalImportResponse {
   bundle: {
@@ -423,6 +500,8 @@ export interface PgIntrospectResponse {
       evidence: number;
     };
   } | null;
+  aiEnriched?: boolean;
+  aiWarning?: string;
 }
 
 export interface EvoTerm {

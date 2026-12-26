@@ -68,12 +68,23 @@ export interface SsoProviderConfig {
   updatedAt: string;
 }
 
+export interface LlmProviderConfig {
+  enabled: boolean;
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+  timeoutSec: number;
+  temperature: number;
+  updatedAt: string;
+}
+
 export interface PersistedState {
   adminClaimed: boolean;
   users: ServerUserRecord[];
   apiTokens: ApiTokenRecord[];
   sessions: SessionRecord[];
   ssoConfig: SsoProviderConfig;
+  llmConfig: LlmProviderConfig;
   simulatorOptions: SimulatorOptions;
   auditLogs: AuditLogEntry[];
 }
@@ -148,6 +159,15 @@ function createDefaultState(): PersistedState {
       ],
       updatedAt: nowIso(),
     },
+    llmConfig: {
+      enabled: false,
+      baseUrl: '',
+      model: '',
+      apiKey: '',
+      timeoutSec: 30,
+      temperature: 0.1,
+      updatedAt: nowIso(),
+    },
     simulatorOptions: { ...DEFAULT_SIMULATOR_OPTIONS },
     auditLogs: INITIAL_AUDIT_LOGS,
   };
@@ -163,9 +183,14 @@ export function loadState(): PersistedState {
       const raw = fs.readFileSync(safeFile, 'utf-8');
       const parsed = JSON.parse(raw) as PersistedState;
       if (parsed && Array.isArray(parsed.users) && parsed.ssoConfig) {
+        const defaults = createDefaultState();
         memoryState = {
-          ...createDefaultState(),
+          ...defaults,
           ...parsed,
+          llmConfig: {
+            ...defaults.llmConfig,
+            ...(parsed.llmConfig || {}),
+          },
         };
         return memoryState;
       }
