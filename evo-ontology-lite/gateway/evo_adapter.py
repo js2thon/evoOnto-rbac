@@ -133,7 +133,9 @@ class GuardedEvoOntology:
         allowed_evidence_refs: set[str] = set()
         for t in records.get("terms", []):
             tid = str(t.get("id") or "")
-            if tid in blocked_term_ids:
+            is_unmapped = tid not in all_term_ids_with_mapping
+            is_global = str(t.get("scope") or "").strip().lower() == "global"
+            if tid in blocked_term_ids or (is_unmapped and not is_global):
                 hidden_count += 1
                 continue
             allowed_terms.append(dict(t))
@@ -161,7 +163,16 @@ class GuardedEvoOntology:
         allowed_constraints = [
             dict(c)
             for c in records.get("constraints", [])
-            if not c.get("target") or str(c.get("target")) in valid_term_ids
+            if (
+                (bool(c.get("target")) and str(c.get("target")) in valid_term_ids)
+                or (
+                    not c.get("target")
+                    and (
+                        str(c.get("scope") or "").strip().lower() == "global"
+                        or str(c.get("constraint_type") or "").strip().lower() == "security"
+                    )
+                )
+            )
         ]
         hidden_count += len(records.get("constraints", [])) - len(allowed_constraints)
 

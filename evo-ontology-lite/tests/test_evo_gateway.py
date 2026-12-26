@@ -154,6 +154,54 @@ class TestPolicyStoreAndSqliteExecutor(unittest.TestCase):
         unknown = store.resolve_policy(CallerContext("u-999", "viewer", "SOURCE_USER_ID", "STRANGER"))
         self.assertFalse(unknown.is_table_allowed("dw_sales.dws_order_summary"))
 
+    def test_console_schema_and_dynamic_table_id_matching(self) -> None:
+        console_state = self.tmpdir / "console-state.json"
+        console_state.write_text(
+            json.dumps(
+                {
+                    "simulatorOptions": {
+                        "enableMetadataPrefilter": True,
+                        "blockSelectStar": True,
+                        "disableSensitiveSamples": True,
+                        "enableJdbcDelegation": True,
+                    },
+                    "users": [
+                        {
+                            "id": "u-pg",
+                            "delegationUid": "EMP_PG1",
+                            "policies": {
+                                "public_orders": {
+                                    "visible": True,
+                                    "allowSampleValues": False,
+                                    "columns": {"amount": "allow", "cost": "deny", "phone": "mask"},
+                                    "rowRule": {
+                                        "column": "region",
+                                        "operator": "IN",
+                                        "values": ["华东", "华北"],
+                                    },
+                                }
+                            },
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        store = GovernancePolicyStore(console_state)
+        opts = store.get_options()
+        self.assertTrue(opts["enforce_rls_predicates"])
+        pol = store.resolve_policy(CallerContext("u-pg", "viewer", "SOURCE_USER_ID", "EMP_PG1"))
+        self.assertTrue(pol.is_table_allowed("public.orders"))
+        # Must NOT leak across schemas
+        self.assertFalse(pol.is_table_allowed("hr.orders"))
+        self.assertEqual(pol.column_mode("public.orders", "cost"), "deny")
+        self.assertEqual(pol.column_mode("public.orders", "phone"), "mask")
+        rls = pol.rls_for_table("public.orders")
+        self.assertEqual(len(rls), 1)
+        self.assertEqual(rls[0].operator, "in")
+        self.assertEqual(rls[0].value, "华东,华北")
+
     def test_sqlite_executor_is_read_only(self) -> None:
         executor = SqliteReadOnlyExecutor(str(self.db_file))
         caller = CallerContext("u-sales", "viewer", "SOURCE_USER_ID", "EMP_S01")

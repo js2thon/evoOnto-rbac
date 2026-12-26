@@ -10,6 +10,7 @@ import {
 import { ACCESS_LABELS, ROLE_LABELS } from '../data/seed';
 
 interface PoliciesViewProps {
+  currentUserRole: AutoOntologyRole;
   users: UserProfile[];
   tables: OntologyTableDef[];
   onUpdateUser: (userId: string, updater: (prev: UserProfile) => UserProfile) => void;
@@ -18,12 +19,14 @@ interface PoliciesViewProps {
 }
 
 export function PoliciesView({
+  currentUserRole,
   users,
   tables,
   onUpdateUser,
   onAddUser,
   onResetDefaults,
 }: PoliciesViewProps) {
+  const isAdmin = currentUserRole === 'admin';
   const [selectedUserId, setSelectedUserId] = useState<string>(users[0]?.id ?? '');
   const [selectedTableId, setSelectedTableId] = useState<string>(tables[0]?.id ?? '');
   const [showAddForm, setShowAddForm] = useState(false);
@@ -157,28 +160,36 @@ export function PoliciesView({
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => setShowAddForm((v) => !v)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            新增用户
-          </button>
-          <button
-            type="button"
-            onClick={onResetDefaults}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <RotateCcw className="w-4 h-4" />
-            恢复默认策略
-          </button>
-        </div>
+        {isAdmin && (
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowAddForm((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              新增用户
+            </button>
+            <button
+              type="button"
+              onClick={onResetDefaults}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RotateCcw className="w-4 h-4" />
+              恢复默认策略
+            </button>
+          </div>
+        )}
       </div>
 
+      {!isAdmin && (
+        <div className="bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 text-xs text-slate-600">
+          当前为只读视图：仅管理员（admin）可修改用户数据权限、行级过滤条件、字段脱敏策略与代理身份映射。
+        </div>
+      )}
+
       {/* Inline Add User Form */}
-      {showAddForm && (
+      {isAdmin && showAddForm && (
         <form
           onSubmit={handleCreateUser}
           className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-1 md:grid-cols-6 gap-4 items-end"
@@ -299,6 +310,7 @@ export function PoliciesView({
             <div className="space-y-1">
               <label className="block text-xs text-slate-500">Auto-Ontology 平台角色</label>
               <select
+                disabled={!isAdmin}
                 value={activeUser.role}
                 onChange={(e) =>
                   onUpdateUser(activeUser.id, (prev) => ({
@@ -306,7 +318,7 @@ export function PoliciesView({
                     role: e.target.value as AutoOntologyRole,
                   }))
                 }
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600 disabled:bg-slate-50 disabled:text-slate-500 disabled:cursor-not-allowed"
               >
                 <option value="viewer">只读访客（viewer）</option>
                 <option value="editor">建模编辑（editor）</option>
@@ -316,6 +328,7 @@ export function PoliciesView({
             <div className="space-y-1">
               <label className="block text-xs text-slate-500">Dataphin account_type</label>
               <select
+                disabled={!isAdmin}
                 value={activeUser.accountType}
                 onChange={(e) =>
                   onUpdateUser(activeUser.id, (prev) => ({
@@ -323,7 +336,7 @@ export function PoliciesView({
                     accountType: e.target.value as DataphinAccountType,
                   }))
                 }
-                className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600 disabled:bg-slate-50 disabled:text-slate-500 disabled:cursor-not-allowed"
               >
                 <option value="SOURCE_USER_ID">SOURCE_USER_ID</option>
                 <option value="ACCOUNT_NAME">ACCOUNT_NAME</option>
@@ -334,6 +347,7 @@ export function PoliciesView({
               <label className="block text-xs text-slate-500">delegation_uid 映射值</label>
               <input
                 type="text"
+                disabled={!isAdmin}
                 value={activeUser.delegationUid}
                 onChange={(e) =>
                   onUpdateUser(activeUser.id, (prev) => ({
@@ -341,7 +355,7 @@ export function PoliciesView({
                     delegationUid: e.target.value,
                   }))
                 }
-                className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600 disabled:bg-slate-50 disabled:text-slate-500 disabled:cursor-not-allowed"
               />
             </div>
           </div>
@@ -383,9 +397,10 @@ export function PoliciesView({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-5">
-                  <label className="inline-flex items-center gap-2 text-sm text-slate-800 cursor-pointer">
+                  <label className={`inline-flex items-center gap-2 text-sm text-slate-800 ${isAdmin ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'}`}>
                     <input
                       type="checkbox"
+                      disabled={!isAdmin}
                       checked={activePolicy.visible}
                       onChange={(e) =>
                         onUpdateUser(activeUser.id, (prev) => {
@@ -402,13 +417,14 @@ export function PoliciesView({
                           };
                         })
                       }
-                      className="w-4 h-4 accent-blue-700 rounded"
+                      className="w-4 h-4 accent-blue-700 rounded disabled:cursor-not-allowed"
                     />
                     本体召回可见
                   </label>
-                  <label className="inline-flex items-center gap-2 text-sm text-slate-800 cursor-pointer">
+                  <label className={`inline-flex items-center gap-2 text-sm text-slate-800 ${isAdmin ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'}`}>
                     <input
                       type="checkbox"
+                      disabled={!isAdmin}
                       checked={activePolicy.allowSampleValues}
                       onChange={(e) =>
                         onUpdateUser(activeUser.id, (prev) => {
@@ -425,7 +441,7 @@ export function PoliciesView({
                           };
                         })
                       }
-                      className="w-4 h-4 accent-blue-700 rounded"
+                      className="w-4 h-4 accent-blue-700 rounded disabled:cursor-not-allowed"
                     />
                     允许非敏样本
                   </label>
@@ -437,6 +453,7 @@ export function PoliciesView({
                   </label>
                   <div className="flex items-center gap-2">
                     <select
+                      disabled={!isAdmin}
                       value={
                         activePolicy.rowRule?.column ||
                         (activeTable.columns.some((c) => c.name === 'region')
@@ -449,7 +466,7 @@ export function PoliciesView({
                           activePolicy.rowRule ? activePolicy.rowRule.values.join(', ') : ''
                         )
                       }
-                      className="px-2 py-1.5 text-xs font-mono border border-slate-300 rounded-lg bg-white max-w-[130px]"
+                      className="px-2 py-1.5 text-xs font-mono border border-slate-300 rounded-lg bg-white max-w-[130px] disabled:bg-slate-50 disabled:text-slate-500 disabled:cursor-not-allowed"
                     >
                       {activeTable.columns.map((c) => (
                         <option key={c.name} value={c.name}>
@@ -459,6 +476,7 @@ export function PoliciesView({
                     </select>
                     <input
                       type="text"
+                      disabled={!isAdmin}
                       value={activePolicy.rowRule ? activePolicy.rowRule.values.join(', ') : ''}
                       onChange={(e) =>
                         updateRowFilter(
@@ -470,7 +488,7 @@ export function PoliciesView({
                         )
                       }
                       placeholder="例：华东 或 华东, 华北"
-                      className="flex-1 min-w-0 px-3 py-1.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      className="flex-1 min-w-0 px-3 py-1.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600 disabled:bg-slate-50 disabled:text-slate-500 disabled:cursor-not-allowed"
                     />
                   </div>
                 </div>
@@ -520,8 +538,11 @@ export function PoliciesView({
                                 <button
                                   key={opt}
                                   type="button"
+                                  disabled={!isAdmin}
                                   onClick={() => setColumnAccess(col.name, opt)}
-                                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                                    isAdmin ? 'cursor-pointer' : 'cursor-not-allowed opacity-75'
+                                  } ${
                                     active
                                       ? opt === 'allow'
                                         ? 'bg-white text-emerald-800 shadow-xs'

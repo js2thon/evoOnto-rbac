@@ -7,9 +7,30 @@ import {
   OntologyTableDef,
   PipelineStepResult,
   SimulatorOptions,
+  TablePolicy,
   UserProfile,
 } from '../types/governance';
 import { AUTH_METHOD_LABELS, ROLE_LABELS } from '../data/seed';
+
+function findTablePolicy(user: UserProfile, tbl: OntologyTableDef): TablePolicy | undefined {
+  const policies = user.policies || {};
+  const full = tbl.fullName.trim().toLowerCase();
+  const id = tbl.id.trim().toLowerCase();
+  const short = tbl.tableName.trim().toLowerCase();
+  const derivedId = full.includes('.')
+    ? full.split('.').slice(-2).join('_').replace(/[^a-z0-9_]+/g, '_')
+    : short;
+
+  if (policies[tbl.id]) return policies[tbl.id];
+  for (const [kRaw, pol] of Object.entries(policies)) {
+    const k = kRaw.trim().toLowerCase();
+    if (k === id || k === full || k === derivedId) return pol;
+  }
+  for (const [kRaw, pol] of Object.entries(policies)) {
+    if (kRaw.trim().toLowerCase() === short) return pol;
+  }
+  return undefined;
+}
 
 export function formatMaskValue(
   value: string | number,
@@ -181,7 +202,7 @@ export function evaluateMcpRequest(params: {
   const strippedSampleColumns: string[] = [];
 
   for (const tbl of tables) {
-    const policy = user.policies[tbl.fullName.split('.')[1]] ?? user.policies[tbl.id];
+    const policy = findTablePolicy(user, tbl);
     const isVisible = options.enableMetadataPrefilter
       ? Boolean(policy?.visible)
       : true;
@@ -437,7 +458,7 @@ export function evaluateMcpRequest(params: {
 
   if (options.enableJdbcDelegation) {
     for (const tbl of matchedTables) {
-      const policy = user.policies[tbl.id];
+      const policy = findTablePolicy(user, tbl);
       if (!policy || !policy.visible) {
         deniedTables.push(tbl.fullName);
         continue;
@@ -517,7 +538,7 @@ export function evaluateMcpRequest(params: {
     }
 
     const primaryTable = matchedTables[0];
-    const primaryPolicy = user.policies[primaryTable.id];
+    const primaryPolicy = findTablePolicy(user, primaryTable);
     const requestedCols = parsed.hasSelectStar
       ? primaryTable.columns.map((c) => c.name)
       : parsed.columns.length > 0
@@ -598,7 +619,7 @@ export function evaluateMcpRequest(params: {
 
   // Execute query simulation on primary table
   const primaryTable = matchedTables[0];
-  const primaryPolicy = user.policies[primaryTable.id];
+  const primaryPolicy = findTablePolicy(user, primaryTable);
   const selectedColNames = parsed.hasSelectStar
     ? primaryTable.columns.map((c) => c.name)
     : parsed.columns.length > 0

@@ -1,8 +1,9 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import type { OntologyTableDef, TableColumnDef, TablePolicy } from '../src/types/governance.ts';
+import type { OntologyTableDef, TableColumnDef } from '../src/types/governance.ts';
 import type { ServerUserRecord } from './store.ts';
+import { lookupTablePolicy } from './policyMatch.ts';
 
 export type EvoFamily = 'terms' | 'mappings' | 'relations' | 'constraints' | 'evidence';
 
@@ -171,20 +172,6 @@ function loadRawRecords(
   return { version: ver, availableVersions, records };
 }
 
-function lookupTablePolicy(user: ServerUserRecord, tableName: string): TablePolicy | null {
-  const normalized = tableName.trim().toLowerCase();
-  const shortName = normalized.includes('.')
-    ? normalized.split('.').pop() || normalized
-    : normalized;
-  for (const [key, policy] of Object.entries(user.policies || {})) {
-    const k = key.trim().toLowerCase();
-    if (k === normalized || k === shortName) {
-      return policy;
-    }
-  }
-  return null;
-}
-
 function filterRecordsForUser(
   records: Record<EvoFamily, Record<string, unknown>[]>,
   user: ServerUserRecord,
@@ -204,7 +191,7 @@ function filterRecordsForUser(
     if (termId) allTermIdsWithMapping.add(termId);
     const tbl = String(m.table || '').trim();
     const col = String(m.column || '').trim().toLowerCase();
-    const policy = tbl ? lookupTablePolicy(user, tbl) : null;
+    const policy = tbl ? lookupTablePolicy(user.policies, tbl) : null;
 
     if (!policy || !policy.visible) {
       hiddenCount += 1;
@@ -239,7 +226,9 @@ function filterRecordsForUser(
   const allowedTerms: Record<string, unknown>[] = [];
   for (const t of records.terms) {
     const tid = String(t.id || '');
-    if (blockedTermIds.has(tid)) {
+    const isUnmapped = !allTermIdsWithMapping.has(tid);
+    const isGlobalScope = String(t.scope || '').trim().toLowerCase() === 'global';
+    if (blockedTermIds.has(tid) || (isUnmapped && !isGlobalScope)) {
       hiddenCount += 1;
       continue;
     }
@@ -268,7 +257,9 @@ function filterRecordsForUser(
 
   const allowedConstraints = records.constraints.filter((c) => {
     const target = c.target ? String(c.target) : '';
-    return !target || validTermIds.has(target);
+    if (target) return validTermIds.has(target);
+    const scope = String(c.scope || '').trim().toLowerCase();
+    return scope === 'global' || String(c.constraint_type || '').toLowerCase() === 'security';
   });
   hiddenCount += records.constraints.length - allowedConstraints.length;
 

@@ -544,6 +544,7 @@ export default function App() {
 
           {activeView === 'policies' && (
             <PoliciesView
+              currentUserRole={currentUser.role}
               users={users}
               tables={ontologyTables}
               onUpdateUser={handleUpdateUserPolicy}

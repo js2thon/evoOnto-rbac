@@ -39,12 +39,16 @@ class GovernancePolicyStore:
 
     def get_options(self) -> dict[str, Any]:
         state = self._reload_if_needed()
-        opts = state.get("options") or {}
+        opts = state.get("simulatorOptions") or state.get("options") or {}
         return {
-            "hide_denied_columns": bool(opts.get("hideDeniedColumns", True)),
+            "hide_denied_columns": bool(
+                opts.get("enableMetadataPrefilter", opts.get("hideDeniedColumns", True))
+            ),
             "block_select_star": bool(opts.get("blockSelectStar", True)),
             "disable_sensitive_samples": bool(opts.get("disableSensitiveSamples", True)),
-            "enforce_rls_predicates": bool(opts.get("enforceRlsPredicates", True)),
+            "enforce_rls_predicates": bool(
+                opts.get("enableJdbcDelegation", opts.get("enforceRlsPredicates", True))
+            ),
         }
 
     def resolve_policy(self, caller: CallerContext) -> UserDataPolicy:
@@ -78,7 +82,9 @@ class GovernancePolicyStore:
             tbl = str(table_name).strip().lower()
             if not isinstance(tpol, dict):
                 continue
-            if not tpol.get("allowTable", False):
+            # Support current console schema (`visible`) and legacy gateway key (`allowTable`)
+            is_visible = bool(tpol["visible"]) if "visible" in tpol else bool(tpol.get("allowTable", False))
+            if not is_visible:
                 denied_tables.add(tbl)
                 continue
             allowed_tables.add(tbl)
@@ -90,20 +96,40 @@ class GovernancePolicyStore:
                 if mode == "mask":
                     mask_strategies[f"{tbl}.{col}"] = "partial"
 
-            row_filter = tpol.get("rowFilter")
-            if isinstance(row_filter, dict):
-                rls_col = str(row_filter.get("column") or "").strip().lower()
-                rls_val = str(row_filter.get("value") or "").strip()
-                rls_op = str(row_filter.get("operator") or "eq").strip().lower()
-                if rls_col and rls_val and rls_op in ("eq", "neq", "in"):
+            # Support current console schema (`rowRule`: {column, operator, values}) and legacy (`rowFilter`)
+            row_rule = tpol.get("rowRule")
+            if isinstance(row_rule, dict):
+                rls_col = str(row_rule.get("column") or "").strip().lower()
+                op_raw = str(row_rule.get("operator") or "=").strip().upper()
+                values_raw = row_rule.get("values")
+                vals = (
+                    [str(v).strip() for v in values_raw if str(v).strip()]
+                    if isinstance(values_raw, list)
+                    else []
+                )
+                rls_op = {"=": "eq", "EQ": "eq", "!=": "neq", "NEQ": "neq", "IN": "in"}.get(
+                    op_raw, ""
+                )
+                if rls_col and vals and rls_op:
+                    rls_val = ",".join(vals) if rls_op == "in" else vals[0]
                     rls_preds.append(
                         RlsPredicate(table_name=tbl, column=rls_col, operator=rls_op, value=rls_val)
                     )
-            elif isinstance(row_filter, str) and row_filter.strip():
-                # Parse simple console format: "region = 'east'" safely into AST predicate
-                parsed = _parse_simple_row_filter(tbl, row_filter.strip())
-                if parsed is not None:
-                    rls_preds.append(parsed)
+            else:
+                row_filter = tpol.get("rowFilter")
+                if isinstance(row_filter, dict):
+                    rls_col = str(row_filter.get("column") or "").strip().lower()
+                    rls_val = str(row_filter.get("value") or "").strip()
+                    rls_op = str(row_filter.get("operator") or "eq").strip().lower()
+                    if rls_col and rls_val and rls_op in ("eq", "neq", "in"):
+                        rls_preds.append(
+                            RlsPredicate(table_name=tbl, column=rls_col, operator=rls_op, value=rls_val)
+                        )
+                elif isinstance(row_filter, str) and row_filter.strip():
+                    # Parse simple console format: "region = 'east'" safely into AST predicate
+                    parsed = _parse_simple_row_filter(tbl, row_filter.strip())
+                    if parsed is not None:
+                        rls_preds.append(parsed)
 
         return UserDataPolicy(
             allowed_tables=allowed_tables,

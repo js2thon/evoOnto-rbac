@@ -53,6 +53,7 @@ import {
   parseExternalOntology,
 } from './server/ontologyImporter.ts';
 import { executeGuardedPostgresQuery } from './server/pgQueryExecutor.ts';
+import { lookupTablePolicy } from './server/policyMatch.ts';
 import {
   enrichIntrospectedTerms,
   getActiveLlmModelLabel,
@@ -291,8 +292,14 @@ function mapClaimsToUserRole(
 }
 
 function defaultTablePoliciesForRole(role: AutoOntologyRole): Record<string, TablePolicy> {
+  let allTables = ONTOLOGY_TABLES;
+  try {
+    allTables = listDynamicOntologyTables(ONTOLOGY_TABLES);
+  } catch {
+    allTables = ONTOLOGY_TABLES;
+  }
   const policies: Record<string, TablePolicy> = {};
-  for (const t of ONTOLOGY_TABLES) {
+  for (const t of allTables) {
     const columns: Record<string, ColumnAccess> = {};
     for (const c of t.columns) {
       if (role === 'admin') {
@@ -303,12 +310,15 @@ function defaultTablePoliciesForRole(role: AutoOntologyRole): Record<string, Tab
         columns[c.name] = c.sensitive ? 'deny' : 'allow';
       }
     }
+    const isBaseline = ONTOLOGY_TABLES.some((b) => b.id === t.id);
     const visible =
       role === 'admin'
         ? true
-        : role === 'editor'
-          ? t.id !== 'dim_employee_salary'
-          : t.id === 'dws_order_summary' || t.id === 'dim_customer_profile';
+        : !isBaseline
+          ? false
+          : role === 'editor'
+            ? t.id !== 'dim_employee_salary'
+            : t.id === 'dws_order_summary' || t.id === 'dim_customer_profile';
     policies[t.id] = {
       visible,
       allowSampleValues: role !== 'viewer' && t.id !== 'dim_customer_profile',
@@ -890,12 +900,17 @@ async function startServer(): Promise<void> {
 
     const policies = defaultTablePoliciesForRole(role);
     const region = String(body.region || '华南').trim();
-    if (region && region !== '全大区' && policies.dws_order_summary) {
-      policies.dws_order_summary.rowRule = {
+    if (region && region !== '全大区' && role !== 'admin') {
+      const regionRule = {
         column: 'region',
-        operator: region.includes(',') ? 'IN' : '=',
+        operator: (region.includes(',') ? 'IN' : '=') as 'IN' | '=',
         values: region.split(',').map((s) => s.trim()).filter(Boolean),
       };
+      for (const pol of Object.values(policies)) {
+        if (pol.columns && 'region' in pol.columns) {
+          pol.rowRule = regionRule;
+        }
+      }
     }
 
     const newUser: ServerUserRecord = {
@@ -984,7 +999,7 @@ async function startServer(): Promise<void> {
     res.json({ user: sanitizeUser(user) });
   });
 
-  app.put('/api/users/:id/policy', requireAuth, requireRole('admin', 'editor'), (req, res) => {
+  app.put('/api/users/:id/policy', requireAuth, requireRole('admin'), (req, res) => {
     const state = loadState();
     const user = state.users.find((u) => u.id === req.params.id);
     if (!user) {
@@ -1038,7 +1053,7 @@ async function startServer(): Promise<void> {
     res.json({ options: state.simulatorOptions });
   });
 
-  app.put('/api/options', requireAuth, requireRole('admin', 'editor'), (req, res) => {
+  app.put('/api/options', requireAuth, requireRole('admin'), (req, res) => {
     const state = loadState();
     const body = req.body || {};
     const next: SimulatorOptions = {
@@ -1075,14 +1090,23 @@ async function startServer(): Promise<void> {
     const targetUser =
       state.users.find((u) => u.id === targetUserId) || req.caller!.user;
 
-    const catalog = ONTOLOGY_TABLES.filter(
-      (t) => targetUser.policies[t.id]?.visible
-    ).map((t) => {
-      const policy = targetUser.policies[t.id];
+    let allTables = ONTOLOGY_TABLES;
+    try {
+      allTables = listDynamicOntologyTables(ONTOLOGY_TABLES);
+    } catch {
+      allTables = ONTOLOGY_TABLES;
+    }
+
+    const catalog = allTables.filter((t) => {
+      if (targetUser.role === 'admin') return true;
+      const pol = lookupTablePolicy(targetUser.policies, t.fullName, t.id);
+      return Boolean(pol?.visible);
+    }).map((t) => {
+      const policy = lookupTablePolicy(targetUser.policies, t.fullName, t.id);
       const visibleColumns = t.columns
-        .filter((c) => (policy?.columns[c.name] ?? 'allow') !== 'deny')
+        .filter((c) => targetUser.role === 'admin' || (policy?.columns[c.name] ?? 'allow') !== 'deny')
         .map((c) => {
-          const access = policy?.columns[c.name] ?? 'allow';
+          const access = targetUser.role === 'admin' ? 'allow' : policy?.columns[c.name] ?? 'allow';
           const stripSample =
             (state.simulatorOptions.disableSensitiveSamples && c.sensitive) ||
             !policy?.allowSampleValues ||
@@ -1098,9 +1122,12 @@ async function startServer(): Promise<void> {
           };
         });
 
-      const hiddenColumns = t.columns
-        .filter((c) => (policy?.columns[c.name] ?? 'allow') === 'deny')
-        .map((c) => c.name);
+      const hiddenColumns =
+        targetUser.role === 'admin'
+          ? []
+          : t.columns
+              .filter((c) => (policy?.columns[c.name] ?? 'allow') === 'deny')
+              .map((c) => c.name);
 
       return {
         id: t.id,
@@ -1165,13 +1192,20 @@ async function startServer(): Promise<void> {
           }
         : state.simulatorOptions;
 
+    let queryTables = ONTOLOGY_TABLES;
+    try {
+      queryTables = listDynamicOntologyTables(ONTOLOGY_TABLES);
+    } catch {
+      queryTables = ONTOLOGY_TABLES;
+    }
+
     const proxyHeaders = buildTrustedProxyHeaders(effectiveUser);
     const trace = evaluateMcpRequest({
       user: effectiveUser,
       authMethod: caller.authMethod,
       question: question || 'API / MCP 即席本体问答',
       sql,
-      tables: ONTOLOGY_TABLES,
+      tables: queryTables,
       options: effectiveOptions,
     });
 
@@ -1687,19 +1721,33 @@ async function startServer(): Promise<void> {
       const snap = getLocalWorkspaceSnapshot(caller, evoOpts);
       const dynamicTables = listDynamicOntologyTables(ONTOLOGY_TABLES);
       const extraTables = dynamicTables
-        .filter((t) => caller.role === 'admin' || Boolean(caller.policies[t.id]?.visible))
-        .map((t) => ({
-          fullName: t.fullName,
-          displayName: t.displayName,
-          columns: t.columns
-            .filter((c) => caller.role === 'admin' || (caller.policies[t.id]?.columns?.[c.name] || 'allow') !== 'deny')
-            .map((c) => ({
-              name: c.name,
-              label: c.label,
-              type: c.type,
-              access: caller.role === 'admin' ? 'allow' : caller.policies[t.id]?.columns?.[c.name] || 'allow',
-            })),
-        }));
+        .filter((t) => {
+          if (caller.role === 'admin') return true;
+          const pol = lookupTablePolicy(caller.policies, t.fullName, t.id);
+          return Boolean(pol?.visible);
+        })
+        .map((t) => {
+          const pol = lookupTablePolicy(caller.policies, t.fullName, t.id);
+          return {
+            fullName: t.fullName,
+            displayName: t.displayName,
+            columns: t.columns
+              .filter(
+                (c) =>
+                  caller.role === 'admin' ||
+                  (pol?.columns?.[c.name] || 'allow') !== 'deny'
+              )
+              .map((c) => ({
+                name: c.name,
+                label: c.label,
+                type: c.type,
+                access:
+                  caller.role === 'admin'
+                    ? 'allow'
+                    : pol?.columns?.[c.name] || 'allow',
+              })),
+          };
+        });
 
       // 2. Ask Gemini to plan a read-only SQL query grounded ONLY in authorized ontology
       const plan = await planOntologySql({
@@ -1770,7 +1818,8 @@ async function startServer(): Promise<void> {
           columns = pgRes.columns;
           rows = pgRes.rows;
           maskedColumns = pgRes.masked_columns;
-          decision = maskedColumns.length > 0 ? 'filtered' : 'allow';
+          appliedFilters = pgRes.applied_row_filters;
+          decision = maskedColumns.length > 0 || appliedFilters.length > 0 ? 'filtered' : 'allow';
         } catch (pgErr) {
           const errStatus = (pgErr as Error & { status?: number }).status || 502;
           const errMsg = (pgErr as Error).message || 'PostgreSQL 查询执行失败。';

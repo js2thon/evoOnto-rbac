@@ -73,6 +73,29 @@ class RlsPredicate:
     value: str
 
 
+def _to_table_id(schema_name: str, table_name: str) -> str:
+    return re.sub(r"[^a-z0-9_]+", "_", f"{schema_name}_{table_name}".lower())
+
+
+def _table_key_matches(target: str, key: str) -> bool:
+    """Match ``schema.table``, console dynamic ID ``schema_table``, and bare ``table`` safely."""
+    tgt = (target or "").strip().lower().strip('"`')
+    k = (key or "").strip().lower().strip('"`')
+    if not tgt or not k:
+        return False
+    if tgt == k:
+        return True
+    if "." in tgt:
+        parts = tgt.split(".")
+        schema, short = parts[-2], parts[-1]
+        if k == _to_table_id(schema, short) or k == short:
+            return True
+        return False
+    if k == _to_table_id("public", tgt) or k.endswith(f".{tgt}"):
+        return True
+    return False
+
+
 @dataclass(frozen=True)
 class UserDataPolicy:
     allowed_tables: Set[str] = field(default_factory=set)
@@ -90,22 +113,25 @@ class UserDataPolicy:
             return False
         if self.is_admin_bypass:
             return True
-        allowed_lower = {t.lower() for t in self.allowed_tables}
-        denied_lower = {t.lower() for t in self.denied_tables}
-        short = target.rsplit(".", 1)[-1]
-        if target in denied_lower or short in denied_lower:
+        if any(_table_key_matches(target, d) for d in self.denied_tables):
             return False
-        if target in allowed_lower or short in allowed_lower:
+        if any(_table_key_matches(target, a) for a in self.allowed_tables):
             return True
         return self.default_table_policy == "allow"
 
     def _lookup_col(self, mapping: Mapping[str, str], table: str, column: str) -> str | None:
         tbl = table.strip().lower()
-        short_tbl = tbl.rsplit(".", 1)[-1]
         col = column.strip().lower()
-        for key in (f"{tbl}.{col}", f"{short_tbl}.{col}"):
-            if key in mapping:
-                return mapping[key]
+        exact_key = f"{tbl}.{col}"
+        if exact_key in mapping:
+            return mapping[exact_key]
+        for key, value in mapping.items():
+            low = key.lower()
+            if "." not in low:
+                continue
+            k_tbl, k_col = low.rsplit(".", 1)
+            if k_col == col and _table_key_matches(tbl, k_tbl):
+                return value
         return None
 
     def column_mode(self, table: str, column: str) -> str:
@@ -120,23 +146,23 @@ class UserDataPolicy:
         if self.is_admin_bypass:
             return set()
         tbl = table.strip().lower()
-        short_tbl = tbl.rsplit(".", 1)[-1]
         hidden: Set[str] = set()
         for col_key, mode in self.column_access.items():
             if mode != "deny":
                 continue
             low = col_key.lower()
-            for prefix in (f"{tbl}.", f"{short_tbl}."):
-                if low.startswith(prefix):
-                    hidden.add(low[len(prefix) :])
+            if "." not in low:
+                continue
+            k_tbl, k_col = low.rsplit(".", 1)
+            if _table_key_matches(tbl, k_tbl):
+                hidden.add(k_col)
         return hidden
 
     def rls_for_table(self, table: str) -> list[RlsPredicate]:
         if self.is_admin_bypass:
             return []
         tbl = table.strip().lower()
-        short_tbl = tbl.rsplit(".", 1)[-1]
-        return [p for p in self.rls_predicates if p.table_name.lower() in (tbl, short_tbl)]
+        return [p for p in self.rls_predicates if _table_key_matches(tbl, p.table_name)]
 
 
 class SecurityGuardError(PermissionError):
