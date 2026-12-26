@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowRight, CheckCircle2, ShieldAlert, FileCode2, Play } from 'lucide-react';
+import { ArrowRight, CheckCircle2, ShieldAlert, Network, Play } from 'lucide-react';
 import { ARCHITECTURE_STAGES, COMPARISON_ROWS } from '../data/seed';
 import { NavView } from '../types/governance';
 
@@ -49,11 +49,11 @@ export function OverviewView({
           </button>
           <button
             type="button"
-            onClick={() => onNavigate('blueprint')}
+            onClick={() => onNavigate('ontology')}
             className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <FileCode2 className="w-4 h-4" />
-            查看改造代码
+            <Network className="w-4 h-4" />
+            进入本体中心
           </button>
         </div>
       </section>

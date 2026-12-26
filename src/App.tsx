@@ -10,7 +10,6 @@ import {
   Users,
   ShieldCheck,
   TerminalSquare,
-  FileCode2,
   ClipboardList,
   Menu,
   X,
@@ -45,7 +44,6 @@ import { SsoConfigView } from './components/SsoConfigView';
 import { UsersView } from './components/UsersView';
 import { PoliciesView } from './components/PoliciesView';
 import { SimulatorView } from './components/SimulatorView';
-import { BlueprintView } from './components/BlueprintView';
 import { AuditView } from './components/AuditView';
 import { OntologyView } from './components/OntologyView';
 import { AskView } from './components/AskView';
@@ -76,7 +74,6 @@ const NAV_SECTIONS: NavSection[] = [
       { id: 'overview', label: '方案架构', routeHint: '/settings/overview', icon: Layers },
       { id: 'llm', label: '大模型配置', routeHint: '/settings/llm', icon: Cpu },
       { id: 'simulator', label: '问答仿真', routeHint: '/settings/semantic-input', icon: TerminalSquare },
-      { id: 'blueprint', label: '代码蓝图', routeHint: '/settings/connections', icon: FileCode2 },
     ],
   },
   {
@@ -108,7 +105,6 @@ const VIEW_TITLES: Record<NavView, string> = {
   users: '用户目录与 RBAC 角色管理',
   policies: '身份映射与数据权限策略',
   simulator: 'MCP 问答权限仿真工作台',
-  blueprint: '实施代码与部署蓝图',
   audit: '权限校验审计记录',
 };
 
@@ -118,7 +114,6 @@ const VIEW_SECTION_LABELS: Record<NavView, string> = {
   overview: '内容配置',
   llm: '内容配置',
   simulator: '内容配置',
-  blueprint: '内容配置',
   users: '访问与安全',
   sso: '访问与安全',
   policies: '访问与安全',
@@ -565,8 +560,6 @@ export default function App() {
               }}
             />
           )}
-
-          {activeView === 'blueprint' && <BlueprintView />}
 
           {activeView === 'audit' && (
             <AuditView logs={auditLogs} onClearLogs={handleClearLogs} />

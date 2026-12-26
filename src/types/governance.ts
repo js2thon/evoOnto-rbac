@@ -7,7 +7,6 @@ export type NavView =
   | 'users'
   | 'policies'
   | 'simulator'
-  | 'blueprint'
   | 'audit';
 
 export type AutoOntologyRole = 'admin' | 'editor' | 'viewer';
@@ -147,15 +146,6 @@ export interface AuditLogEntry {
   summary: string;
   isBaseline: boolean;
   trace?: EvaluationTrace;
-}
-
-export interface PresetScenario {
-  id: string;
-  label: string;
-  description: string;
-  recommendedUserId: string;
-  question: string;
-  sql: string;
 }
 
 export interface ArchitectureStage {

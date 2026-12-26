@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Play,
   Download,
@@ -9,6 +9,8 @@ import {
   Check,
   ShieldOff,
   Eye,
+  RefreshCw,
+  Eraser,
 } from 'lucide-react';
 import {
   AutoOntologyRole,
@@ -18,8 +20,14 @@ import {
   SimulatorOptions,
   UserProfile,
 } from '../types/governance';
-import { PRESET_SCENARIOS, ROLE_LABELS } from '../data/seed';
-import { api, type FilteredCatalogTable } from '../lib/api';
+import { ROLE_LABELS } from '../data/seed';
+import {
+  api,
+  type EvoMapping,
+  type EvoTerm,
+  type EvoWorkspaceSnapshot,
+  type FilteredCatalogTable,
+} from '../lib/api';
 
 interface SimulatorViewProps {
   currentUserRole: AutoOntologyRole;
@@ -61,13 +69,14 @@ export function SimulatorView({
 }: SimulatorViewProps) {
   const isAdmin = currentUserRole === 'admin';
   const [selectedUserId, setSelectedUserId] = useState<string>(users[0]?.id ?? '');
-  const [question, setQuestion] = useState<string>(PRESET_SCENARIOS[0].question);
-  const [sql, setSql] = useState<string>(PRESET_SCENARIOS[0].sql);
-  const [activePresetId, setActivePresetId] = useState<string>(PRESET_SCENARIOS[0].id);
+  const [question, setQuestion] = useState<string>('');
+  const [sql, setSql] = useState<string>('');
 
   const [trace, setTrace] = useState<EvaluationTrace | null>(null);
   const [proxyHeaders, setProxyHeaders] = useState<Record<string, string> | null>(null);
   const [catalogTables, setCatalogTables] = useState<FilteredCatalogTable[]>([]);
+  const [ontologySnap, setOntologySnap] = useState<EvoWorkspaceSnapshot | null>(null);
+  const [loadingOntology, setLoadingOntology] = useState(false);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedJdbc, setCopiedJdbc] = useState(false);
@@ -80,21 +89,53 @@ export function SimulatorView({
     }
   }, [users, selectedUserId]);
 
-  useEffect(() => {
+  const loadLatestOntologyContext = useCallback(async () => {
     if (!activeUser) return;
-    api
-      .getCatalog(isAdmin ? activeUser.id : undefined)
-      .then((res) => setCatalogTables(res.tables))
-      .catch(() => setCatalogTables([]));
-  }, [activeUser?.id, isAdmin, options.disableSensitiveSamples]);
+    setLoadingOntology(true);
+    try {
+      const [catRes, evoSnap] = await Promise.all([
+        api.getCatalog(isAdmin ? activeUser.id : undefined),
+        api.getEvoWorkspace(),
+      ]);
+      setCatalogTables(catRes.tables);
+      setOntologySnap(evoSnap);
+    } catch (err) {
+      setCatalogTables([]);
+      setOntologySnap(null);
+      setError((err as Error).message || '加载最新本体上下文失败。');
+    } finally {
+      setLoadingOntology(false);
+    }
+  }, [activeUser, isAdmin]);
+
+  useEffect(() => {
+    void loadLatestOntologyContext();
+  }, [loadLatestOntologyContext, options.disableSensitiveSamples]);
+
+  const mappingsByTerm = useMemo(() => {
+    const map = new Map<string, EvoMapping[]>();
+    for (const m of ontologySnap?.mappings || []) {
+      const tid = m.term_id || '';
+      if (!tid) continue;
+      const list = map.get(tid) || [];
+      list.push(m);
+      map.set(tid, list);
+    }
+    return map;
+  }, [ontologySnap]);
+
+  const mappedTerms = useMemo(() => {
+    return (ontologySnap?.terms || []).filter((t) => (mappingsByTerm.get(t.id)?.length ?? 0) > 0);
+  }, [ontologySnap, mappingsByTerm]);
 
   const executeQuery = async (targetUserId: string, q: string, s: string) => {
+    if (!s.trim()) return;
     setRunning(true);
     setError(null);
     try {
       const res = await api.runMcpQuery({
-        question: q,
-        sql: s,
+        question: q.trim() || '基于最新本体的权限仿真查询',
+        sql: s.trim(),
         simulateUserId: isAdmin ? targetUserId : undefined,
         options: isAdmin ? options : undefined,
       });
@@ -109,24 +150,34 @@ export function SimulatorView({
   };
 
   const handleRun = () => {
-    if (!activeUser) return;
+    if (!activeUser || !sql.trim()) return;
     void executeQuery(activeUser.id, question, sql);
   };
 
-  const applyPreset = (presetId: string) => {
-    const preset = PRESET_SCENARIOS.find((p) => p.id === presetId);
-    if (!preset) return;
-    setActivePresetId(preset.id);
-    setQuestion(preset.question);
-    setSql(preset.sql);
-    const recommendedUser =
-      isAdmin
-        ? users.find((u) => u.id === preset.recommendedUserId) ?? activeUser
-        : activeUser;
-    if (recommendedUser) {
-      setSelectedUserId(recommendedUser.id);
-      void executeQuery(recommendedUser.id, preset.question, preset.sql);
-    }
+  const composeFromTable = (tbl: FilteredCatalogTable) => {
+    const cols = tbl.columns.map((c) => c.name);
+    if (cols.length === 0) return;
+    const nextQ = `查询「${tbl.displayName}」的可见字段数据`;
+    const nextSql = `SELECT ${cols.join(', ')} FROM ${tbl.fullName}`;
+    setQuestion(nextQ);
+    setSql(nextSql);
+  };
+
+  const composeFromTerm = (term: EvoTerm) => {
+    const maps = mappingsByTerm.get(term.id) || [];
+    if (maps.length === 0) return;
+    const primary = maps[0];
+    const tableName = primary.table || '';
+    const sameTableCols = Array.from(
+      new Set(
+        maps
+          .filter((m) => m.table === tableName && m.column)
+          .map((m) => String(m.column))
+      )
+    );
+    if (!tableName || sameTableCols.length === 0) return;
+    setQuestion(`查询「${term.name || term.id}」`);
+    setSql(`SELECT ${sameTableCols.join(', ')} FROM ${tableName}`);
   };
 
   const handleCopyJdbc = async () => {
@@ -139,7 +190,7 @@ export function SimulatorView({
   const handleExportTrace = () => {
     if (!trace) return;
     const blob = new Blob(
-      [JSON.stringify({ trace, signedProxyHeadersMasked: proxyHeaders }, null, 2)],
+      [JSON.stringify({ ontologyVersion: ontologySnap?.version, trace, signedProxyHeadersMasked: proxyHeaders }, null, 2)],
       { type: 'application/json;charset=utf-8' }
     );
     const url = URL.createObjectURL(blob);
@@ -161,10 +212,19 @@ export function SimulatorView({
             MCP 问答权限仿真工作台
           </h1>
           <p className="text-sm text-slate-600">
-            每次点击直接调用服务端 <span className="font-mono text-xs">POST /api/mcp/query</span> 与 <span className="font-mono text-xs">GET /api/ontology/catalog</span>，实时校验表/字段可见性、生成 HMAC 签名透传头并写入审计日志。
+            直接基于当前最新发布的本体版本实时校验表/字段可见性、生成 HMAC 签名透传头并写入审计日志。点击下方最新本体表或术语可快速填充显式列 SQL。
           </p>
         </div>
         <div className="flex items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            disabled={loadingOntology}
+            onClick={() => void loadLatestOntologyContext()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
+          >
+            <RefreshCw className={`w-4 h-4 ${loadingOntology ? 'animate-spin' : ''}`} />
+            刷新最新本体
+          </button>
           {trace && (
             <button
               type="button"
@@ -177,9 +237,9 @@ export function SimulatorView({
           )}
           <button
             type="button"
-            disabled={running}
+            disabled={running || !sql.trim()}
             onClick={handleRun}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
           >
             <Play className="w-4 h-4" />
             {running ? '校验中…' : '执行服务端校验'}
@@ -193,28 +253,59 @@ export function SimulatorView({
         </p>
       )}
 
-      {/* Preset Scenario Selector */}
-      <div className="space-y-2">
-        <p className="text-xs font-medium text-slate-500">快捷验证用例</p>
-        <div className="flex flex-wrap gap-2">
-          {PRESET_SCENARIOS.map((preset) => {
-            const active = preset.id === activePresetId;
-            return (
-              <button
-                key={preset.id}
-                type="button"
-                onClick={() => applyPreset(preset.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
-                  active
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white text-slate-700 border-slate-200 hover:border-slate-400'
-                }`}
-              >
-                {preset.label}
-              </button>
-            );
-          })}
+      {/* Active ontology summary strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 border border-slate-200 rounded-xl bg-white divide-y lg:divide-y-0 lg:divide-x divide-slate-200 text-xs">
+        <div className="p-4 space-y-1">
+          <p className="text-slate-500">当前激活本体版本</p>
+          <p className="text-lg font-semibold font-mono text-slate-900 tabular-nums">
+            {ontologySnap?.version || (loadingOntology ? '…' : '未初始化')}
+          </p>
         </div>
+        <div className="p-4 space-y-1">
+          <p className="text-slate-500">当前用户可见术语</p>
+          <p className="text-lg font-semibold text-slate-900 tabular-nums">
+            {ontologySnap?.counts.terms ?? 0} 个
+          </p>
+        </div>
+        <div className="p-4 space-y-1">
+          <p className="text-slate-500">当前用户可见映射</p>
+          <p className="text-lg font-semibold text-slate-900 tabular-nums">
+            {ontologySnap?.counts.mappings ?? 0} 条
+          </p>
+        </div>
+        <div className="p-4 space-y-1">
+          <p className="text-slate-500">当前用户可见数据表</p>
+          <p className="text-lg font-semibold text-slate-900 tabular-nums">
+            {catalogTables.length} 张
+          </p>
+        </div>
+      </div>
+
+      {/* Latest ontology quick-compose terms (replaces hardcoded preset scenarios) */}
+      <div className="space-y-2">
+        <p className="text-xs font-medium text-slate-500">
+          从最新本体术语快速构造查询（点击填充显式列 SQL）
+        </p>
+        {mappedTerms.length === 0 ? (
+          <p className="text-xs text-slate-400">
+            {loadingOntology
+              ? '正在读取最新本体术语…'
+              : '当前版本下暂无可点击的已映射可见术语，可在左侧直接输入 SQL 或点击可见数据表填充。'}
+          </p>
+        ) : (
+          <div className="flex flex-wrap gap-2">
+            {mappedTerms.slice(0, 12).map((term) => (
+              <button
+                key={term.id}
+                type="button"
+                onClick={() => composeFromTerm(term)}
+                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:border-slate-400 hover:bg-slate-50 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                {term.name || term.id}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
@@ -222,7 +313,24 @@ export function SimulatorView({
         <div className="xl:col-span-5 space-y-6">
           <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-200">
             <div className="p-5 space-y-4">
-              <h2 className="text-sm font-semibold text-slate-900">1. 调用身份与请求内容</h2>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-slate-900">1. 调用身份与请求内容</h2>
+                {(question || sql) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuestion('');
+                      setSql('');
+                      setTrace(null);
+                      setProxyHeaders(null);
+                    }}
+                    className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
+                  >
+                    <Eraser className="w-3.5 h-3.5" />
+                    清空
+                  </button>
+                )}
+              </div>
 
               <div className="space-y-1">
                 <label className="block text-xs text-slate-500">
@@ -254,18 +362,20 @@ export function SimulatorView({
                   type="text"
                   value={question}
                   onChange={(e) => setQuestion(e.target.value)}
+                  placeholder="输入要校验的业务问题，或点击上方最新本体术语自动填充"
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                 />
               </div>
 
               <div className="space-y-1">
                 <label className="block text-xs text-slate-500">
-                  候选 SQL（可手动改成 SELECT * 或无权字段测试拦截）
+                  候选 SQL（必填，可自行修改为 SELECT * 或无权字段测试拦截）
                 </label>
                 <textarea
                   rows={4}
                   value={sql}
                   onChange={(e) => setSql(e.target.value)}
+                  placeholder="SELECT col1, col2 FROM schema.table"
                   className="w-full px-3 py-2.5 text-xs font-mono leading-relaxed border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600 bg-slate-50"
                 />
               </div>
@@ -352,7 +462,7 @@ export function SimulatorView({
             <div className="px-5 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
               <h2 className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
                 <Eye className="w-3.5 h-3.5 text-slate-500" />
-                该用户可见的本体字段视图（服务端已裁剪）
+                该用户可见的最新本体表（点击填充 SQL）
               </h2>
               <span className="text-xs text-slate-500 tabular-nums">{catalogTables.length} 张表</span>
             </div>
@@ -363,7 +473,12 @@ export function SimulatorView({
             ) : (
               <div className="divide-y divide-slate-200 text-xs">
                 {catalogTables.map((t) => (
-                  <div key={t.id} className="p-4 space-y-1.5">
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => composeFromTable(t)}
+                    className="w-full text-left p-4 space-y-1.5 hover:bg-slate-50 transition-colors cursor-pointer"
+                  >
                     <div className="flex items-baseline justify-between gap-2">
                       <span className="font-semibold text-slate-900">{t.displayName}</span>
                       <span className="text-slate-500 tabular-nums">
@@ -374,7 +489,7 @@ export function SimulatorView({
                     <p className="text-slate-700 leading-relaxed font-mono text-[11px]">
                       可见列：{t.columns.map((c) => `${c.name}${c.access === 'mask' ? '(脱敏)' : ''}`).join(', ')}
                     </p>
-                  </div>
+                  </button>
                 ))}
               </div>
             )}
@@ -499,7 +614,7 @@ export function SimulatorView({
                       <p className="text-xs text-slate-500 max-w-md mx-auto">
                         {trace.emptyDueToRls
                           ? `当前用户命中 Dataphin 行级规则（${trace.appliedRowFilters.join('；')}）。MCP 应明确告知“受数据权限限制”，而非“业务没有订单”。`
-                          : '请调整 SQL 或筛选条件后重新执行校验。'}
+                          : '如查询的是外部动态同步的 PostgreSQL 表，本地仿真仅校验权限与 SQL 规则，请前往「智能问答」连接实时库执行查询。'}
                       </p>
                     </div>
                   ) : (
@@ -547,8 +662,8 @@ export function SimulatorView({
           ) : (
             <div className="bg-white border border-slate-200 rounded-xl p-12 text-center space-y-3">
               <p className="text-sm font-medium text-slate-900">尚未执行服务端校验</p>
-              <p className="text-xs text-slate-500">
-                点击右上角「执行服务端校验」或任一快捷用例，即可查看服务端返回的 HMAC 签名头、字段裁剪轨迹与过滤结果。
+              <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
+                点击上方最新本体术语或左侧可见数据表自动生成显式列 SQL，再点击「执行服务端校验」即可查看权限裁剪轨迹、HMAC 签名透传头与校验结果。
               </p>
             </div>
           )}

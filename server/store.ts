@@ -10,7 +10,6 @@ import type {
 } from '../src/types/governance.ts';
 import {
   DEFAULT_SIMULATOR_OPTIONS,
-  INITIAL_AUDIT_LOGS,
   INITIAL_USERS,
 } from '../src/data/seed.ts';
 
@@ -169,7 +168,7 @@ function createDefaultState(): PersistedState {
       updatedAt: nowIso(),
     },
     simulatorOptions: { ...DEFAULT_SIMULATOR_OPTIONS },
-    auditLogs: INITIAL_AUDIT_LOGS,
+    auditLogs: [],
   };
 }
 
