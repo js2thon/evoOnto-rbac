@@ -130,7 +130,7 @@ export function resolveEffectiveLlmConfig(): EffectiveLlmConfig {
       baseUrl,
       model,
       apiKey,
-      timeoutSec: Math.max(5, Math.min(Number(saved.timeoutSec || 30), 120)),
+      timeoutSec: Math.max(5, Math.min(Number(saved.timeoutSec || 30), 300)),
       temperature: Math.max(0, Math.min(Number(saved.temperature ?? 0.1), 2)),
       source: 'web',
     };
@@ -153,7 +153,7 @@ export function resolveEffectiveLlmConfig(): EffectiveLlmConfig {
     baseUrl: env.baseUrl,
     model: env.model,
     apiKey: env.apiKey,
-    timeoutSec: Math.max(5, Math.min(Number(saved.timeoutSec || 30), 120)),
+    timeoutSec: Math.max(5, Math.min(Number(saved.timeoutSec || 30), 300)),
     temperature: Math.max(0, Math.min(Number(saved.temperature ?? 0.1), 2)),
     source: 'none',
   };
@@ -272,12 +272,31 @@ async function callChatCompletions(params: {
       body.response_format = { type: 'json_object' };
     }
 
-    const resp = await fetch(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(params.timeoutSec * 1000),
-    });
+    let resp: Response;
+    try {
+      resp = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(params.timeoutSec * 1000),
+      });
+    } catch (fetchErr) {
+      const e = fetchErr as Error & { name?: string; cause?: { code?: string; message?: string } };
+      if (e?.name === 'TimeoutError' || e?.name === 'AbortError') {
+        const err = new Error(
+          `无法连接大模型接口 ${endpoint}：请求超时（${params.timeoutSec}s）。若使用推理模型或轨迹较多，请在「大模型配置」调大超时时间（最大 300s）或减少单次分析轨迹上限。`
+        ) as Error & { status?: number };
+        err.status = 504;
+        throw err;
+      }
+      const causeDetail = e?.cause?.code || e?.cause?.message || e?.message || '网络不可达';
+      const safeCause = redactSecret(String(causeDetail), params.apiKey.trim());
+      const err = new Error(
+        `无法连接大模型接口 ${endpoint}：${safeCause}（请检查网络连通性、代理或 TLS 证书配置）`
+      ) as Error & { status?: number };
+      err.status = 502;
+      throw err;
+    }
     const rawText = await resp.text();
     return { resp, rawText };
   };
@@ -453,6 +472,7 @@ export async function planOntologySql(params: {
 
   const res = await callChatCompletions({
     ...cfg,
+    temperature: 0,
     expectJsonObject: true,
     messages: [
       {
@@ -497,6 +517,7 @@ export async function summarizeQueryAnswer(params: {
 
   const res = await callChatCompletions({
     ...cfg,
+    temperature: 0,
     messages: [
       {
         role: 'system',
@@ -608,27 +629,27 @@ function compactOntologyForAgent(ontology: {
 }) {
   return {
     version: ontology.version,
-    terms: ontology.terms.slice(0, 60).map((t) => ({
+    terms: ontology.terms.slice(0, 50).map((t) => ({
       id: t.id,
       name: t.name,
       definition: t.definition,
       aliases: t.aliases,
     })),
-    mappings: ontology.mappings.slice(0, 80).map((m) => ({
+    mappings: ontology.mappings.slice(0, 60).map((m) => ({
       id: m.id,
       term_id: m.term_id,
       table: m.table,
       column: m.column,
       agg: m.aggregation_semantics,
     })),
-    relations: ontology.relations.slice(0, 40).map((r) => ({
+    relations: ontology.relations.slice(0, 30).map((r) => ({
       id: r.id,
       source: r.source,
       type: r.relation_type,
       target: r.target,
       on: r.connection_condition,
     })),
-    constraints: ontology.constraints.slice(0, 40).map((c) => ({
+    constraints: ontology.constraints.slice(0, 30).map((c) => ({
       id: c.id,
       target: c.target,
       severity: c.severity,
@@ -659,19 +680,20 @@ export async function mineTrajectoryEvolutionRound(params: {
   previousFindings: string[];
 }): Promise<{ summary: string; candidates: EvolutionCandidate[] }> {
   const cfg = requireEffectiveConfig();
-  const compactTrj = params.trajectories.slice(0, 35).map((t) => ({
+  const compactTrj = params.trajectories.slice(0, 20).map((t) => ({
     id: t.id,
     q: t.question,
-    sql: t.sql.slice(0, 400),
+    sql: t.sql.slice(0, 300),
     tables: t.targetTables,
     status: t.decision,
     code: t.httpStatus,
-    note: t.summary.slice(0, 180),
+    note: t.summary.slice(0, 150),
   }));
 
   const res = await callChatCompletions({
     ...cfg,
-    timeoutSec: Math.max(cfg.timeoutSec, 45),
+    timeoutSec: Math.max(cfg.timeoutSec, 120),
+    maxTokens: 2048,
     expectJsonObject: true,
     messages: [
       {
@@ -693,15 +715,11 @@ export async function mineTrajectoryEvolutionRound(params: {
       },
       {
         role: 'user',
-        content: JSON.stringify(
-          {
-            current_ontology: compactOntologyForAgent(params.ontology),
-            previous_round_findings: params.previousFindings.slice(-12),
-            trajectories: compactTrj,
-          },
-          null,
-          2
-        ),
+        content: JSON.stringify({
+          current_ontology: compactOntologyForAgent(params.ontology),
+          previous_round_findings: params.previousFindings.slice(-10),
+          trajectories: compactTrj,
+        }),
       },
     ],
   });
@@ -759,7 +777,8 @@ export async function critiqueEvolutionCandidates(params: {
   const cfg = requireEffectiveConfig();
   const res = await callChatCompletions({
     ...cfg,
-    timeoutSec: Math.max(cfg.timeoutSec, 45),
+    timeoutSec: Math.max(cfg.timeoutSec, 120),
+    maxTokens: 2048,
     expectJsonObject: true,
     messages: [
       {
@@ -778,27 +797,23 @@ export async function critiqueEvolutionCandidates(params: {
       },
       {
         role: 'user',
-        content: JSON.stringify(
-          {
-            current_ontology: compactOntologyForAgent(params.ontology),
-            candidates: params.candidates.map((c, idx) => ({
-              index: idx,
-              family: c.family,
-              record: c.record,
-              reason: c.reason,
-              evidence_trajectory_ids: c.evidence_trajectory_ids,
-            })),
-            trajectories: params.trajectories.slice(0, 35).map((t) => ({
-              id: t.id,
-              q: t.question,
-              sql: t.sql.slice(0, 350),
-              status: t.decision,
-              note: t.summary.slice(0, 150),
-            })),
-          },
-          null,
-          2
-        ),
+        content: JSON.stringify({
+          current_ontology: compactOntologyForAgent(params.ontology),
+          candidates: params.candidates.map((c, idx) => ({
+            index: idx,
+            family: c.family,
+            record: c.record,
+            reason: c.reason,
+            evidence_trajectory_ids: c.evidence_trajectory_ids,
+          })),
+          trajectories: params.trajectories.slice(0, 20).map((t) => ({
+            id: t.id,
+            q: t.question,
+            sql: t.sql.slice(0, 300),
+            status: t.decision,
+            note: t.summary.slice(0, 150),
+          })),
+        }),
       },
     ],
   });

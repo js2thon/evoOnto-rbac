@@ -343,16 +343,19 @@ export function LlmConfigView({ currentUser }: LlmConfigViewProps) {
 
               <div className="space-y-1.5">
                 <label className="block text-xs font-medium text-slate-700">
-                  请求超时（秒，5–120）
+                  请求超时（秒，5–300）
                 </label>
                 <input
                   type="number"
                   min={5}
-                  max={120}
+                  max={300}
                   value={timeoutSec}
                   onChange={(e) => setTimeoutSec(Number(e.target.value || 30))}
                   className="w-full h-10 px-3 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900/15"
                 />
+                <p className="text-[11px] text-slate-500">
+                  轨迹自进化单轮至少使用 120s；推理模型建议设为 120–240s。
+                </p>
               </div>
 
               <div className="space-y-1.5">

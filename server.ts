@@ -1632,7 +1632,7 @@ async function startServer(): Promise<void> {
       const rawBaseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : state.llmConfig.baseUrl;
       const model = typeof body.model === 'string' ? body.model.trim() : state.llmConfig.model;
       const enabled = typeof body.enabled === 'boolean' ? body.enabled : state.llmConfig.enabled;
-      const timeoutSec = Math.max(5, Math.min(Number(body.timeoutSec ?? state.llmConfig.timeoutSec ?? 30) || 30, 120));
+      const timeoutSec = Math.max(5, Math.min(Number(body.timeoutSec ?? state.llmConfig.timeoutSec ?? 30) || 30, 300));
       const temperature = Math.max(0, Math.min(Number(body.temperature ?? state.llmConfig.temperature ?? 0.1), 2));
 
       const validatedBaseUrl = rawBaseUrl ? validateLlmBaseUrl(rawBaseUrl) : '';
@@ -1697,6 +1697,22 @@ async function startServer(): Promise<void> {
     });
   });
 
+  // Bounded in-memory exact cache for /api/ai/ask so identical questions under the same
+  // user, RBAC policy, ontology snapshot, and LLM model return consistent replies.
+  const AI_ASK_CACHE_TTL_MS = 10 * 60 * 1000;
+  const AI_ASK_CACHE_MAX = 200;
+  const aiAskCache = new Map<string, { expiresAt: number; payload: Record<string, unknown> }>();
+
+  const setAiAskCache = (key: string, payload: Record<string, unknown>) => {
+    if (aiAskCache.has(key)) {
+      aiAskCache.delete(key);
+    } else if (aiAskCache.size >= AI_ASK_CACHE_MAX) {
+      const oldestKey = aiAskCache.keys().next().value;
+      if (oldestKey) aiAskCache.delete(oldestKey);
+    }
+    aiAskCache.set(key, { expiresAt: Date.now() + AI_ASK_CACHE_TTL_MS, payload });
+  };
+
   app.post('/api/ai/ask', requireAuth, async (req, res) => {
     const question = String(req.body?.question || '').trim();
     if (!question) {
@@ -1741,7 +1757,46 @@ async function startServer(): Promise<void> {
           };
         });
 
-      // 2. Ask Gemini to plan a read-only SQL query grounded ONLY in authorized ontology
+      const effLlm = resolveEffectiveLlmConfig();
+      const cacheKey = crypto
+        .createHash('sha256')
+        .update(
+          JSON.stringify({
+            userId: caller.id,
+            role: caller.role,
+            delegationUid: caller.delegationUid,
+            policies: caller.policies,
+            simOpts: state.simulatorOptions,
+            evoOpts,
+            pgLive: isPgEnvConfigured(),
+            llmBaseUrl: effLlm.baseUrl,
+            llmModel: effLlm.model,
+            version: snap.version,
+            ontology: {
+              terms: snap.terms,
+              mappings: snap.mappings,
+              relations: snap.relations,
+              constraints: snap.constraints,
+            },
+            extraTables,
+            q: question.replace(/\s+/g, ' ').trim().toLowerCase(),
+          })
+        )
+        .digest('hex');
+
+      const cachedEntry = aiAskCache.get(cacheKey);
+      if (cachedEntry) {
+        if (cachedEntry.expiresAt > Date.now()) {
+          // Refresh LRU order
+          aiAskCache.delete(cacheKey);
+          aiAskCache.set(cacheKey, cachedEntry);
+          res.json({ ...cachedEntry.payload, cached: true });
+          return;
+        }
+        aiAskCache.delete(cacheKey);
+      }
+
+      // 2. Ask configured LLM to plan a read-only SQL query grounded ONLY in authorized ontology
       const plan = await planOntologySql({
         question,
         authorizedOntology: {
@@ -1767,7 +1822,7 @@ async function startServer(): Promise<void> {
           returnedRows: 0,
           summary: plan.clarification_question || plan.reasoning || '授权本体不足以生成 SQL',
         });
-        res.json({
+        const clarificationPayload = {
           answer: plan.clarification_question || '当前授权本体范围不足以回答该问题，请补充信息或联系管理员授权。',
           sql: '',
           executionMode: 'clarification',
@@ -1779,7 +1834,9 @@ async function startServer(): Promise<void> {
           appliedFilters: [],
           ontologyVersion: snap.version,
           hiddenItemsForCaller: snap.hidden_items_for_caller,
-        });
+        };
+        setAiAskCache(cacheKey, clarificationPayload);
+        res.json(clarificationPayload);
         return;
       }
 
@@ -1964,7 +2021,7 @@ async function startServer(): Promise<void> {
         summary: `AI 智能问答 (${executionMode}) · 返回 ${rows.length} 行`,
       });
 
-      res.json({
+      const responsePayload = {
         answer,
         sql: executedSql,
         executionMode,
@@ -1978,7 +2035,9 @@ async function startServer(): Promise<void> {
         httpStatus,
         ontologyVersion: snap.version,
         hiddenItemsForCaller: snap.hidden_items_for_caller,
-      });
+      };
+      setAiAskCache(cacheKey, responsePayload);
+      res.json(responsePayload);
     } catch (err) {
       const status = (err as Error & { status?: number }).status || 500;
       res.status(status).json({ error: (err as Error).message || '智能问答执行失败。' });
