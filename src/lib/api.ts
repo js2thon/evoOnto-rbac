@@ -303,7 +303,65 @@ export const api = {
       `/api/evo/evolution/reject/${encodeURIComponent(proposalId)}`,
       { method: 'POST' }
     ),
+  getPgIntrospectStatus: () =>
+    requestJson<{ envConfigured: boolean; mode: string }>(
+      '/api/evo/introspect/postgres/status'
+    ),
+  introspectPostgres: (payload: PgIntrospectRequest) =>
+    requestJson<PgIntrospectResponse>('/api/evo/introspect/postgres', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };
+
+export interface PgIntrospectRequest {
+  useEnv?: boolean;
+  host?: string;
+  port?: number;
+  database?: string;
+  user?: string;
+  password?: string;
+  ssl?: boolean;
+  schema?: string;
+  tableFilter?: string;
+  maxTables?: number;
+  commit?: boolean;
+}
+
+export interface PgIntrospectBundle {
+  schema: string;
+  tables_scanned: number;
+  columns_scanned: number;
+  foreign_keys_found: number;
+  terms: EvoTerm[];
+  mappings: EvoMapping[];
+  relations: EvoRelation[];
+  constraints: EvoConstraint[];
+  evidence: EvoEvidence[];
+  summary_tables: {
+    schema: string;
+    table: string;
+    comment: string;
+    column_count: number;
+    pii_columns: string[];
+  }[];
+}
+
+export interface PgIntrospectResponse {
+  bundle: PgIntrospectBundle;
+  committed: {
+    base_version: string;
+    published_version: string;
+    published_by: string;
+    merged_counts: {
+      terms: number;
+      mappings: number;
+      relations: number;
+      constraints: number;
+      evidence: number;
+    };
+  } | null;
+}
 
 export interface EvoTerm {
   id: string;

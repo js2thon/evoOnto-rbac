@@ -32,6 +32,7 @@ import {
 } from './server/store.ts';
 import {
   browseLocalSemantics,
+  commitLocalBundle,
   getLocalManifest,
   getLocalWorkspaceSnapshot,
   listLocalProposals,
@@ -40,6 +41,11 @@ import {
   resolveLocalSemantics,
   stageLocalProposal,
 } from './server/evoWorkspace.ts';
+import {
+  introspectPostgresSchema,
+  isPgEnvConfigured,
+  type PgIntrospectInput,
+} from './server/pgIntrospector.ts';
 
 dotenv.config();
 
@@ -1366,6 +1372,39 @@ async function startServer(): Promise<void> {
       }
     }
   );
+
+  app.get('/api/evo/introspect/postgres/status', requireAuth, requireRole('admin'), (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
+    res.json({ envConfigured: isPgEnvConfigured(), mode: 'local_workspace' });
+  });
+
+  app.post('/api/evo/introspect/postgres', requireAuth, requireRole('admin'), async (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
+    try {
+      const body = (req.body || {}) as PgIntrospectInput & { commit?: boolean };
+      const bundle = await introspectPostgresSchema(body);
+      const committed =
+        body.commit && bundle.tables_scanned > 0
+          ? commitLocalBundle(bundle, req.caller!.user.delegationUid)
+          : null;
+      res.json({ bundle, committed });
+    } catch (err) {
+      const message = (err as Error).message || 'PostgreSQL 探查失败。';
+      const isUserError =
+        message.includes('请填写') ||
+        message.includes('非法') ||
+        message.includes('端口') ||
+        message.includes('不允许连接') ||
+        message.includes('PG_ONTOLOGY_URL');
+      res.status(isUserError ? 400 : 502).json({ error: message });
+    }
+  });
 
   app.all('/api/evo/*', requireAuth, (req, res) => {
     void forwardToEvo(req, res, req.originalUrl);

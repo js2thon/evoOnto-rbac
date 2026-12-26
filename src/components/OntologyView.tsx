@@ -1,6 +1,7 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Check,
+  Database,
   GitBranch,
   Link2,
   Plus,
@@ -19,6 +20,7 @@ import {
   type EvoResolveResponse,
   type EvoTerm,
   type EvoWorkspaceSnapshot,
+  type PgIntrospectBundle,
 } from '../lib/api';
 import type { AutoOntologyRole } from '../types/governance';
 
@@ -85,6 +87,22 @@ export function OntologyView({
   const [submitting, setSubmitting] = useState(false);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
 
+  // PostgreSQL read-only schema introspection state (admin only)
+  const [pgPanelOpen, setPgPanelOpen] = useState(false);
+  const [pgEnvConfigured, setPgEnvConfigured] = useState(false);
+  const [pgUseEnv, setPgUseEnv] = useState(false);
+  const [pgHost, setPgHost] = useState('');
+  const [pgPort, setPgPort] = useState('5432');
+  const [pgDatabase, setPgDatabase] = useState('');
+  const [pgUser, setPgUser] = useState('');
+  const [pgPassword, setPgPassword] = useState('');
+  const [pgSsl, setPgSsl] = useState(false);
+  const [pgSchema, setPgSchema] = useState('public');
+  const [pgTableFilter, setPgTableFilter] = useState('');
+  const [pgBusy, setPgBusy] = useState(false);
+  const [pgError, setPgError] = useState<string | null>(null);
+  const [pgPreview, setPgPreview] = useState<PgIntrospectBundle | null>(null);
+
   const loadWorkspace = useCallback(
     async (version?: string) => {
       setLoading(true);
@@ -119,8 +137,50 @@ export function OntologyView({
     void loadWorkspace();
     if (isAdmin) {
       void loadProposals();
+      api
+        .getPgIntrospectStatus()
+        .then((s) => {
+          setPgEnvConfigured(s.envConfigured);
+          setPgUseEnv(s.envConfigured);
+        })
+        .catch(() => {});
     }
   }, [isAdmin, loadProposals, loadWorkspace]);
+
+  const handlePgIntrospect = async (commit: boolean) => {
+    setPgBusy(true);
+    setPgError(null);
+    setActionMessage(null);
+    try {
+      const res = await api.introspectPostgres({
+        useEnv: pgUseEnv,
+        host: pgUseEnv ? undefined : pgHost.trim(),
+        port: pgUseEnv ? undefined : Number(pgPort || 5432),
+        database: pgUseEnv ? undefined : pgDatabase.trim(),
+        user: pgUseEnv ? undefined : pgUser.trim(),
+        password: pgUseEnv ? undefined : pgPassword,
+        ssl: pgUseEnv ? undefined : pgSsl,
+        schema: pgSchema.trim() || 'public',
+        tableFilter: pgTableFilter.trim(),
+        commit,
+      });
+      setPgPreview(res.bundle);
+      if (commit && res.committed) {
+        setPgPassword('');
+        setActionMessage(
+          `已从 PostgreSQL 导入 ${res.bundle.tables_scanned} 张表、${res.bundle.columns_scanned} 个字段和 ${res.bundle.foreign_keys_found} 条外键关系，并发布新版本 ${res.committed.published_version}。`
+        );
+        await loadWorkspace();
+        setSelectedVersion(res.committed.published_version);
+      } else if (!commit && res.bundle.tables_scanned === 0) {
+        setPgError(`schema "${res.bundle.schema}" 下未找到匹配的表或视图。`);
+      }
+    } catch (err) {
+      setPgError((err as Error).message || 'PostgreSQL 只读探查失败。');
+    } finally {
+      setPgBusy(false);
+    }
+  };
 
   const handleVersionChange = (nextVersion: string) => {
     setSelectedVersion(nextVersion);
@@ -366,10 +426,26 @@ export function OntologyView({
               <RefreshCw className="w-3.5 h-3.5" />
               刷新
             </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPgPanelOpen((prev) => !prev);
+                  setProposalOpen(false);
+                  setPgError(null);
+                  setActionMessage(null);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Database className="w-3.5 h-3.5" />
+                从 PostgreSQL 导入
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
                 setProposalOpen((prev) => !prev);
+                setPgPanelOpen(false);
                 setActionMessage(null);
               }}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
@@ -426,6 +502,188 @@ export function OntologyView({
           </div>
         </div>
       </section>
+
+      {/* PostgreSQL Read-Only Schema Introspection Panel */}
+      {isAdmin && pgPanelOpen && (
+        <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+          <div className="flex items-start justify-between gap-4">
+            <div className="space-y-1">
+              <h2 className="text-sm font-semibold text-slate-900">
+                PostgreSQL 只读元数据探查与本体导入
+              </h2>
+              <p className="text-xs text-slate-500">
+                以只读事务扫描指定 schema 的表、字段、注释、主键、外键和潜在敏感字段，生成业务术语、物理映射、实体关系与隐私约束，不会读取原始业务行数据，也不会保存密码。
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPgPanelOpen(false)}
+              className="p-1.5 text-slate-400 hover:text-slate-700 rounded-md cursor-pointer"
+              aria-label="关闭导入面板"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {pgEnvConfigured && (
+            <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={pgUseEnv}
+                onChange={(e) => setPgUseEnv(e.target.checked)}
+                className="rounded border-slate-300"
+              />
+              使用服务端环境变量 <span className="font-mono">PG_ONTOLOGY_URL</span> 连接（推荐）
+            </label>
+          )}
+
+          {!pgUseEnv && (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">主机地址</span>
+                <input
+                  value={pgHost}
+                  onChange={(e) => setPgHost(e.target.value)}
+                  placeholder="127.0.0.1 或 db.example.com"
+                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">端口</span>
+                <input
+                  value={pgPort}
+                  onChange={(e) => setPgPort(e.target.value)}
+                  placeholder="5432"
+                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">数据库名</span>
+                <input
+                  value={pgDatabase}
+                  onChange={(e) => setPgDatabase(e.target.value)}
+                  placeholder="analytics"
+                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">只读用户名</span>
+                <input
+                  value={pgUser}
+                  onChange={(e) => setPgUser(e.target.value)}
+                  placeholder="ontology_ro"
+                  autoComplete="off"
+                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">密码（仅本次使用）</span>
+                <input
+                  type="password"
+                  value={pgPassword}
+                  onChange={(e) => setPgPassword(e.target.value)}
+                  placeholder="••••••••"
+                  autoComplete="off"
+                  className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+              <label className="flex items-center gap-2 text-xs text-slate-700 pt-6 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={pgSsl}
+                  onChange={(e) => setPgSsl(e.target.checked)}
+                  className="rounded border-slate-300"
+                />
+                启用 TLS/SSL 加密连接
+              </label>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
+            <label className="space-y-1">
+              <span className="text-xs font-medium text-slate-700">Schema</span>
+              <input
+                value={pgSchema}
+                onChange={(e) => setPgSchema(e.target.value)}
+                placeholder="public"
+                className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-xs font-medium text-slate-700">表名包含（可选）</span>
+              <input
+                value={pgTableFilter}
+                onChange={(e) => setPgTableFilter(e.target.value)}
+                placeholder="例如：order"
+                className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+              />
+            </label>
+            <div className="flex items-center gap-2 justify-end">
+              <button
+                type="button"
+                disabled={pgBusy}
+                onClick={() => void handlePgIntrospect(false)}
+                className="h-9 px-4 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg disabled:opacity-50 whitespace-nowrap cursor-pointer"
+              >
+                {pgBusy ? '探查中…' : '只读探查预览'}
+              </button>
+              <button
+                type="button"
+                disabled={pgBusy || !pgPreview || pgPreview.tables_scanned === 0}
+                onClick={() => void handlePgIntrospect(true)}
+                className="h-9 px-4 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-50 whitespace-nowrap cursor-pointer"
+              >
+                导入并发布新版本
+              </button>
+            </div>
+          </div>
+
+          {pgError && (
+            <p className="text-xs text-red-700">{pgError}</p>
+          )}
+
+          {pgPreview && pgPreview.tables_scanned > 0 && (
+            <div className="pt-4 border-t border-slate-200 space-y-3">
+              <p className="text-xs text-slate-600">
+                已扫描 schema <span className="font-mono text-slate-900">{pgPreview.schema}</span>
+                <span className="mx-1.5">·</span>
+                <span className="font-mono tabular-nums text-slate-900">{pgPreview.tables_scanned}</span> 张表
+                <span className="mx-1.5">·</span>
+                <span className="font-mono tabular-nums text-slate-900">{pgPreview.columns_scanned}</span> 个字段
+                <span className="mx-1.5">·</span>
+                <span className="font-mono tabular-nums text-slate-900">{pgPreview.foreign_keys_found}</span> 条外键关系
+                <span className="mx-1.5">·</span>
+                <span className="font-mono tabular-nums text-slate-900">{pgPreview.constraints.length}</span> 条敏感字段提示
+              </p>
+              <div className="max-h-56 overflow-y-auto border border-slate-200 rounded-lg divide-y divide-slate-100">
+                {pgPreview.summary_tables.map((t) => (
+                  <div
+                    key={`${t.schema}.${t.table}`}
+                    className="px-4 py-2.5 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-1"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-mono font-medium text-slate-900">
+                        {t.schema}.{t.table}
+                      </span>
+                      {t.comment && (
+                        <span className="ml-2 text-slate-500">{t.comment}</span>
+                      )}
+                    </div>
+                    <span className="text-slate-500 whitespace-nowrap shrink-0">
+                      {t.column_count} 列
+                      {t.pii_columns.length > 0 && (
+                        <span className="ml-2 text-amber-700">
+                          敏感字段：{t.pii_columns.join(', ')}
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Inline Proposal Composer */}
       {proposalOpen && (

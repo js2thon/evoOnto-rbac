@@ -557,3 +557,69 @@ export function rejectLocalProposal(proposalId: string, adminUid: string): EvoPr
   fs.writeFileSync(pFile, JSON.stringify(proposal, null, 2), 'utf-8');
   return proposal;
 }
+
+export function commitLocalBundle(
+  bundle: {
+    terms: Record<string, unknown>[];
+    mappings: Record<string, unknown>[];
+    relations: Record<string, unknown>[];
+    constraints: Record<string, unknown>[];
+    evidence: Record<string, unknown>[];
+  },
+  adminUid: string
+): {
+  base_version: string;
+  published_version: string;
+  published_by: string;
+  merged_counts: Record<EvoFamily, number>;
+} {
+  const wsDir = resolveWorkspaceDir();
+  const { version: curVer, records } = loadRawRecords(wsDir);
+  const families: EvoFamily[] = ['terms', 'mappings', 'relations', 'constraints', 'evidence'];
+  const mergedCounts: Record<EvoFamily, number> = {
+    terms: 0,
+    mappings: 0,
+    relations: 0,
+    constraints: 0,
+    evidence: 0,
+  };
+
+  for (const fam of families) {
+    const incoming = Array.isArray(bundle[fam]) ? bundle[fam] : [];
+    const byId = new Map<string, Record<string, unknown>>();
+    for (const item of records[fam]) {
+      const id = String(item.id || '');
+      if (id) byId.set(id, item);
+    }
+    for (const item of incoming) {
+      const id = String(item.id || '');
+      if (!id) continue;
+      byId.set(id, item);
+      mergedCounts[fam] += 1;
+    }
+    records[fam] = Array.from(byId.values());
+  }
+
+  const nextVer = bumpVersion(curVer);
+  const nextDir = path.join(wsDir, 'versions', nextVer);
+  fs.mkdirSync(nextDir, { recursive: true });
+  for (const fam of families) {
+    fs.writeFileSync(
+      path.join(nextDir, VERSION_FILES[fam]),
+      JSON.stringify(records[fam], null, 2),
+      'utf-8'
+    );
+  }
+  fs.writeFileSync(
+    path.join(wsDir, 'active.json'),
+    JSON.stringify({ active_version: nextVer }, null, 2),
+    'utf-8'
+  );
+
+  return {
+    base_version: curVer,
+    published_version: nextVer,
+    published_by: adminUid,
+    merged_counts: mergedCounts,
+  };
+}

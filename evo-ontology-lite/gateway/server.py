@@ -20,6 +20,7 @@ from .ontology_guard import (
     verify_proxy_headers,
 )
 from .policy_store import GovernancePolicyStore
+from .pg_introspector import introspect_postgres_schema, is_pg_env_configured
 
 WORKSPACE_PATH = os.environ.get("EVO_WORKSPACE_PATH", "/app/workspace/.evoontology")
 STATE_PATH = os.environ.get("GOVERNANCE_STATE_PATH", "/app/data/governance-state.json")
@@ -139,6 +140,20 @@ class ProposalBody(BaseModel):
     operation: str = "upsert"
     record: dict[str, Any]
     reason: str = ""
+
+
+class PgIntrospectBody(BaseModel):
+    useEnv: bool = False
+    host: str = ""
+    port: int = Field(default=5432, ge=1, le=65535)
+    database: str = ""
+    user: str = ""
+    password: str = ""
+    ssl: bool = False
+    schema: str = "public"
+    tableFilter: str = ""
+    maxTables: int = Field(default=30, ge=1, le=80)
+    commit: bool = False
 
 
 @app.get("/health")
@@ -286,6 +301,32 @@ def api_audit(request: Request, limit: int = Query(default=100, ge=1, le=500)) -
     caller = _authenticate(request)
     _require_admin(caller)
     return {"data": policy_store.list_audit(limit=limit)}
+
+
+@app.get("/api/evo/introspect/postgres/status")
+def api_pg_status(request: Request) -> dict[str, Any]:
+    caller = _authenticate(request)
+    _require_admin(caller)
+    return {"envConfigured": is_pg_env_configured(), "mode": "evo_gateway"}
+
+
+@app.post("/api/evo/introspect/postgres")
+def api_pg_introspect(request: Request, body: PgIntrospectBody) -> dict[str, Any]:
+    caller = _authenticate(request)
+    _require_admin(caller)
+    try:
+        bundle = introspect_postgres_schema(body.model_dump())
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"PostgreSQL 探查失败：{exc}") from exc
+
+    committed = None
+    if body.commit and bundle["tables_scanned"] > 0:
+        committed = ontology.commit_bundle(bundle, admin_uid=caller.delegation_uid)
+    return {"bundle": bundle, "committed": committed}
 
 
 # --- Streamable JSON-RPC 2.0 HTTP MCP Endpoint ---

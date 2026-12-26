@@ -453,6 +453,44 @@ class GuardedEvoOntology:
             pfile.write_text(json.dumps(proposal, ensure_ascii=False, indent=2), encoding="utf-8")
             return proposal
 
+    def commit_bundle(self, bundle: dict[str, list[dict[str, Any]]], *, admin_uid: str) -> dict[str, Any]:
+        """Admin-only gate: atomically merge an introspected ontology bundle into vN+1."""
+        with self._lock:
+            cur_ver, records = self.load_records()
+            merged_counts: dict[str, int] = {}
+            for fname in VERSION_FILES:
+                fam = fname[:-5]
+                by_id = {str(item.get("id")): item for item in records[fam] if item.get("id")}
+                incoming = bundle.get(fam) or []
+                count = 0
+                for item in incoming:
+                    rid = str(item.get("id") or "")
+                    if not rid:
+                        continue
+                    by_id[rid] = item
+                    count += 1
+                records[fam] = list(by_id.values())
+                merged_counts[fam] = count
+
+            next_ver = _bump_version(cur_ver)
+            next_dir = self.workspace / "versions" / next_ver
+            next_dir.mkdir(parents=True, exist_ok=True)
+            for fname in VERSION_FILES:
+                (next_dir / fname).write_text(
+                    json.dumps(records[fname[:-5]], ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            (self.workspace / "active.json").write_text(
+                json.dumps({"active_version": next_ver}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            return {
+                "base_version": cur_ver,
+                "published_version": next_ver,
+                "published_by": admin_uid,
+                "merged_counts": merged_counts,
+            }
+
 
 def _bump_version(cur: str) -> str:
     match = re.match(r"^v(\d+)$", cur)
