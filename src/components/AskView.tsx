@@ -29,6 +29,15 @@ const EXECUTION_MODE_LABELS: Record<AiAskResponse['executionMode'], string> = {
   clarification: '需要补充信息或授权',
 };
 
+const HINT_KIND_META: Record<
+  NonNullable<AiAskResponse['semanticHints']>[number]['kind'],
+  { label: string; borderCls: string; labelCls: string }
+> = {
+  correction: { label: '语义纠偏', borderCls: 'border-sky-300 bg-sky-50/50', labelCls: 'text-sky-800' },
+  constraint: { label: '口径提醒', borderCls: 'border-amber-300 bg-amber-50/50', labelCls: 'text-amber-800' },
+  assumption: { label: '默认口径', borderCls: 'border-slate-300 bg-slate-50', labelCls: 'text-slate-700' },
+};
+
 const SUGGESTED_QUESTIONS = [
   '按大区统计订单成交额（GMV）汇总',
   '查询华东大区的客户手机号与名称',
@@ -232,6 +241,27 @@ export function AskView({ onAuditUpdated, onNavigateOntology, onNavigateLlm }: A
                       <p className="text-sm text-slate-800 leading-relaxed whitespace-pre-wrap">
                         {resp.answer}
                       </p>
+
+                      {resp.executionMode !== 'clarification' &&
+                        resp.semanticHints &&
+                        resp.semanticHints.length > 0 && (
+                          <div className="space-y-1.5">
+                            {resp.semanticHints.map((hint, idx) => {
+                              const meta = HINT_KIND_META[hint.kind];
+                              return (
+                                <p
+                                  key={`${hint.kind}-${idx}`}
+                                  className={`pl-3 pr-2.5 py-1.5 border-l-2 rounded-r text-xs text-slate-700 leading-relaxed ${meta.borderCls}`}
+                                >
+                                  <span className={`font-medium mr-1.5 ${meta.labelCls}`}>
+                                    {meta.label}：
+                                  </span>
+                                  {hint.message}
+                                </p>
+                              );
+                            })}
+                          </div>
+                        )}
 
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
                         <span>{EXECUTION_MODE_LABELS[resp.executionMode]}</span>

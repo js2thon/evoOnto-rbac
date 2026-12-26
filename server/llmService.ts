@@ -42,6 +42,11 @@ export interface LlmTestResult {
   };
 }
 
+export interface SemanticHint {
+  kind: 'correction' | 'constraint' | 'assumption';
+  message: string;
+}
+
 export interface GeneratedSqlPlan {
   needs_clarification: boolean;
   clarification_question: string;
@@ -49,6 +54,7 @@ export interface GeneratedSqlPlan {
   dialect: 'postgresql' | 'ansi';
   used_terms: string[];
   reasoning: string;
+  semantic_hints: SemanticHint[];
 }
 
 function isBlockedMetadataHost(rawHost: string): boolean {
@@ -462,6 +468,7 @@ export async function planOntologySql(params: {
       constraints: params.authorizedOntology.constraints.slice(0, 30).map((c) => ({
         target: c.target,
         severity: c.severity,
+        keywords: c.trigger_keywords,
         desc: c.description,
       })),
       authorized_tables: params.extraTables.slice(0, 30),
@@ -481,9 +488,15 @@ export async function planOntologySql(params: {
           '你是企业级本体数据问答 SQL 规划器。',
           '严格只使用上下文中提供的「当前用户已授权本体与表结构」，绝对不要编造表名、字段名或无权访问的敏感字段。',
           '必须生成单条只读 SELECT SQL，禁止使用 SELECT *，必须显式列出字段名。',
-          '如果上下文中的授权本体不足以回答用户问题（例如没有相关表或字段），请将 needs_clarification 设为 true，留空 sql，并用简洁中文说明缺少什么或权限受限。',
+          '语义容错与克制提醒规则（不要过度提醒）：',
+          '- 如果问题表达准确，或只是使用了术语已登记的 aliases（别名/简称）且口径无歧义，semantic_hints 必须返回 []。',
+          '- 仅在确有必要时，semantic_hints 最多返回 2 条简短中文提醒（每条 ≤ 60 字），kind 取值：',
+          '  1. "correction"：用户明显说错术语/错别字/字段名，但能从本体唯一合理纠偏并继续查询（写明“已将 X 按 Y 理解”）；',
+          '  2. "constraint"：问题确实命中本体 constraints 中的警告/严格口径约束或 keywords；',
+          '  3. "assumption"：存在会影响结果的口径歧义，先按本体默认口径查询并简短提示。',
+          '- 如果无法唯一确认用户意图、或授权本体中缺少相关表/字段，请将 needs_clarification 设为 true，留空 sql，并在 clarification_question 中用简洁中文给出原因及 1–3 个最接近的授权本体候选。',
           '请只输出一个合法 JSON 对象（不要包含 Markdown 或多余解释），包含以下字段：',
-          '{"needs_clarification": boolean, "clarification_question": string, "sql": string, "dialect": "postgresql" | "ansi", "used_terms": string[], "reasoning": string}',
+          '{"needs_clarification": boolean, "clarification_question": string, "sql": string, "dialect": "postgresql" | "ansi", "used_terms": string[], "reasoning": string, "semantic_hints": [{"kind": "correction" | "constraint" | "assumption", "message": string}]}',
         ].join('\n'),
       },
       {
@@ -495,6 +508,20 @@ export async function planOntologySql(params: {
 
   const jsonText = extractJsonText(res.text);
   const parsed = JSON.parse(jsonText) as Partial<GeneratedSqlPlan>;
+  const validKinds = new Set<SemanticHint['kind']>(['correction', 'constraint', 'assumption']);
+  const rawHints = Array.isArray(parsed.semantic_hints) ? parsed.semantic_hints : [];
+  const seenMsgs = new Set<string>();
+  const semantic_hints: SemanticHint[] = [];
+  for (const h of rawHints) {
+    if (!h || typeof h !== 'object') continue;
+    const kind = String(h.kind || '') as SemanticHint['kind'];
+    const message = String(h.message || '').trim().slice(0, 120);
+    if (!validKinds.has(kind) || !message || seenMsgs.has(message)) continue;
+    seenMsgs.add(message);
+    semantic_hints.push({ kind, message });
+    if (semantic_hints.length >= 2) break;
+  }
+
   return {
     needs_clarification: Boolean(parsed.needs_clarification),
     clarification_question: String(parsed.clarification_question || ''),
@@ -502,6 +529,7 @@ export async function planOntologySql(params: {
     dialect: parsed.dialect === 'postgresql' ? 'postgresql' : 'ansi',
     used_terms: Array.isArray(parsed.used_terms) ? parsed.used_terms.map(String) : [],
     reasoning: String(parsed.reasoning || ''),
+    semantic_hints: parsed.needs_clarification ? [] : semantic_hints,
   };
 }
 

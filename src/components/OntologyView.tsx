@@ -4,6 +4,7 @@ import {
   Database,
   Download,
   GitBranch,
+  PlugZap,
   Plus,
   RefreshCw,
   Search,
@@ -24,6 +25,11 @@ import { EvolutionPanel } from './EvolutionPanel';
 import { TermsVisualView } from './ontology/TermsVisualView';
 import { MappingsVisualView } from './ontology/MappingsVisualView';
 import { RelationsGraphView } from './ontology/RelationsGraphView';
+import {
+  McpConfigPanel,
+  buildMcpServersConfig,
+  copyToClipboard,
+} from './ontology/McpConfigPanel';
 import type { SaveOntologyChangeInput } from './ontology/ontologyVisualUtils';
 
 interface OntologyViewProps {
@@ -120,6 +126,10 @@ export function OntologyView({
   const [importPreview, setImportPreview] = useState<ExternalImportResponse['bundle'] | null>(
     null
   );
+
+  // MCP config copy/panel state (accessible to all signed-in roles)
+  const [mcpPanelOpen, setMcpPanelOpen] = useState(false);
+  const [mcpCopied, setMcpCopied] = useState(false);
 
   const loadWorkspace = useCallback(
     async (version?: string) => {
@@ -537,6 +547,33 @@ export function OntologyView({
               <Download className="w-3.5 h-3.5" />
               导出 JSON
             </button>
+            <button
+              type="button"
+              onClick={async () => {
+                const origin =
+                  typeof window !== 'undefined' && window.location?.origin
+                    ? window.location.origin
+                    : 'http://localhost:3000';
+                const ok = await copyToClipboard(buildMcpServersConfig(origin));
+                if (ok) {
+                  setMcpCopied(true);
+                  window.setTimeout(() => setMcpCopied(false), 2000);
+                  setActionMessage('已复制标准 MCP 配置（mcpServers JSON），填入 API Token 后即可接入其他 Agent。');
+                }
+                setMcpPanelOpen((prev) => !prev);
+                setPgPanelOpen(false);
+                setImportOpen(false);
+                setProposalOpen(false);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            >
+              {mcpCopied ? (
+                <Check className="w-3.5 h-3.5 text-emerald-700" />
+              ) : (
+                <PlugZap className="w-3.5 h-3.5" />
+              )}
+              {mcpCopied ? '已复制 MCP 配置' : '复制 MCP 配置'}
+            </button>
             {isAdmin && (
               <button
                 type="button"
@@ -544,6 +581,7 @@ export function OntologyView({
                   setImportOpen((prev) => !prev);
                   setPgPanelOpen(false);
                   setProposalOpen(false);
+                  setMcpPanelOpen(false);
                   setImportError(null);
                   setActionMessage(null);
                 }}
@@ -560,6 +598,7 @@ export function OntologyView({
                   setPgPanelOpen((prev) => !prev);
                   setImportOpen(false);
                   setProposalOpen(false);
+                  setMcpPanelOpen(false);
                   setPgError(null);
                   setActionMessage(null);
                 }}
@@ -575,6 +614,7 @@ export function OntologyView({
                 setProposalOpen((prev) => !prev);
                 setPgPanelOpen(false);
                 setImportOpen(false);
+                setMcpPanelOpen(false);
                 setActionMessage(null);
               }}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
@@ -631,6 +671,15 @@ export function OntologyView({
           </div>
         </div>
       </section>
+
+      {/* MCP Config Copy Panel */}
+      {mcpPanelOpen && (
+        <McpConfigPanel
+          version={snapshot?.version || ''}
+          source={snapshot?.source}
+          onClose={() => setMcpPanelOpen(false)}
+        />
+      )}
 
       {/* PostgreSQL Read-Only Schema Introspection Panel */}
       {isAdmin && pgPanelOpen && (

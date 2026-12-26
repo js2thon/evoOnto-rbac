@@ -535,12 +535,19 @@ export interface ExternalImportResponse {
   } | null;
 }
 
+export interface SemanticHint {
+  kind: 'correction' | 'constraint' | 'assumption';
+  message: string;
+}
+
 export interface AiAskResponse {
   answer: string;
   sql: string;
   executionMode: 'postgres_live' | 'local_policy_engine' | 'sql_only' | 'clarification';
   usedTerms: string[];
   reasoning: string;
+  semanticHints?: SemanticHint[];
+  cached?: boolean;
   columns: string[];
   rows: Record<string, unknown>[];
   maskedColumns: string[];

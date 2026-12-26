@@ -2027,6 +2027,7 @@ async function startServer(): Promise<void> {
         executionMode,
         usedTerms: plan.used_terms || [],
         reasoning: plan.reasoning || '',
+        semanticHints: plan.semantic_hints || [],
         columns,
         rows,
         maskedColumns,
