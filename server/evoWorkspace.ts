@@ -69,7 +69,7 @@ function resolveWorkspaceDir(): string {
   const containerPath = '/app/workspace/.evoontology';
   if (fs.existsSync(containerPath)) return containerPath;
 
-  return path.resolve(process.cwd(), 'evo-ontology-lite/sample-workspace/.evoontology');
+  return path.resolve(process.cwd(), 'data', '.evoontology');
 }
 
 function safeVersion(ver: string): string {

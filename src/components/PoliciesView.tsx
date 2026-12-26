@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Plus, RotateCcw, Eye, EyeOff, Lock, ShieldCheck } from 'lucide-react';
+import { Plus, RotateCcw, Eye, EyeOff, Lock, ShieldCheck, Database, ArrowRight } from 'lucide-react';
 import {
   AutoOntologyRole,
   ColumnAccess,
@@ -16,6 +16,7 @@ interface PoliciesViewProps {
   onUpdateUser: (userId: string, updater: (prev: UserProfile) => UserProfile) => void;
   onAddUser: (user: UserProfile) => void;
   onResetDefaults: () => void;
+  onNavigateOntology?: () => void;
 }
 
 export function PoliciesView({
@@ -25,6 +26,7 @@ export function PoliciesView({
   onUpdateUser,
   onAddUser,
   onResetDefaults,
+  onNavigateOntology,
 }: PoliciesViewProps) {
   const isAdmin = currentUserRole === 'admin';
   const [selectedUserId, setSelectedUserId] = useState<string>(users[0]?.id ?? '');
@@ -70,12 +72,22 @@ export function PoliciesView({
       for (const c of t.columns) {
         cols[c.name] = c.sensitive ? 'mask' : 'allow';
       }
+      const regionValues = newRegion
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const hasRegionColumn = t.columns.some((c) => c.name === 'region');
       defaultPolicies[t.id] = {
-        visible: t.id === 'dws_order_summary',
-        allowSampleValues: false,
-        rowRule: t.id === 'dws_order_summary' && newRegion.trim()
-          ? { column: 'region', operator: '=', values: [newRegion.trim()] }
-          : null,
+        visible: newRole === 'admin',
+        allowSampleValues: newRole !== 'viewer',
+        rowRule:
+          newRole !== 'admin' && hasRegionColumn && regionValues.length > 0
+            ? {
+                column: 'region',
+                operator: regionValues.length > 1 ? 'IN' : '=',
+                values: regionValues,
+              }
+            : null,
         columns: cols,
       };
     }
@@ -103,6 +115,7 @@ export function PoliciesView({
   };
 
   const setColumnAccess = (colName: string, access: ColumnAccess) => {
+    if (!activeUser || !activeTable) return;
     onUpdateUser(activeUser.id, (prev) => {
       const existing = prev.policies[activeTable.id] || makeDefaultPolicy(activeTable);
       return {
@@ -122,6 +135,7 @@ export function PoliciesView({
   };
 
   const updateRowFilter = (column: string, value: string) => {
+    if (!activeUser || !activeTable) return;
     const trimmed = value.trim();
     const targetCol = column || (activeTable.columns.some((c) => c.name === 'region') ? 'region' : activeTable.columns[0]?.name || 'region');
     onUpdateUser(activeUser.id, (prev) => {
@@ -276,7 +290,7 @@ export function PoliciesView({
             <h2 className="text-xs font-semibold text-slate-600">用户身份目录</h2>
           </div>
           {users.map((u) => {
-            const isSelected = u.id === activeUser.id;
+            const isSelected = activeUser ? u.id === activeUser.id : false;
             const visibleCount = tables.filter((t) => u.policies[t.id]?.visible).length;
             return (
               <button
@@ -306,6 +320,7 @@ export function PoliciesView({
         {/* Right: Identity Mapping + Table/Column Matrix */}
         <div className="lg:col-span-8 space-y-6">
           {/* Active User Dataphin Proxy Mapping */}
+          {activeUser && (
           <div className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-1 md:grid-cols-3 gap-4">
             <div className="space-y-1">
               <label className="block text-xs text-slate-500">Auto-Ontology 平台角色</label>
@@ -359,13 +374,37 @@ export function PoliciesView({
               />
             </div>
           </div>
+          )}
 
-          {/* Table Selector Tabs */}
+          {/* Table Selector Tabs & Column ACL Matrix */}
+          {!activeTable ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-10 flex flex-col items-center text-center gap-3">
+              <div className="w-10 h-10 rounded-full bg-slate-100 flex items-center justify-center text-slate-500">
+                <Database className="w-5 h-5" />
+              </div>
+              <div className="space-y-1 max-w-md">
+                <h3 className="text-sm font-semibold text-slate-900">暂无已同步的本体数据表</h3>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  已移除内置测试用例数据表。请前往本体中心从 PostgreSQL 同步或导入真实本体后，再在此配置表级可见性、行级过滤与字段脱敏策略。
+                </p>
+              </div>
+              {onNavigateOntology && (
+                <button
+                  type="button"
+                  onClick={onNavigateOntology}
+                  className="mt-1 inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer"
+                >
+                  前往本体中心同步
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          ) : (
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="flex items-center gap-1 p-2 bg-slate-50 border-b border-slate-200 overflow-x-auto">
               {tables.map((t) => {
                 const isSelected = t.id === activeTable.id;
-                const isVisible = Boolean(activeUser.policies[t.id]?.visible);
+                const isVisible = Boolean(activeUser?.policies[t.id]?.visible);
                 return (
                   <button
                     key={t.id}
@@ -565,6 +604,7 @@ export function PoliciesView({
               </table>
             </div>
           </div>
+          )}
         </div>
       </div>
     </div>

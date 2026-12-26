@@ -310,18 +310,10 @@ function defaultTablePoliciesForRole(role: AutoOntologyRole): Record<string, Tab
         columns[c.name] = c.sensitive ? 'deny' : 'allow';
       }
     }
-    const isBaseline = ONTOLOGY_TABLES.some((b) => b.id === t.id);
-    const visible =
-      role === 'admin'
-        ? true
-        : !isBaseline
-          ? false
-          : role === 'editor'
-            ? t.id !== 'dim_employee_salary'
-            : t.id === 'dws_order_summary' || t.id === 'dim_customer_profile';
+    const visible = role === 'admin';
     policies[t.id] = {
       visible,
-      allowSampleValues: role !== 'viewer' && t.id !== 'dim_customer_profile',
+      allowSampleValues: role !== 'viewer',
       rowRule:
         role === 'viewer' && t.columns.some((c) => c.name === 'region')
           ? { column: 'region', operator: '=', values: ['华东'] }

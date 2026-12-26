@@ -545,6 +545,7 @@ export default function App() {
               onUpdateUser={handleUpdateUserPolicy}
               onAddUser={handleAddUser}
               onResetDefaults={handleResetDefaults}
+              onNavigateOntology={() => handleNavigate('ontology')}
             />
           )}
 

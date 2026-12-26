@@ -82,7 +82,7 @@ export function OntologyView({
   const [proposalScope, setProposalScope] = useState('sales');
   const [proposalAliases, setProposalAliases] = useState('');
   const [proposalTermId, setProposalTermId] = useState('');
-  const [proposalTable, setProposalTable] = useState('dw_sales.dws_order_summary');
+  const [proposalTable, setProposalTable] = useState('');
   const [proposalColumn, setProposalColumn] = useState('');
   const [proposalAgg, setProposalAgg] = useState('');
   const [proposalSource, setProposalSource] = useState('');
