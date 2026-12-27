@@ -1,14 +1,15 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import type { OntologyTableDef, TableColumnDef } from '../src/types/governance.ts';
-import type { ServerUserRecord } from './store.ts';
+import type { DomainConfig, OntologyTableDef, TableColumnDef } from '../src/types/governance.ts';
+import { loadState, type ServerUserRecord } from './store.ts';
 import { lookupTablePolicy } from './policyMatch.ts';
 import {
-  extractDomainFromTableName,
   isDomainDenied,
   isEntityDenied,
   isRelationDenied,
+  resolveEntityDomain,
+  resolveTableDomain,
 } from './semanticPolicy.ts';
 
 export type EvoFamily = 'terms' | 'mappings' | 'relations' | 'constraints' | 'evidence';
@@ -181,19 +182,23 @@ function loadRawRecords(
 function filterRecordsForUser(
   records: Record<EvoFamily, Record<string, unknown>[]>,
   user: ServerUserRecord,
-  options: { hideDeniedColumns: boolean; disableSensitiveSamples: boolean }
+  options: { hideDeniedColumns: boolean; disableSensitiveSamples: boolean },
+  domainConfig?: DomainConfig | null
 ): { filtered: Record<EvoFamily, Record<string, unknown>[]>; hiddenCount: number } {
   if (user.role === 'admin') {
     return { filtered: records, hiddenCount: 0 };
   }
 
+  const effectiveDomainConfig = domainConfig ?? loadState().domainConfig;
   let hiddenCount = 0;
   const termDomainById = new Map<string, string>();
   for (const t of records.terms) {
     const tid = String(t.id || '');
     const scope = String(t.scope || '').trim();
-    if (tid && scope && scope.toLowerCase() !== 'global') {
-      termDomainById.set(tid, scope);
+    const fallback = scope && scope.toLowerCase() !== 'global' ? scope : '';
+    const resolved = resolveEntityDomain(tid, fallback, effectiveDomainConfig);
+    if (tid && resolved.domain) {
+      termDomainById.set(tid, resolved.domain);
     }
   }
 
@@ -205,11 +210,14 @@ function filterRecordsForUser(
     const termId = String(m.term_id || m.target_term || '');
     if (termId) allTermIdsWithMapping.add(termId);
     const tbl = String(m.table || '').trim();
-    const tblDomain = extractDomainFromTableName(tbl);
+    const resolvedTbl = resolveTableDomain(tbl, effectiveDomainConfig);
     const col = String(m.column || '').trim().toLowerCase();
 
     // L1: Domain policy denial cascades to all mappings under that domain
-    if (isDomainDenied(user, tblDomain, termDomainById.get(termId))) {
+    const domCandidates = resolvedTbl.explicit
+      ? [resolvedTbl.domain, termDomainById.get(termId)]
+      : [resolvedTbl.domain, termDomainById.get(termId)];
+    if (isDomainDenied(user, ...domCandidates)) {
       hiddenCount += 1;
       continue;
     }
@@ -258,9 +266,10 @@ function filterRecordsForUser(
     const scope = String(t.scope || '').trim();
     const isUnmapped = !allTermIdsWithMapping.has(tid);
     const isGlobalScope = scope.toLowerCase() === 'global';
+    const effectiveTermDomain = termDomainById.get(tid) || (isGlobalScope ? '' : scope);
 
     if (
-      (scope && isDomainDenied(user, scope)) ||
+      (effectiveTermDomain && isDomainDenied(user, effectiveTermDomain)) ||
       (tid && isEntityDenied(user, tid)) ||
       blockedTermIds.has(tid) ||
       (isUnmapped && !isGlobalScope)
@@ -676,8 +685,25 @@ export function exportRawVersion(requestedVersion?: string): {
 
 export interface PolicyOntologyMeta {
   version: string;
-  domains: { id: string; tableCount: number; entityCount: number }[];
-  entities: { id: string; name: string; type: string; domain: string; mappingCount: number }[];
+  domains: {
+    id: string;
+    label: string;
+    description: string;
+    isCustom: boolean;
+    tableCount: number;
+    entityCount: number;
+  }[];
+  tableBindings: Record<string, string>;
+  entityBindings: Record<string, string>;
+  entities: {
+    id: string;
+    name: string;
+    type: string;
+    domain: string;
+    inferredDomain: string;
+    isCustomBound: boolean;
+    mappingCount: number;
+  }[];
   relations: {
     id: string;
     source: string;
@@ -691,15 +717,18 @@ export interface PolicyOntologyMeta {
 
 export function getPolicyOntologyMeta(
   user: ServerUserRecord,
-  options: { hideDeniedColumns: boolean; disableSensitiveSamples: boolean }
+  options: { hideDeniedColumns: boolean; disableSensitiveSamples: boolean },
+  domainConfig?: DomainConfig | null
 ): PolicyOntologyMeta {
+  const effectiveDomainConfig = domainConfig ?? loadState().domainConfig;
   const wsDir = resolveWorkspaceDir();
   const { version, records } = loadRawRecords(wsDir);
   const view =
     user.role === 'admin'
       ? records
-      : filterRecordsForUser(records, user, options).filtered;
+      : filterRecordsForUser(records, user, options, effectiveDomainConfig).filtered;
 
+  const customById = new Map<string, { id: string; label: string; description: string }>();
   const domainStats = new Map<string, { tables: Set<string>; entities: Set<string> }>();
   const ensureDomain = (raw: string) => {
     const d = raw.trim();
@@ -708,6 +737,17 @@ export function getPolicyOntologyMeta(
     return domainStats.get(d)!;
   };
 
+  for (const cd of effectiveDomainConfig?.domains || []) {
+    const id = String(cd.id || '').trim();
+    if (!id) continue;
+    customById.set(id.toLowerCase(), {
+      id,
+      label: String(cd.label || id).trim() || id,
+      description: String(cd.description || '').trim(),
+    });
+    ensureDomain(id);
+  }
+
   const termMappingsCount = new Map<string, number>();
   const termFirstTableDomain = new Map<string, string>();
   const termNameById = new Map<string, string>();
@@ -715,7 +755,7 @@ export function getPolicyOntologyMeta(
   for (const m of view.mappings) {
     const tid = String(m.term_id || m.target_term || '').trim();
     const tbl = String(m.table || '').trim();
-    const d = extractDomainFromTableName(tbl);
+    const d = resolveTableDomain(tbl, effectiveDomainConfig).domain;
     if (d) {
       const st = ensureDomain(d);
       if (st && tbl) st.tables.add(tbl.toLowerCase());
@@ -734,8 +774,10 @@ export function getPolicyOntologyMeta(
     const name = String(t.name || id).trim();
     const type = String(t.type || 'entity').trim();
     const scope = String(t.scope || '').trim();
-    const domain =
+    const inferredDomain =
       termFirstTableDomain.get(id) || (scope && scope.toLowerCase() !== 'global' ? scope : '');
+    const resolved = resolveEntityDomain(id, inferredDomain, effectiveDomainConfig);
+    const domain = resolved.domain;
     if (domain) {
       const st = ensureDomain(domain);
       if (st) st.entities.add(id);
@@ -746,6 +788,8 @@ export function getPolicyOntologyMeta(
       name,
       type,
       domain,
+      inferredDomain,
+      isCustomBound: resolved.explicit,
       mappingCount: termMappingsCount.get(id) || 0,
     });
   }
@@ -768,22 +812,37 @@ export function getPolicyOntologyMeta(
     .filter((r) => Boolean(r.id));
 
   const domains = Array.from(domainStats.entries())
-    .map(([id, st]) => ({
-      id,
-      tableCount: st.tables.size,
-      entityCount: st.entities.size,
-    }))
-    .sort((a, b) => a.id.localeCompare(b.id));
+    .map(([id, st]) => {
+      const custom = customById.get(id.toLowerCase());
+      return {
+        id,
+        label: custom?.label || id,
+        description: custom?.description || '',
+        isCustom: Boolean(custom),
+        tableCount: st.tables.size,
+        entityCount: st.entities.size,
+      };
+    })
+    .sort((a, b) => {
+      if (a.isCustom !== b.isCustom) return a.isCustom ? -1 : 1;
+      return a.id.localeCompare(b.id);
+    });
 
   return {
     version,
     domains,
+    tableBindings: { ...(effectiveDomainConfig?.tableBindings || {}) },
+    entityBindings: { ...(effectiveDomainConfig?.entityBindings || {}) },
     entities: entities.sort((a, b) => a.name.localeCompare(b.name)),
     relations: relations.sort((a, b) => a.id.localeCompare(b.id)),
   };
 }
 
-export function listDynamicOntologyTables(baseTables: OntologyTableDef[]): OntologyTableDef[] {
+export function listDynamicOntologyTables(
+  baseTables: OntologyTableDef[],
+  domainConfig?: DomainConfig | null
+): OntologyTableDef[] {
+  const effectiveDomainConfig = domainConfig ?? loadState().domainConfig;
   const wsDir = resolveWorkspaceDir();
   const { records } = loadRawRecords(wsDir);
   const byFull = new Map<string, OntologyTableDef>();
@@ -813,6 +872,7 @@ export function listDynamicOntologyTables(baseTables: OntologyTableDef[]): Ontol
 
   const merged: OntologyTableDef[] = baseTables.map((t) => ({
     ...t,
+    domain: resolveTableDomain(t.fullName, effectiveDomainConfig, t.id).domain || t.domain,
     columns: [...t.columns],
     terms: [...t.terms],
   }));
@@ -869,6 +929,7 @@ export function listDynamicOntologyTables(baseTables: OntologyTableDef[]): Ontol
 
     const id = `${schemaName}_${tableName}`.toLowerCase().replace(/[^a-z0-9_]+/g, '_');
     const source = String(maps[0]?.database_source || 'postgresql');
+    const resolvedDomain = resolveTableDomain(fullName, effectiveDomainConfig, id).domain || schemaName;
     merged.push({
       id,
       catalog: source,
@@ -876,7 +937,7 @@ export function listDynamicOntologyTables(baseTables: OntologyTableDef[]): Ontol
       tableName,
       fullName,
       displayName: `${tableName}`,
-      domain: schemaName,
+      domain: resolvedDomain,
       description: `从本体工作区自动同步的表（数据源：${source}，共 ${columns.length} 列）。`,
       terms: termLabels.slice(0, 8),
       disableSelectStar: true,

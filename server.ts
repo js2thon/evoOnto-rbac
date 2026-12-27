@@ -57,6 +57,8 @@ import { executeGuardedPostgresQuery } from './server/pgQueryExecutor.ts';
 import { lookupTablePolicy } from './server/policyMatch.ts';
 import {
   isTableAllowedWithDomain,
+  normalizeDomainConfig,
+  normalizeDomainId,
   normalizeSemanticPolicies,
 } from './server/semanticPolicy.ts';
 import {
@@ -1039,15 +1041,150 @@ async function startServer(): Promise<void> {
 
   app.get('/api/policies/ontology-meta', requireAuth, (req, res) => {
     try {
-      res.json(getPolicyOntologyMeta(req.caller!.user, getEvoOptions()));
+      const state = loadState();
+      res.json(getPolicyOntologyMeta(req.caller!.user, getEvoOptions(), state.domainConfig));
     } catch (err) {
       res.status(500).json({ error: (err as Error).message || '读取本体权限元数据失败。' });
     }
   });
 
+  app.get('/api/domains', requireAuth, (_req, res) => {
+    const state = loadState();
+    res.json({ domainConfig: normalizeDomainConfig(state.domainConfig) });
+  });
+
+  app.post('/api/domains', requireAuth, requireRole('admin'), (req, res) => {
+    const state = loadState();
+    const cfg = normalizeDomainConfig(state.domainConfig);
+    const id = normalizeDomainId(req.body?.id);
+    if (!id) {
+      res.status(400).json({ error: '业务域标识仅支持字母、数字、中文、下划线或连字符，且长度不超过 64 位。' });
+      return;
+    }
+    if (cfg.domains.some((d) => d.id.toLowerCase() === id.toLowerCase())) {
+      res.status(409).json({ error: `业务域「${id}」已存在。` });
+      return;
+    }
+    const label = String(req.body?.label || id).trim().slice(0, 80) || id;
+    const description = String(req.body?.description || '').trim().slice(0, 240);
+    cfg.domains.push(description ? { id, label, description } : { id, label });
+    state.domainConfig = cfg;
+    saveState(state);
+    res.status(201).json({
+      domainConfig: cfg,
+      meta: getPolicyOntologyMeta(req.caller!.user, getEvoOptions(), cfg),
+    });
+  });
+
+  app.put('/api/domains/bindings', requireAuth, requireRole('admin'), (req, res) => {
+    const state = loadState();
+    const cfg = normalizeDomainConfig(state.domainConfig);
+    const rawTableBindings = req.body?.tableBindings;
+    const rawEntityBindings = req.body?.entityBindings;
+
+    if (rawTableBindings && typeof rawTableBindings === 'object' && !Array.isArray(rawTableBindings)) {
+      for (const [k, v] of Object.entries(rawTableBindings as Record<string, unknown>)) {
+        const key = String(k || '').trim().toLowerCase();
+        if (!key || key.length > 200) continue;
+        const val = String(v || '').trim();
+        if (!val) {
+          delete cfg.tableBindings[key];
+        } else {
+          const domId = normalizeDomainId(val);
+          if (!domId) {
+            res.status(400).json({ error: `无效的业务域标识：${val}` });
+            return;
+          }
+          cfg.tableBindings[key] = domId;
+        }
+      }
+    }
+
+    if (rawEntityBindings && typeof rawEntityBindings === 'object' && !Array.isArray(rawEntityBindings)) {
+      for (const [k, v] of Object.entries(rawEntityBindings as Record<string, unknown>)) {
+        const key = String(k || '').trim();
+        if (!key || key.length > 160) continue;
+        const val = String(v || '').trim();
+        if (!val) {
+          delete cfg.entityBindings[key];
+        } else {
+          const domId = normalizeDomainId(val);
+          if (!domId) {
+            res.status(400).json({ error: `无效的业务域标识：${val}` });
+            return;
+          }
+          cfg.entityBindings[key] = domId;
+        }
+      }
+    }
+
+    state.domainConfig = cfg;
+    saveState(state);
+    res.json({
+      domainConfig: cfg,
+      meta: getPolicyOntologyMeta(req.caller!.user, getEvoOptions(), cfg),
+      tables: listDynamicOntologyTables(ONTOLOGY_TABLES, cfg),
+    });
+  });
+
+  app.put('/api/domains/:id', requireAuth, requireRole('admin'), (req, res) => {
+    const state = loadState();
+    const cfg = normalizeDomainConfig(state.domainConfig);
+    const targetLow = String(req.params.id || '').trim().toLowerCase();
+    const target = cfg.domains.find((d) => d.id.toLowerCase() === targetLow);
+    if (!target) {
+      res.status(404).json({ error: '未找到该自定义业务域。' });
+      return;
+    }
+    const label = String(req.body?.label ?? target.label).trim().slice(0, 80) || target.id;
+    const description = String(req.body?.description ?? target.description ?? '').trim().slice(0, 240);
+    target.label = label;
+    if (description) target.description = description;
+    else delete target.description;
+    state.domainConfig = cfg;
+    saveState(state);
+    res.json({
+      domainConfig: cfg,
+      meta: getPolicyOntologyMeta(req.caller!.user, getEvoOptions(), cfg),
+    });
+  });
+
+  app.delete('/api/domains/:id', requireAuth, requireRole('admin'), (req, res) => {
+    const state = loadState();
+    const cfg = normalizeDomainConfig(state.domainConfig);
+    const targetLow = String(req.params.id || '').trim().toLowerCase();
+    const nextDomains = cfg.domains.filter((d) => d.id.toLowerCase() !== targetLow);
+    if (nextDomains.length === cfg.domains.length) {
+      res.status(404).json({ error: '未找到该自定义业务域。' });
+      return;
+    }
+    cfg.domains = nextDomains;
+    for (const [k, v] of Object.entries(cfg.tableBindings)) {
+      if (v.toLowerCase() === targetLow) delete cfg.tableBindings[k];
+    }
+    for (const [k, v] of Object.entries(cfg.entityBindings)) {
+      if (v.toLowerCase() === targetLow) delete cfg.entityBindings[k];
+    }
+    for (const u of state.users) {
+      const dm = u.semanticPolicies?.domains;
+      if (!dm) continue;
+      for (const k of Object.keys(dm)) {
+        if (k.toLowerCase() === targetLow) delete dm[k];
+      }
+    }
+    state.domainConfig = cfg;
+    saveState(state);
+    res.json({
+      domainConfig: cfg,
+      meta: getPolicyOntologyMeta(req.caller!.user, getEvoOptions(), cfg),
+      tables: listDynamicOntologyTables(ONTOLOGY_TABLES, cfg),
+    });
+  });
+
   app.get('/api/ontology/tables', requireAuth, (_req, res) => {
     try {
-      res.json({ tables: listDynamicOntologyTables(ONTOLOGY_TABLES) });
+      const state = loadState();
+      res.json({ tables: listDynamicOntologyTables(ONTOLOGY_TABLES, state.domainConfig) });
     } catch {
       res.json({ tables: ONTOLOGY_TABLES });
     }
@@ -1122,7 +1259,7 @@ async function startServer(): Promise<void> {
     }
 
     const catalog = allTables.filter((t) => {
-      return isTableAllowedWithDomain(targetUser, t.fullName, t.id, t.domain).allowed;
+      return isTableAllowedWithDomain(targetUser, t.fullName, t.id, t.domain, state.domainConfig).allowed;
     }).map((t) => {
       const policy = lookupTablePolicy(targetUser.policies, t.fullName, t.id);
       const visibleColumns = t.columns
@@ -1790,10 +1927,10 @@ async function startServer(): Promise<void> {
     try {
       // 1. Load RBAC-filtered ontology snapshot so unauthorized items never reach the LLM
       const snap = getLocalWorkspaceSnapshot(caller, evoOpts);
-      const dynamicTables = listDynamicOntologyTables(ONTOLOGY_TABLES);
+      const dynamicTables = listDynamicOntologyTables(ONTOLOGY_TABLES, state.domainConfig);
       const extraTables = dynamicTables
         .filter((t) => {
-          return isTableAllowedWithDomain(caller, t.fullName, t.id, t.domain).allowed;
+          return isTableAllowedWithDomain(caller, t.fullName, t.id, t.domain, state.domainConfig).allowed;
         })
         .map((t) => {
           const pol = lookupTablePolicy(caller.policies, t.fullName, t.id);
@@ -1828,6 +1965,7 @@ async function startServer(): Promise<void> {
             delegationUid: caller.delegationUid,
             policies: caller.policies,
             semanticPolicies: caller.semanticPolicies || {},
+            domainConfig: state.domainConfig || {},
             simOpts: state.simulatorOptions,
             evoOpts,
             pgLive: isPgEnvConfigured(),

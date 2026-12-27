@@ -1,8 +1,8 @@
 import pg from 'pg';
-import type { TablePolicy } from '../src/types/governance.ts';
-import type { ServerUserRecord } from './store.ts';
+import type { DomainConfig, TablePolicy } from '../src/types/governance.ts';
+import { loadState, type ServerUserRecord } from './store.ts';
 import { isValidSqlIdentifier, lookupTablePolicy } from './policyMatch.ts';
-import { extractDomainFromTableName, isDomainDenied } from './semanticPolicy.ts';
+import { isDomainDenied, resolveTableDomain } from './semanticPolicy.ts';
 
 const { Client } = pg;
 
@@ -207,7 +207,7 @@ function isColumnReferencedForTable(
 export function buildGuardedPgQueryPlan(
   rawSql: string,
   user: ServerUserRecord,
-  options: { blockSelectStar: boolean; maxRows?: number }
+  options: { blockSelectStar: boolean; maxRows?: number; domainConfig?: DomainConfig | null }
 ): PgGuardPlan {
   const sql = String(rawSql || '').trim().replace(/;+\s*$/, '');
   if (!sql) {
@@ -278,8 +278,9 @@ export function buildGuardedPgQueryPlan(
   const policyByTable = new Map<string, TablePolicy>();
   const hasMultipleTables = referencedTables.length > 1;
 
+  const effectiveDomainConfig = options.domainConfig ?? loadState().domainConfig;
   for (const tbl of referencedTables) {
-    const tblDomain = extractDomainFromTableName(tbl);
+    const tblDomain = resolveTableDomain(tbl, effectiveDomainConfig).domain;
     if (tblDomain && isDomainDenied(user, tblDomain)) {
       throw createGuardError(
         `权限拒绝 (403)：当前用户被 L1 业务域策略禁止访问「${tblDomain}」（表 ${tbl}）。`,

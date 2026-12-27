@@ -17,7 +17,8 @@ import {
 import { parseExternalOntology, type ExternalOntologyFormat } from './ontologyImporter.ts';
 import { introspectPostgresSchema, isPgEnvConfigured } from './pgIntrospector.ts';
 import { executeGuardedPostgresQuery } from './pgQueryExecutor.ts';
-import type { ServerUserRecord } from './store.ts';
+import { loadState, type ServerUserRecord } from './store.ts';
+import { resolveTableDomain } from './semanticPolicy.ts';
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -325,10 +326,11 @@ export async function handleUserMcpRpc(
         .filter(([, v]) => v === 'deny')
         .map(([k]) => k)
         .sort();
+      const domainConfig = loadState().domainConfig;
       const deniedDomainSet = new Set(deniedDomains.map((d) => d.toLowerCase()));
       for (const [tblKey, pol] of Object.entries(caller.policies || {})) {
-        const schema = tblKey.includes('.') ? tblKey.split('.')[0].toLowerCase() : '';
-        if (caller.role === 'admin' || (pol?.visible && !deniedDomainSet.has(schema))) {
+        const effDomain = resolveTableDomain(tblKey, domainConfig, tblKey).domain.toLowerCase();
+        if (caller.role === 'admin' || (pol?.visible && !deniedDomainSet.has(effDomain))) {
           allowedTables.push(tblKey);
         } else {
           deniedTables.push(tblKey);

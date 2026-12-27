@@ -5,6 +5,7 @@ import type {
   AuditLogEntry,
   AutoOntologyRole,
   DataphinAccountType,
+  DomainConfig,
   SimulatorOptions,
   UserProfile,
 } from '../src/types/governance.ts';
@@ -85,6 +86,7 @@ export interface PersistedState {
   ssoConfig: SsoProviderConfig;
   llmConfig: LlmProviderConfig;
   simulatorOptions: SimulatorOptions;
+  domainConfig: DomainConfig;
   auditLogs: AuditLogEntry[];
 }
 
@@ -168,6 +170,7 @@ function createDefaultState(): PersistedState {
       updatedAt: nowIso(),
     },
     simulatorOptions: { ...DEFAULT_SIMULATOR_OPTIONS },
+    domainConfig: { domains: [], tableBindings: {}, entityBindings: {} },
     auditLogs: [],
   };
 }
@@ -189,6 +192,17 @@ export function loadState(): PersistedState {
           llmConfig: {
             ...defaults.llmConfig,
             ...(parsed.llmConfig || {}),
+          },
+          domainConfig: {
+            domains: Array.isArray(parsed.domainConfig?.domains) ? parsed.domainConfig.domains : [],
+            tableBindings:
+              parsed.domainConfig?.tableBindings && typeof parsed.domainConfig.tableBindings === 'object'
+                ? parsed.domainConfig.tableBindings
+                : {},
+            entityBindings:
+              parsed.domainConfig?.entityBindings && typeof parsed.domainConfig.entityBindings === 'object'
+                ? parsed.domainConfig.entityBindings
+                : {},
           },
         };
         return memoryState;

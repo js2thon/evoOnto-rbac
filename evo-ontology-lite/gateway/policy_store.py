@@ -132,6 +132,7 @@ class GovernancePolicyStore:
                         rls_preds.append(parsed)
 
         sem_raw = matched.get("semanticPolicies") or {}
+        dom_cfg = state.get("domainConfig") if isinstance(state, dict) else None
 
         def _norm_sem_map(src: Any) -> dict[str, str]:
             if not isinstance(src, dict):
@@ -144,6 +145,19 @@ class GovernancePolicyStore:
                     out[key] = val
             return out
 
+        def _norm_str_map(src: Any, lower_key: bool = False) -> dict[str, str]:
+            if not isinstance(src, dict):
+                return {}
+            out: dict[str, str] = {}
+            for k, v in src.items():
+                key = str(k or "").strip()
+                val = str(v or "").strip()
+                if lower_key:
+                    key = key.lower()
+                if key and val:
+                    out[key] = val
+            return out
+
         return UserDataPolicy(
             allowed_tables=allowed_tables,
             denied_tables=denied_tables,
@@ -153,6 +167,8 @@ class GovernancePolicyStore:
             domain_policies=_norm_sem_map(sem_raw.get("domains") if isinstance(sem_raw, dict) else None),
             entity_policies=_norm_sem_map(sem_raw.get("entities") if isinstance(sem_raw, dict) else None),
             relation_policies=_norm_sem_map(sem_raw.get("relations") if isinstance(sem_raw, dict) else None),
+            table_domains=_norm_str_map(dom_cfg.get("tableBindings") if isinstance(dom_cfg, dict) else None, lower_key=True),
+            entity_domains=_norm_str_map(dom_cfg.get("entityBindings") if isinstance(dom_cfg, dict) else None, lower_key=False),
             default_table_policy="deny",
             is_admin_bypass=False,
         )

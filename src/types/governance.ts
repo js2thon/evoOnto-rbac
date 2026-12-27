@@ -65,6 +65,24 @@ export interface SemanticPolicies {
   relations?: Record<string, SemanticAccess>;
 }
 
+export interface BusinessDomainDef {
+  /** Unique domain identifier (e.g. finance, supply_chain, sales). */
+  id: string;
+  /** Human-readable display label (e.g. 财务域). */
+  label: string;
+  /** Optional description for governance clarity. */
+  description?: string;
+}
+
+export interface DomainConfig {
+  /** Admin-defined custom business domains. */
+  domains: BusinessDomainDef[];
+  /** Explicit table -> domain id binding (keys: lowercased fullName or tableId). Overrides schema prefix. */
+  tableBindings: Record<string, string>;
+  /** Explicit entity/term id -> domain id binding. Overrides inferred term scope/table domain. */
+  entityBindings: Record<string, string>;
+}
+
 export interface TablePolicy {
   visible: boolean;
   allowSampleValues: boolean;

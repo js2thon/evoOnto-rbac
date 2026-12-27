@@ -2,6 +2,7 @@ import type {
   AuditLogEntry,
   AutoOntologyRole,
   DataphinAccountType,
+  DomainConfig,
   EvaluationTrace,
   OntologyTableDef,
   RowPredicateRule,
@@ -241,6 +242,35 @@ export const api = {
     }),
   getPolicyOntologyMeta: () =>
     requestJson<PolicyOntologyMeta>('/api/policies/ontology-meta'),
+  createDomain: (payload: { id: string; label: string; description?: string }) =>
+    requestJson<{ domainConfig: DomainConfig; meta: PolicyOntologyMeta }>('/api/domains', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateDomain: (id: string, payload: { label: string; description?: string }) =>
+    requestJson<{ domainConfig: DomainConfig; meta: PolicyOntologyMeta }>(
+      `/api/domains/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    ),
+  deleteDomain: (id: string) =>
+    requestJson<{ domainConfig: DomainConfig; meta: PolicyOntologyMeta; tables: OntologyTableDef[] }>(
+      `/api/domains/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+  saveDomainBindings: (payload: {
+    tableBindings?: Record<string, string>;
+    entityBindings?: Record<string, string>;
+  }) =>
+    requestJson<{ domainConfig: DomainConfig; meta: PolicyOntologyMeta; tables: OntologyTableDef[] }>(
+      '/api/domains/bindings',
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    ),
   resetPolicies: () =>
     requestJson<{ users: AuthUser[]; options: SimulatorOptions }>('/api/policies/reset', {
       method: 'POST',
@@ -545,8 +575,25 @@ export interface ExternalImportResponse {
 
 export interface PolicyOntologyMeta {
   version: string;
-  domains: { id: string; tableCount: number; entityCount: number }[];
-  entities: { id: string; name: string; type: string; domain: string; mappingCount: number }[];
+  domains: {
+    id: string;
+    label: string;
+    description: string;
+    isCustom: boolean;
+    tableCount: number;
+    entityCount: number;
+  }[];
+  tableBindings: Record<string, string>;
+  entityBindings: Record<string, string>;
+  entities: {
+    id: string;
+    name: string;
+    type: string;
+    domain: string;
+    inferredDomain: string;
+    isCustomBound: boolean;
+    mappingCount: number;
+  }[];
   relations: {
     id: string;
     source: string;

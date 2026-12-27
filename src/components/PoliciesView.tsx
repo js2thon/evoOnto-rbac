@@ -215,6 +215,63 @@ export function PoliciesView({
     });
   };
 
+  const handleCreateDomain = async (payload: {
+    id: string;
+    label: string;
+    description?: string;
+  }) => {
+    const res = await api.createDomain(payload);
+    setOntologyMeta(res.meta);
+  };
+
+  const handleUpdateDomain = async (
+    id: string,
+    payload: { label: string; description?: string }
+  ) => {
+    const res = await api.updateDomain(id, payload);
+    setOntologyMeta(res.meta);
+  };
+
+  const handleDeleteDomain = async (id: string) => {
+    const res = await api.deleteDomain(id);
+    setOntologyMeta(res.meta);
+    // Strip deleted domain from local user policies so UI stays synced with backend
+    const low = id.toLowerCase();
+    for (const u of users) {
+      if (!u.semanticPolicies?.domains) continue;
+      if (Object.keys(u.semanticPolicies.domains).some((k) => k.toLowerCase() === low)) {
+        onUpdateUser(u.id, (prev) => {
+          const nextDomains = { ...(prev.semanticPolicies?.domains || {}) };
+          for (const k of Object.keys(nextDomains)) {
+            if (k.toLowerCase() === low) delete nextDomains[k];
+          }
+          return {
+            ...prev,
+            semanticPolicies: { ...(prev.semanticPolicies || {}), domains: nextDomains },
+          };
+        });
+      }
+    }
+  };
+
+  const handleBindEntityDomain = async (termId: string, domainId: string) => {
+    const res = await api.saveDomainBindings({ entityBindings: { [termId]: domainId } });
+    setOntologyMeta(res.meta);
+  };
+
+  const handleBindTableDomain = async (tableFullName: string, domainId: string) => {
+    const res = await api.saveDomainBindings({
+      tableBindings: { [tableFullName.toLowerCase()]: domainId },
+    });
+    setOntologyMeta(res.meta);
+  };
+
+  const activeTableBinding = activeTable
+    ? ontologyMeta?.tableBindings?.[activeTable.fullName.toLowerCase()] ||
+      ontologyMeta?.tableBindings?.[activeTable.id.toLowerCase()] ||
+      ''
+    : '';
+
   const isActiveTableDomainBlocked = (() => {
     if (!activeUser || !activeTable || activeUser.role === 'admin') return false;
     const domMap = activeUser.semanticPolicies?.domains;
@@ -222,11 +279,12 @@ export function PoliciesView({
     const schema = activeTable.fullName.includes('.')
       ? activeTable.fullName.split('.')[0].toLowerCase()
       : '';
-    const domLow = (activeTable.domain || '').toLowerCase();
+    const effDomLow = (activeTableBinding || activeTable.domain || '').toLowerCase();
     return Object.entries(domMap).some(([k, v]) => {
       if (v !== 'deny') return false;
       const kl = k.trim().toLowerCase();
-      return kl === domLow || (Boolean(schema) && kl === schema);
+      if (activeTableBinding) return kl === effDomLow;
+      return kl === effDomLow || (Boolean(schema) && kl === schema);
     });
   })();
 
@@ -478,6 +536,10 @@ export function PoliciesView({
               meta={ontologyMeta}
               metaLoading={metaLoading}
               onUpdateSemantic={updateSemanticPolicy}
+              onCreateDomain={handleCreateDomain}
+              onUpdateDomain={handleUpdateDomain}
+              onDeleteDomain={handleDeleteDomain}
+              onBindEntityDomain={handleBindEntityDomain}
             />
           ) : rightTab === 'preview' && activeUser ? (
             <EffectivePermissionPreview
@@ -545,9 +607,32 @@ export function PoliciesView({
             {/* Table-Level Controls */}
             {activePolicy && (
               <div className="p-5 border-b border-slate-200 grid grid-cols-1 md:grid-cols-3 gap-5 items-center">
-                <div className="space-y-1">
+                <div className="space-y-1.5">
                   <p className="font-mono text-xs text-slate-500">{activeTable.fullName}</p>
                   <p className="text-sm text-slate-700">{activeTable.description}</p>
+                  <div className="flex items-center gap-2 pt-0.5">
+                    <span className="text-[11px] text-slate-500">所属业务域</span>
+                    {isAdmin ? (
+                      <select
+                        value={activeTableBinding}
+                        onChange={(e) =>
+                          void handleBindTableDomain(activeTable.fullName, e.target.value)
+                        }
+                        className="h-7 px-2 text-xs bg-white border border-slate-300 rounded-md text-slate-800"
+                      >
+                        <option value="">自动（{activeTable.project || activeTable.domain}）</option>
+                        {(ontologyMeta?.domains || []).map((d) => (
+                          <option key={d.id} value={d.id}>
+                            {d.label || d.id}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span className="text-xs font-mono text-slate-700">
+                        {activeTableBinding || activeTable.domain}
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-5">

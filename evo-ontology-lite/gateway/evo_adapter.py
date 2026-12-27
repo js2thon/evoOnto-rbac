@@ -102,8 +102,10 @@ class GuardedEvoOntology:
         for t in records.get("terms", []):
             tid = str(t.get("id") or "")
             scope = str(t.get("scope") or "").strip()
-            if tid and scope and scope.lower() != "global":
-                term_domain_by_id[tid] = scope
+            fallback = scope if scope and scope.lower() != "global" else ""
+            eff_term_domain = policy.resolve_entity_domain(tid, fallback)
+            if tid and eff_term_domain:
+                term_domain_by_id[tid] = eff_term_domain
 
         allowed_mappings: list[dict[str, Any]] = []
         allowed_term_ids: set[str] = set()
@@ -115,7 +117,7 @@ class GuardedEvoOntology:
             if term_id:
                 all_term_ids_with_mapping.add(term_id)
             tbl = str(m.get("table") or "").strip().lower()
-            tbl_domain = tbl.rsplit(".", 1)[0] if "." in tbl else ""
+            tbl_domain = policy.resolve_table_domain(tbl)
             col = str(m.get("column") or "").strip().lower()
             if policy.is_domain_denied(tbl_domain, term_domain_by_id.get(term_id, "")):
                 hidden_count += 1
@@ -150,8 +152,9 @@ class GuardedEvoOntology:
             scope = str(t.get("scope") or "").strip()
             is_unmapped = tid not in all_term_ids_with_mapping
             is_global = scope.lower() == "global"
+            eff_term_dom = term_domain_by_id.get(tid) or ("" if is_global else scope)
             if (
-                (scope and policy.is_domain_denied(scope))
+                (eff_term_dom and policy.is_domain_denied(eff_term_dom))
                 or (tid and policy.is_entity_denied(tid))
                 or tid in blocked_term_ids
                 or (is_unmapped and not is_global)

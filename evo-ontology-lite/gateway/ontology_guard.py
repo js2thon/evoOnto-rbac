@@ -107,6 +107,8 @@ class UserDataPolicy:
     domain_policies: Mapping[str, str] = field(default_factory=dict)
     entity_policies: Mapping[str, str] = field(default_factory=dict)
     relation_policies: Mapping[str, str] = field(default_factory=dict)
+    table_domains: Mapping[str, str] = field(default_factory=dict)
+    entity_domains: Mapping[str, str] = field(default_factory=dict)
     default_table_policy: str = "deny"
     is_admin_bypass: bool = False
 
@@ -118,6 +120,25 @@ class UserDataPolicy:
             if k.strip().lower() == clean:
                 return v
         return None
+
+    def resolve_table_domain(self, full_table_name: str) -> str:
+        target = (full_table_name or "").strip().lower()
+        if not target:
+            return ""
+        if self.table_domains:
+            for k, v in self.table_domains.items():
+                if v and _table_key_matches(target, k):
+                    return str(v).strip()
+        if "." in target:
+            return target.rsplit(".", 1)[0]
+        return ""
+
+    def resolve_entity_domain(self, term_id: str, fallback: str = "") -> str:
+        if term_id and self.entity_domains:
+            bound = self._lookup_ci(self.entity_domains, term_id)
+            if bound:
+                return bound.strip()
+        return fallback
 
     def is_domain_denied(self, *candidates: str) -> bool:
         if self.is_admin_bypass:
@@ -145,10 +166,9 @@ class UserDataPolicy:
             return False
         if self.is_admin_bypass:
             return True
-        if "." in target:
-            schema = target.rsplit(".", 1)[0]
-            if self.is_domain_denied(schema):
-                return False
+        eff_domain = self.resolve_table_domain(target)
+        if eff_domain and self.is_domain_denied(eff_domain):
+            return False
         if any(_table_key_matches(target, d) for d in self.denied_tables):
             return False
         if any(_table_key_matches(target, a) for a in self.allowed_tables):
