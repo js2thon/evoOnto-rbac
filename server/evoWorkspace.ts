@@ -191,14 +191,57 @@ function filterRecordsForUser(
 
   const effectiveDomainConfig = domainConfig ?? loadState().domainConfig;
   let hiddenCount = 0;
+
+  // Infer each term's domain from its mapped physical tables first
+  // (prefer explicitly bound tables, then majority domain, then term.scope).
+  const tableDomStatsByTerm = new Map<
+    string,
+    { explicitCounts: Map<string, number>; inferredCounts: Map<string, number> }
+  >();
+  for (const m of records.mappings) {
+    const tid = String(m.term_id || m.target_term || '').trim();
+    const tbl = String(m.table || '').trim();
+    if (!tid || !tbl) continue;
+    const resolvedTbl = resolveTableDomain(tbl, effectiveDomainConfig);
+    if (!resolvedTbl.domain) continue;
+    let bucket = tableDomStatsByTerm.get(tid);
+    if (!bucket) {
+      bucket = { explicitCounts: new Map(), inferredCounts: new Map() };
+      tableDomStatsByTerm.set(tid, bucket);
+    }
+    const targetMap = resolvedTbl.explicit ? bucket.explicitCounts : bucket.inferredCounts;
+    targetMap.set(resolvedTbl.domain, (targetMap.get(resolvedTbl.domain) || 0) + 1);
+  }
+
+  const pickTopDomain = (counts: Map<string, number>): string => {
+    let best = '';
+    let bestCount = -1;
+    for (const [dom, cnt] of counts.entries()) {
+      if (cnt > bestCount || (cnt === bestCount && dom.localeCompare(best) < 0)) {
+        best = dom;
+        bestCount = cnt;
+      }
+    }
+    return best;
+  };
+
   const termDomainById = new Map<string, string>();
+  const termDomainIsExplicit = new Set<string>();
   for (const t of records.terms) {
-    const tid = String(t.id || '');
+    const tid = String(t.id || '').trim();
+    if (!tid) continue;
     const scope = String(t.scope || '').trim();
-    const fallback = scope && scope.toLowerCase() !== 'global' ? scope : '';
+    const scopeFallback = scope && scope.toLowerCase() !== 'global' ? scope : '';
+    const bucket = tableDomStatsByTerm.get(tid);
+    const tblExplicitDom = bucket ? pickTopDomain(bucket.explicitCounts) : '';
+    const tblInferredDom = bucket ? pickTopDomain(bucket.inferredCounts) : '';
+    const fallback = tblExplicitDom || tblInferredDom || scopeFallback;
     const resolved = resolveEntityDomain(tid, fallback, effectiveDomainConfig);
-    if (tid && resolved.domain) {
+    if (resolved.domain) {
       termDomainById.set(tid, resolved.domain);
+      if (resolved.explicit || Boolean(tblExplicitDom)) {
+        termDomainIsExplicit.add(tid);
+      }
     }
   }
 
@@ -214,9 +257,10 @@ function filterRecordsForUser(
     const col = String(m.column || '').trim().toLowerCase();
 
     // L1: Domain policy denial cascades to all mappings under that domain
-    const domCandidates = resolvedTbl.explicit
-      ? [resolvedTbl.domain, termDomainById.get(termId)]
-      : [resolvedTbl.domain, termDomainById.get(termId)];
+    const domCandidates =
+      resolvedTbl.explicit || termDomainIsExplicit.has(termId)
+        ? [resolvedTbl.domain]
+        : [resolvedTbl.domain, termDomainById.get(termId)];
     if (isDomainDenied(user, ...domCandidates)) {
       hiddenCount += 1;
       continue;
@@ -749,23 +793,47 @@ export function getPolicyOntologyMeta(
   }
 
   const termMappingsCount = new Map<string, number>();
-  const termFirstTableDomain = new Map<string, string>();
+  const termTableDomStats = new Map<
+    string,
+    { explicitCounts: Map<string, number>; inferredCounts: Map<string, number> }
+  >();
   const termNameById = new Map<string, string>();
 
   for (const m of view.mappings) {
     const tid = String(m.term_id || m.target_term || '').trim();
     const tbl = String(m.table || '').trim();
-    const d = resolveTableDomain(tbl, effectiveDomainConfig).domain;
+    const resolvedTbl = resolveTableDomain(tbl, effectiveDomainConfig);
+    const d = resolvedTbl.domain;
     if (d) {
       const st = ensureDomain(d);
       if (st && tbl) st.tables.add(tbl.toLowerCase());
       if (st && tid) st.entities.add(tid);
-      if (tid && !termFirstTableDomain.has(tid)) termFirstTableDomain.set(tid, d);
+      if (tid) {
+        let bucket = termTableDomStats.get(tid);
+        if (!bucket) {
+          bucket = { explicitCounts: new Map(), inferredCounts: new Map() };
+          termTableDomStats.set(tid, bucket);
+        }
+        const map = resolvedTbl.explicit ? bucket.explicitCounts : bucket.inferredCounts;
+        map.set(d, (map.get(d) || 0) + 1);
+      }
     }
     if (tid) {
       termMappingsCount.set(tid, (termMappingsCount.get(tid) || 0) + 1);
     }
   }
+
+  const pickTopDomain = (counts: Map<string, number>): string => {
+    let best = '';
+    let bestCount = -1;
+    for (const [dom, cnt] of counts.entries()) {
+      if (cnt > bestCount || (cnt === bestCount && dom.localeCompare(best) < 0)) {
+        best = dom;
+        bestCount = cnt;
+      }
+    }
+    return best;
+  };
 
   const entities: PolicyOntologyMeta['entities'] = [];
   for (const t of view.terms) {
@@ -774,8 +842,11 @@ export function getPolicyOntologyMeta(
     const name = String(t.name || id).trim();
     const type = String(t.type || 'entity').trim();
     const scope = String(t.scope || '').trim();
-    const inferredDomain =
-      termFirstTableDomain.get(id) || (scope && scope.toLowerCase() !== 'global' ? scope : '');
+    const bucket = termTableDomStats.get(id);
+    const tblDom =
+      (bucket ? pickTopDomain(bucket.explicitCounts) : '') ||
+      (bucket ? pickTopDomain(bucket.inferredCounts) : '');
+    const inferredDomain = tblDom || (scope && scope.toLowerCase() !== 'global' ? scope : '');
     const resolved = resolveEntityDomain(id, inferredDomain, effectiveDomainConfig);
     const domain = resolved.domain;
     if (domain) {

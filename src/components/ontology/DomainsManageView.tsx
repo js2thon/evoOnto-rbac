@@ -60,6 +60,78 @@ export function DomainsManageView({
   const tableBindings = meta?.tableBindings || {};
   const entityBindings = meta?.entityBindings || {};
 
+  const domainLabelById = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const d of domainList) {
+      m.set(d.id.toLowerCase(), d.label || d.id);
+    }
+    return m;
+  }, [domainList]);
+
+  const domainLabel = (id: string) => domainLabelById.get(id.toLowerCase()) || id;
+
+  const inheritedByTerm = useMemo(() => {
+    const stats = new Map<
+      string,
+      {
+        exp: Map<string, { count: number; table: string }>;
+        inf: Map<string, { count: number; table: string }>;
+      }
+    >();
+    for (const m of mappings) {
+      const tid = String(m.term_id || '').trim();
+      const tbl = String(m.table || '').trim();
+      if (!tid || !tbl) continue;
+      const low = tbl.toLowerCase();
+      const short = low.includes('.') ? low.split('.').pop() || low : low;
+      const idKey = low.replace(/[^a-z0-9_]+/g, '_');
+      let boundDom = '';
+      for (const k of [low, idKey, short]) {
+        if (k && tableBindings[k]) {
+          boundDom = tableBindings[k];
+          break;
+        }
+      }
+      const dom = boundDom || schemaOf(low);
+      if (!dom) continue;
+      let b = stats.get(tid);
+      if (!b) {
+        b = { exp: new Map(), inf: new Map() };
+        stats.set(tid, b);
+      }
+      const target = boundDom ? b.exp : b.inf;
+      const prev = target.get(dom);
+      if (prev) prev.count += 1;
+      else target.set(dom, { count: 1, table: tbl });
+    }
+    const pick = (m: Map<string, { count: number; table: string }>) => {
+      let bestDom = '';
+      let bestCount = -1;
+      let bestTable = '';
+      for (const [dom, info] of m.entries()) {
+        if (info.count > bestCount || (info.count === bestCount && dom.localeCompare(bestDom) < 0)) {
+          bestDom = dom;
+          bestCount = info.count;
+          bestTable = info.table;
+        }
+      }
+      return bestDom ? { domain: bestDom, table: bestTable } : null;
+    };
+    const out = new Map<string, { domain: string; table: string; fromBoundTable: boolean }>();
+    for (const [tid, b] of stats.entries()) {
+      const exp = pick(b.exp);
+      if (exp) {
+        out.set(tid, { ...exp, fromBoundTable: true });
+        continue;
+      }
+      const inf = pick(b.inf);
+      if (inf) {
+        out.set(tid, { ...inf, fromBoundTable: false });
+      }
+    }
+    return out;
+  }, [mappings, tableBindings]);
+
   const physicalTables = useMemo(() => {
     const map = new Map<string, { fullName: string; schema: string; mappingCount: number }>();
     for (const m of mappings) {
@@ -457,12 +529,17 @@ export function DomainsManageView({
                   {filteredTerms.length}
                 </span>
               </div>
+              <div className="px-4 py-2 bg-slate-50/50 border-b border-slate-100 text-[11px] text-slate-500">
+                绑定物理表后，关联术语与实体将自动继承该表业务域；仅在需要单独归类时手动覆盖。
+              </div>
               {filteredTerms.length === 0 ? (
                 <div className="p-6 text-center text-xs text-slate-500">暂无匹配术语</div>
               ) : (
                 <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
                   {filteredTerms.map((t) => {
                     const bound = entityBindings[t.id] || '';
+                    const inherited = inheritedByTerm.get(t.id);
+                    const autoDom = inherited?.domain || t.scope || '';
                     return (
                       <div
                         key={t.id}
@@ -472,14 +549,24 @@ export function DomainsManageView({
                           <p className="text-xs font-medium text-slate-900 truncate">
                             {t.name || t.id}
                           </p>
-                          <p className="text-[11px] font-mono text-slate-500 truncate">{t.id}</p>
+                          <p className="text-[11px] text-slate-500 truncate">
+                            {bound
+                              ? `已手动覆盖：${domainLabel(bound)}`
+                              : inherited
+                                ? `自动继承：${domainLabel(inherited.domain)}（来自 ${inherited.table}）`
+                                : t.scope
+                                  ? `默认：${domainLabel(t.scope)}`
+                                  : t.id}
+                          </p>
                         </div>
                         <select
                           value={bound}
                           onChange={(e) => void onBindEntityDomain(t.id, e.target.value)}
-                          className="h-7 px-2 text-xs bg-white border border-slate-300 rounded-md text-slate-700 shrink-0 max-w-36"
+                          className="h-7 px-2 text-xs bg-white border border-slate-300 rounded-md text-slate-700 shrink-0 max-w-40"
                         >
-                          <option value="">自动{t.scope ? `（${t.scope}）` : ''}</option>
+                          <option value="">
+                            自动{autoDom ? `（${domainLabel(autoDom)}）` : ''}
+                          </option>
                           {domainList.map((d) => (
                             <option key={d.id} value={d.id}>
                               {d.label || d.id}

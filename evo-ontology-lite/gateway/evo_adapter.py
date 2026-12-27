@@ -11,7 +11,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .ontology_guard import CallerContext, UserDataPolicy, is_sensitive_column_name
+from .ontology_guard import (
+    CallerContext,
+    UserDataPolicy,
+    _table_key_matches,
+    is_sensitive_column_name,
+)
 
 VERSION_FILES = (
     "terms.json",
@@ -98,14 +103,46 @@ class GuardedEvoOntology:
             return records, 0
 
         hidden_count = 0
+        # Map each term to its mapped physical table domain (explicit tableBindings first, then majority)
+        tbl_dom_stats: dict[str, tuple[dict[str, int], dict[str, int]]] = {}
+        for m in records.get("mappings", []):
+            tid = str(m.get("term_id") or m.get("target_term") or "").strip()
+            tbl_raw = str(m.get("table") or "").strip().lower()
+            if not tid or not tbl_raw:
+                continue
+            dom = policy.resolve_table_domain(tbl_raw)
+            if not dom:
+                continue
+            is_explicit_tbl = any(
+                v and _table_key_matches(tbl_raw, k)
+                for k, v in (policy.table_domains or {}).items()
+            )
+            exp_map, inf_map = tbl_dom_stats.setdefault(tid, ({}, {}))
+            target_map = exp_map if is_explicit_tbl else inf_map
+            target_map[dom] = target_map.get(dom, 0) + 1
+
+        def _top_dom(counts: dict[str, int]) -> str:
+            if not counts:
+                return ""
+            return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+
         term_domain_by_id: dict[str, str] = {}
+        term_explicit_ids: set[str] = set()
         for t in records.get("terms", []):
-            tid = str(t.get("id") or "")
+            tid = str(t.get("id") or "").strip()
+            if not tid:
+                continue
             scope = str(t.get("scope") or "").strip()
-            fallback = scope if scope and scope.lower() != "global" else ""
+            scope_fb = scope if scope and scope.lower() != "global" else ""
+            exp_map, inf_map = tbl_dom_stats.get(tid, ({}, {}))
+            tbl_exp = _top_dom(exp_map)
+            tbl_inf = _top_dom(inf_map)
+            fallback = tbl_exp or tbl_inf or scope_fb
             eff_term_domain = policy.resolve_entity_domain(tid, fallback)
-            if tid and eff_term_domain:
+            if eff_term_domain:
                 term_domain_by_id[tid] = eff_term_domain
+                if tbl_exp or (policy.entity_domains and tid in policy.entity_domains):
+                    term_explicit_ids.add(tid)
 
         allowed_mappings: list[dict[str, Any]] = []
         allowed_term_ids: set[str] = set()
@@ -118,8 +155,13 @@ class GuardedEvoOntology:
                 all_term_ids_with_mapping.add(term_id)
             tbl = str(m.get("table") or "").strip().lower()
             tbl_domain = policy.resolve_table_domain(tbl)
+            is_explicit_tbl = any(
+                v and _table_key_matches(tbl, k)
+                for k, v in (policy.table_domains or {}).items()
+            )
             col = str(m.get("column") or "").strip().lower()
-            if policy.is_domain_denied(tbl_domain, term_domain_by_id.get(term_id, "")):
+            dom_cands = (tbl_domain,) if (is_explicit_tbl or term_id in term_explicit_ids) else (tbl_domain, term_domain_by_id.get(term_id, ""))
+            if policy.is_domain_denied(*dom_cands):
                 hidden_count += 1
                 continue
             if term_id and policy.is_entity_denied(term_id):

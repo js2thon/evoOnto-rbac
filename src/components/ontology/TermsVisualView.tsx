@@ -82,9 +82,70 @@ export function TermsVisualView({
   const [saving, setSaving] = useState(false);
 
   const entityBindings = domainMeta?.entityBindings;
+  const tableBindings = domainMeta?.tableBindings;
+
+  const metaInferredByTerm = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const e of domainMeta?.entities || []) {
+      if (e.inferredDomain) map.set(e.id, e.inferredDomain);
+    }
+    return map;
+  }, [domainMeta]);
+
+  const mappedTableDomainByTerm = useMemo(() => {
+    const stats = new Map<string, { exp: Map<string, number>; inf: Map<string, number> }>();
+    for (const m of mappings) {
+      const tid = String(m.term_id || '').trim();
+      const tbl = String(m.table || '').trim().toLowerCase();
+      if (!tid || !tbl) continue;
+      const short = tbl.includes('.') ? tbl.split('.').pop() || tbl : tbl;
+      const idKey = tbl.replace(/[^a-z0-9_]+/g, '_');
+      let boundDom = '';
+      if (tableBindings) {
+        for (const k of [tbl, idKey, short]) {
+          if (k && tableBindings[k]) {
+            boundDom = tableBindings[k];
+            break;
+          }
+        }
+      }
+      const schemaDom = tbl.includes('.') ? tbl.split('.')[0] : '';
+      const dom = boundDom || schemaDom;
+      if (!dom) continue;
+      let bucket = stats.get(tid);
+      if (!bucket) {
+        bucket = { exp: new Map(), inf: new Map() };
+        stats.set(tid, bucket);
+      }
+      const map = boundDom ? bucket.exp : bucket.inf;
+      map.set(dom, (map.get(dom) || 0) + 1);
+    }
+    const pick = (counts: Map<string, number>) => {
+      let best = '';
+      let bestCount = -1;
+      for (const [d, c] of counts.entries()) {
+        if (c > bestCount || (c === bestCount && d.localeCompare(best) < 0)) {
+          best = d;
+          bestCount = c;
+        }
+      }
+      return best;
+    };
+    const out = new Map<string, string>();
+    for (const [tid, bucket] of stats.entries()) {
+      const top = pick(bucket.exp) || pick(bucket.inf);
+      if (top) out.set(tid, top);
+    }
+    return out;
+  }, [mappings, tableBindings]);
+
   const resolveTermDomain = (term: EvoTerm): string => {
     const bound = entityBindings?.[term.id];
     if (bound) return bound;
+    const fromTable = mappedTableDomainByTerm.get(term.id);
+    if (fromTable) return fromTable;
+    const fromMeta = metaInferredByTerm.get(term.id);
+    if (fromMeta) return fromMeta;
     return (term.scope || '').trim() || 'default';
   };
 
@@ -109,7 +170,7 @@ export function TermsVisualView({
     }
     return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [terms, domainMeta]);
+  }, [terms, domainMeta, mappedTableDomainByTerm]);
 
   const mappingsByTerm = useMemo(() => {
     const map = new Map<string, EvoMapping[]>();
@@ -688,7 +749,7 @@ export function TermsVisualView({
                       <p className="text-xs text-slate-500">
                         <span style={{ color: st.text }}>{st.label}</span>
                         <span className="mx-1.5">·</span>
-                        {term.scope || 'default'}
+                        {domainLabel(resolveTermDomain(term))}
                         <span className="mx-1.5">·</span>
                         映射 {linkedMappings.length}
                       </p>
