@@ -15,6 +15,7 @@ import type {
   EvoMapping,
   EvoRelation,
   EvoTerm,
+  PolicyOntologyMeta,
 } from '../../lib/api';
 import {
   computeDeterministicGraphLayout,
@@ -32,9 +33,12 @@ interface TermsVisualViewProps {
   relations: EvoRelation[];
   constraints: EvoConstraint[];
   isAdmin: boolean;
+  domainMeta?: PolicyOntologyMeta | null;
+  onSyncEntityDomain?: (termId: string, domainId: string) => Promise<void>;
   onSaveChange: (input: SaveOntologyChangeInput) => Promise<void>;
   onJumpToMapping?: (termId: string) => void;
   onJumpToRelation?: (termId: string) => void;
+  onManageDomains?: () => void;
 }
 
 type ViewMode = 'graph' | 'domain' | 'list';
@@ -48,9 +52,12 @@ export function TermsVisualView({
   relations,
   constraints,
   isAdmin,
+  domainMeta,
+  onSyncEntityDomain,
   onSaveChange,
   onJumpToMapping,
   onJumpToRelation,
+  onManageDomains,
 }: TermsVisualViewProps) {
   const [viewMode, setViewMode] = useState<ViewMode>('domain');
   const [typeFilter, setTypeFilter] = useState<'all' | 'entity' | 'metric' | 'attribute'>('all');
@@ -74,11 +81,35 @@ export function TermsVisualView({
   const [draftReason, setDraftReason] = useState('');
   const [saving, setSaving] = useState(false);
 
+  const entityBindings = domainMeta?.entityBindings;
+  const resolveTermDomain = (term: EvoTerm): string => {
+    const bound = entityBindings?.[term.id];
+    if (bound) return bound;
+    return (term.scope || '').trim() || 'default';
+  };
+
+  const domainLabelById = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const d of domainMeta?.domains || []) {
+      m.set(d.id.toLowerCase(), d.label || d.id);
+    }
+    return m;
+  }, [domainMeta]);
+
+  const domainLabel = (id: string) => domainLabelById.get(id.toLowerCase()) || id;
+
   const scopes = useMemo(() => {
-    const set = new Set<string>();
-    for (const t of terms) set.add(t.scope || 'default');
-    return Array.from(set).sort();
-  }, [terms]);
+    const map = new Map<string, string>();
+    for (const d of domainMeta?.domains || []) {
+      map.set(d.id.toLowerCase(), d.id);
+    }
+    for (const t of terms) {
+      const s = resolveTermDomain(t);
+      if (!map.has(s.toLowerCase())) map.set(s.toLowerCase(), s);
+    }
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [terms, domainMeta]);
 
   const mappingsByTerm = useMemo(() => {
     const map = new Map<string, EvoMapping[]>();
@@ -115,7 +146,9 @@ export function TermsVisualView({
 
   const visibleTerms = useMemo(() => {
     return terms.filter((t) => {
-      if (scopeFilter !== 'all' && (t.scope || 'default') !== scopeFilter) return false;
+      if (scopeFilter !== 'all' && resolveTermDomain(t).toLowerCase() !== scopeFilter.toLowerCase()) {
+        return false;
+      }
       if (typeFilter !== 'all') {
         const low = (t.type || '').toLowerCase();
         if (typeFilter === 'entity' && !low.includes('entity') && !low.includes('class')) return false;
@@ -124,7 +157,8 @@ export function TermsVisualView({
       }
       return true;
     });
-  }, [terms, scopeFilter, typeFilter]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [terms, scopeFilter, typeFilter, entityBindings]);
 
   const visibleIds = useMemo(() => new Set(visibleTerms.map((t) => t.id)), [visibleTerms]);
 
@@ -159,12 +193,19 @@ export function TermsVisualView({
 
   const groupedByScope = useMemo(() => {
     const map = new Map<string, EvoTerm[]>();
+    // Seed custom domains so newly defined domains are visible in the matrix even when empty
+    if (scopeFilter === 'all') {
+      for (const d of domainMeta?.domains || []) {
+        if (d.isCustom) map.set(d.id, []);
+      }
+    }
     for (const t of visibleTerms) {
-      const s = t.scope || 'default';
+      const s = resolveTermDomain(t);
       map.set(s, [...(map.get(s) || []), t]);
     }
     return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
-  }, [visibleTerms]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visibleTerms, domainMeta, scopeFilter, entityBindings]);
 
   const selectedTerm = useMemo(
     () => terms.find((t) => t.id === selectedId) || null,
@@ -177,7 +218,7 @@ export function TermsVisualView({
     setDraftId(term.id);
     setDraftName(term.name || term.id);
     setDraftType(term.type || 'metric');
-    setDraftScope(term.scope || 'general');
+    setDraftScope(resolveTermDomain(term));
     setDraftDef(term.definition || '');
     setDraftAliases((term.aliases || []).join(', '));
     setDraftReason('');
@@ -205,6 +246,7 @@ export function TermsVisualView({
     if (!id || !draftName.trim()) return;
     setSaving(true);
     try {
+      const nextScope = draftScope.trim() || 'general';
       await onSaveChange({
         family: 'terms',
         operation: 'upsert',
@@ -213,7 +255,7 @@ export function TermsVisualView({
           id,
           name: draftName.trim(),
           type: draftType,
-          scope: draftScope.trim() || 'general',
+          scope: nextScope,
           definition: draftDef.trim(),
           aliases: draftAliases
             .split(/[,，/]/)
@@ -226,6 +268,10 @@ export function TermsVisualView({
           (creatingNew ? `新增业务术语 ${draftName.trim()}` : `更新业务术语 ${draftName.trim()}`),
         publishImmediately,
       });
+      // Keep explicit entityBinding aligned with updated term.scope
+      if (isAdmin && onSyncEntityDomain && entityBindings?.[id] && entityBindings[id] !== nextScope) {
+        await onSyncEntityDomain(id, '');
+      }
       setCreatingNew(false);
       setSelectedId(id);
       setDraftId(id);
@@ -329,7 +375,7 @@ export function TermsVisualView({
             ))}
           </div>
 
-          {scopes.length > 1 && (
+          {scopes.length > 0 && (
             <select
               value={scopeFilter}
               onChange={(e) => setScopeFilter(e.target.value)}
@@ -338,7 +384,7 @@ export function TermsVisualView({
               <option value="all">全部业务域 ({terms.length})</option>
               {scopes.map((s) => (
                 <option key={s} value={s}>
-                  域：{s}
+                  域：{domainLabel(s)}
                 </option>
               ))}
             </select>
@@ -394,12 +440,22 @@ export function TermsVisualView({
                 <div key={scope} className="space-y-3">
                   <div className="flex items-baseline justify-between border-b border-slate-200 pb-2">
                     <h3 className="text-xs font-semibold text-slate-900">
-                      业务域：{scope}
+                      业务域：{domainLabel(scope)}
+                      {domainLabel(scope) !== scope && (
+                        <span className="ml-1.5 font-mono font-normal text-slate-400">
+                          {scope}
+                        </span>
+                      )}
                     </h3>
                     <span className="text-xs font-mono tabular-nums text-slate-500">
                       {items.length} 个术语
                     </span>
                   </div>
+                  {items.length === 0 ? (
+                    <div className="px-4 py-3 text-xs text-slate-400 border border-dashed border-slate-200 rounded-lg">
+                      该业务域下暂无术语，可在新建或编辑术语时归入此域。
+                    </div>
+                  ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                     {items.map((t) => {
                       const st = getTermTypeStyle(t.type);
@@ -445,6 +501,7 @@ export function TermsVisualView({
                       );
                     })}
                   </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -703,13 +760,35 @@ export function TermsVisualView({
                 </label>
 
                 <label className="block space-y-1">
-                  <span className="text-slate-600 font-medium">业务域</span>
-                  <input
+                  <span className="flex items-center justify-between text-slate-600 font-medium">
+                    <span>业务域</span>
+                    {onManageDomains && (
+                      <button
+                        type="button"
+                        onClick={onManageDomains}
+                        className="text-[11px] font-normal text-blue-700 hover:text-blue-800 cursor-pointer"
+                      >
+                        管理业务域
+                      </button>
+                    )}
+                  </span>
+                  <select
                     value={draftScope}
                     onChange={(e) => setDraftScope(e.target.value)}
-                    placeholder="sales / finance"
-                    className="w-full h-9 px-2.5 bg-white border border-slate-300 rounded-lg"
-                  />
+                    className="w-full h-9 px-2 bg-white border border-slate-300 rounded-lg"
+                  >
+                    {!scopes.some((s) => s.toLowerCase() === draftScope.toLowerCase()) && draftScope && (
+                      <option value={draftScope}>{draftScope}</option>
+                    )}
+                    {scopes.length === 0 && !draftScope && (
+                      <option value="general">general</option>
+                    )}
+                    {scopes.map((s) => (
+                      <option key={s} value={s}>
+                        {domainLabel(s)}
+                      </option>
+                    ))}
+                  </select>
                 </label>
               </div>
 

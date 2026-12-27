@@ -215,57 +215,6 @@ export function PoliciesView({
     });
   };
 
-  const handleCreateDomain = async (payload: {
-    id: string;
-    label: string;
-    description?: string;
-  }) => {
-    const res = await api.createDomain(payload);
-    setOntologyMeta(res.meta);
-  };
-
-  const handleUpdateDomain = async (
-    id: string,
-    payload: { label: string; description?: string }
-  ) => {
-    const res = await api.updateDomain(id, payload);
-    setOntologyMeta(res.meta);
-  };
-
-  const handleDeleteDomain = async (id: string) => {
-    const res = await api.deleteDomain(id);
-    setOntologyMeta(res.meta);
-    // Strip deleted domain from local user policies so UI stays synced with backend
-    const low = id.toLowerCase();
-    for (const u of users) {
-      if (!u.semanticPolicies?.domains) continue;
-      if (Object.keys(u.semanticPolicies.domains).some((k) => k.toLowerCase() === low)) {
-        onUpdateUser(u.id, (prev) => {
-          const nextDomains = { ...(prev.semanticPolicies?.domains || {}) };
-          for (const k of Object.keys(nextDomains)) {
-            if (k.toLowerCase() === low) delete nextDomains[k];
-          }
-          return {
-            ...prev,
-            semanticPolicies: { ...(prev.semanticPolicies || {}), domains: nextDomains },
-          };
-        });
-      }
-    }
-  };
-
-  const handleBindEntityDomain = async (termId: string, domainId: string) => {
-    const res = await api.saveDomainBindings({ entityBindings: { [termId]: domainId } });
-    setOntologyMeta(res.meta);
-  };
-
-  const handleBindTableDomain = async (tableFullName: string, domainId: string) => {
-    const res = await api.saveDomainBindings({
-      tableBindings: { [tableFullName.toLowerCase()]: domainId },
-    });
-    setOntologyMeta(res.meta);
-  };
-
   const activeTableBinding = activeTable
     ? ontologyMeta?.tableBindings?.[activeTable.fullName.toLowerCase()] ||
       ontologyMeta?.tableBindings?.[activeTable.id.toLowerCase()] ||
@@ -536,10 +485,7 @@ export function PoliciesView({
               meta={ontologyMeta}
               metaLoading={metaLoading}
               onUpdateSemantic={updateSemanticPolicy}
-              onCreateDomain={handleCreateDomain}
-              onUpdateDomain={handleUpdateDomain}
-              onDeleteDomain={handleDeleteDomain}
-              onBindEntityDomain={handleBindEntityDomain}
+              onNavigateOntology={onNavigateOntology}
             />
           ) : rightTab === 'preview' && activeUser ? (
             <EffectivePermissionPreview
@@ -610,27 +556,27 @@ export function PoliciesView({
                 <div className="space-y-1.5">
                   <p className="font-mono text-xs text-slate-500">{activeTable.fullName}</p>
                   <p className="text-sm text-slate-700">{activeTable.description}</p>
-                  <div className="flex items-center gap-2 pt-0.5">
-                    <span className="text-[11px] text-slate-500">所属业务域</span>
-                    {isAdmin ? (
-                      <select
-                        value={activeTableBinding}
-                        onChange={(e) =>
-                          void handleBindTableDomain(activeTable.fullName, e.target.value)
-                        }
-                        className="h-7 px-2 text-xs bg-white border border-slate-300 rounded-md text-slate-800"
+                  <div className="flex items-center gap-2 pt-0.5 text-[11px] text-slate-500">
+                    <span>所属业务域：</span>
+                    <span className="font-mono text-slate-700">
+                      {(() => {
+                        const eff = activeTableBinding || activeTable.domain;
+                        const match = (ontologyMeta?.domains || []).find(
+                          (d) => d.id.toLowerCase() === (eff || '').toLowerCase()
+                        );
+                        return match?.label && match.label !== eff
+                          ? `${match.label} (${eff})`
+                          : eff;
+                      })()}
+                    </span>
+                    {onNavigateOntology && (
+                      <button
+                        type="button"
+                        onClick={onNavigateOntology}
+                        className="text-blue-700 hover:text-blue-800 cursor-pointer"
                       >
-                        <option value="">自动（{activeTable.project || activeTable.domain}）</option>
-                        {(ontologyMeta?.domains || []).map((d) => (
-                          <option key={d.id} value={d.id}>
-                            {d.label || d.id}
-                          </option>
-                        ))}
-                      </select>
-                    ) : (
-                      <span className="text-xs font-mono text-slate-700">
-                        {activeTableBinding || activeTable.domain}
-                      </span>
+                        在本体中心调整
+                      </button>
                     )}
                   </div>
                 </div>

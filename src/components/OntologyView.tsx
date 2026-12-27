@@ -19,9 +19,11 @@ import {
   type EvoWorkspaceSnapshot,
   type ExternalImportResponse,
   type PgIntrospectBundle,
+  type PolicyOntologyMeta,
 } from '../lib/api';
 import type { AutoOntologyRole } from '../types/governance';
 import { EvolutionPanel } from './EvolutionPanel';
+import { DomainsManageView } from './ontology/DomainsManageView';
 import { TermsVisualView } from './ontology/TermsVisualView';
 import { MappingsVisualView } from './ontology/MappingsVisualView';
 import { RelationsGraphView } from './ontology/RelationsGraphView';
@@ -38,7 +40,7 @@ interface OntologyViewProps {
   onOntologyUpdated?: () => void;
 }
 
-type OntologyTab = 'terms' | 'mappings' | 'relations' | 'evidence' | 'evolution' | 'proposals';
+type OntologyTab = 'domains' | 'terms' | 'mappings' | 'relations' | 'evidence' | 'evolution' | 'proposals';
 type ProposalFamily = 'terms' | 'mappings' | 'relations' | 'constraints';
 
 const FAMILY_LABELS: Record<ProposalFamily, string> = {
@@ -67,6 +69,8 @@ export function OntologyView({
   const [error, setError] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<OntologyTab>('terms');
+  const [domainMeta, setDomainMeta] = useState<PolicyOntologyMeta | null>(null);
+  const [domainMetaLoading, setDomainMetaLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [focusTermId, setFocusTermId] = useState<string | null>(null);
 
@@ -131,6 +135,18 @@ export function OntologyView({
   const [mcpPanelOpen, setMcpPanelOpen] = useState(false);
   const [mcpCopied, setMcpCopied] = useState(false);
 
+  const loadDomainMeta = useCallback(async () => {
+    setDomainMetaLoading(true);
+    try {
+      const m = await api.getPolicyOntologyMeta();
+      setDomainMeta(m);
+    } catch {
+      // keep previous metadata
+    } finally {
+      setDomainMetaLoading(false);
+    }
+  }, []);
+
   const loadWorkspace = useCallback(
     async (version?: string) => {
       setLoading(true);
@@ -141,14 +157,49 @@ export function OntologyView({
         if (!version) {
           setSelectedVersion(snap.version);
         }
+        void loadDomainMeta();
       } catch (err) {
         setError((err as Error).message || '无法加载 EvoOntology 本体工作区。');
       } finally {
         setLoading(false);
       }
     },
-    []
+    [loadDomainMeta]
   );
+
+  const handleCreateDomain = async (payload: { id: string; label: string; description?: string }) => {
+    const res = await api.createDomain(payload);
+    setDomainMeta(res.meta);
+    onOntologyUpdated?.();
+  };
+
+  const handleUpdateDomain = async (id: string, payload: { label: string; description?: string }) => {
+    const res = await api.updateDomain(id, payload);
+    setDomainMeta(res.meta);
+    onOntologyUpdated?.();
+  };
+
+  const handleDeleteDomain = async (id: string) => {
+    const res = await api.deleteDomain(id);
+    setDomainMeta(res.meta);
+    onOntologyUpdated?.();
+  };
+
+  const handleBindTableDomain = async (tableFullName: string, domainId: string) => {
+    const res = await api.saveDomainBindings({
+      tableBindings: { [tableFullName.toLowerCase()]: domainId },
+    });
+    setDomainMeta(res.meta);
+    onOntologyUpdated?.();
+  };
+
+  const handleBindEntityDomain = async (termId: string, domainId: string) => {
+    const res = await api.saveDomainBindings({
+      entityBindings: { [termId]: domainId },
+    });
+    setDomainMeta(res.meta);
+    onOntologyUpdated?.();
+  };
 
   const loadProposals = useCallback(async () => {
     if (!isAdmin) return;
@@ -1069,12 +1120,24 @@ export function OntologyView({
               </label>
               <label className="space-y-1">
                 <span className="text-xs font-medium text-slate-700">业务域 (scope)</span>
-                <input
+                <select
                   value={proposalScope}
                   onChange={(e) => setProposalScope(e.target.value)}
-                  placeholder="sales"
-                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
-                />
+                  className="w-full h-9 px-2.5 text-sm bg-white border border-slate-300 rounded-lg"
+                >
+                  {!(domainMeta?.domains || []).some(
+                    (d) => d.id.toLowerCase() === proposalScope.toLowerCase()
+                  ) &&
+                    proposalScope && <option value={proposalScope}>{proposalScope}</option>}
+                  {(domainMeta?.domains || []).map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.label || d.id}
+                    </option>
+                  ))}
+                  {(domainMeta?.domains || []).length === 0 && !proposalScope && (
+                    <option value="general">general</option>
+                  )}
+                </select>
               </label>
               <label className="space-y-1 md:col-span-2">
                 <span className="text-xs font-medium text-slate-700">口径定义</span>
@@ -1357,6 +1420,7 @@ export function OntologyView({
           <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto max-w-full">
             {(
               [
+                ['domains', `业务域 (${domainMeta?.domains.length ?? 0})`],
                 ['terms', `业务术语 (${snapshot?.counts.terms ?? 0})`],
                 ['mappings', `物理映射 (${snapshot?.counts.mappings ?? 0})`],
                 [
@@ -1389,7 +1453,7 @@ export function OntologyView({
             ))}
           </div>
 
-          {activeTab !== 'proposals' && activeTab !== 'evolution' && (
+          {activeTab !== 'domains' && activeTab !== 'proposals' && activeTab !== 'evolution' && (
             <div className="relative w-full md:w-72">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
@@ -1419,6 +1483,22 @@ export function OntologyView({
           </div>
         )}
 
+        {/* Domains Tab (Single source of truth) */}
+        {activeTab === 'domains' && (
+          <DomainsManageView
+            terms={snapshot?.terms || []}
+            mappings={snapshot?.mappings || []}
+            meta={domainMeta}
+            metaLoading={domainMetaLoading}
+            isAdmin={isAdmin}
+            onCreateDomain={handleCreateDomain}
+            onUpdateDomain={handleUpdateDomain}
+            onDeleteDomain={handleDeleteDomain}
+            onBindTableDomain={handleBindTableDomain}
+            onBindEntityDomain={handleBindEntityDomain}
+          />
+        )}
+
         {/* Terms Tab (Visual) */}
         {!loading && snapshot && activeTab === 'terms' && (
           <TermsVisualView
@@ -1427,6 +1507,9 @@ export function OntologyView({
             relations={snapshot.relations}
             constraints={snapshot.constraints}
             isAdmin={isAdmin}
+            domainMeta={domainMeta}
+            onSyncEntityDomain={handleBindEntityDomain}
+            onManageDomains={() => setActiveTab('domains')}
             onSaveChange={handleSaveVisualChange}
             onJumpToMapping={(termId) => {
               setFocusTermId(termId);
