@@ -54,6 +54,17 @@ export interface RowPredicateRule {
   values: string[];
 }
 
+export type SemanticAccess = 'inherit' | 'allow' | 'deny';
+
+export interface SemanticPolicies {
+  /** Layer 1: Business domain / ontology scope policies (key = normalized domain/scope name). */
+  domains?: Record<string, SemanticAccess>;
+  /** Layer 2: Entity / term policies (key = term.id). Explicit deny cascades to linked mappings/relations/constraints. */
+  entities?: Record<string, SemanticAccess>;
+  /** Layer 3: Relation / link traversal policies (key = relation.id). */
+  relations?: Record<string, SemanticAccess>;
+}
+
 export interface TablePolicy {
   visible: boolean;
   allowSampleValues: boolean;
@@ -73,6 +84,7 @@ export interface UserProfile {
   delegationUid: string;
   defaultAuthMethod: AuthMethod;
   policies: Record<string, TablePolicy>;
+  semanticPolicies?: SemanticPolicies;
 }
 
 export interface SimulatorOptions {

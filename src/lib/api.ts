@@ -5,6 +5,7 @@ import type {
   EvaluationTrace,
   OntologyTableDef,
   RowPredicateRule,
+  SemanticPolicies,
   SimulatorOptions,
   TablePolicy,
   UserProfile,
@@ -233,6 +234,13 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ tableId, policy }),
     }),
+  saveUserSemanticPolicy: (userId: string, semanticPolicies: SemanticPolicies) =>
+    requestJson<{ user: AuthUser }>(`/api/users/${encodeURIComponent(userId)}/semantic-policy`, {
+      method: 'PUT',
+      body: JSON.stringify({ semanticPolicies }),
+    }),
+  getPolicyOntologyMeta: () =>
+    requestJson<PolicyOntologyMeta>('/api/policies/ontology-meta'),
   resetPolicies: () =>
     requestJson<{ users: AuthUser[]; options: SimulatorOptions }>('/api/policies/reset', {
       method: 'POST',
@@ -533,6 +541,21 @@ export interface ExternalImportResponse {
     published_by: string;
     merged_counts: Record<string, number>;
   } | null;
+}
+
+export interface PolicyOntologyMeta {
+  version: string;
+  domains: { id: string; tableCount: number; entityCount: number }[];
+  entities: { id: string; name: string; type: string; domain: string; mappingCount: number }[];
+  relations: {
+    id: string;
+    source: string;
+    sourceName: string;
+    relationType: string;
+    target: string;
+    targetName: string;
+    description: string;
+  }[];
 }
 
 export interface SemanticHint {

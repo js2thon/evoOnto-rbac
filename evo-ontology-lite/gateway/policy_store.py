@@ -131,13 +131,30 @@ class GovernancePolicyStore:
                     if parsed is not None:
                         rls_preds.append(parsed)
 
+        sem_raw = matched.get("semanticPolicies") or {}
+
+        def _norm_sem_map(src: Any) -> dict[str, str]:
+            if not isinstance(src, dict):
+                return {}
+            out: dict[str, str] = {}
+            for k, v in src.items():
+                key = str(k or "").strip()
+                val = str(v or "").strip().lower()
+                if key and val in ("allow", "deny"):
+                    out[key] = val
+            return out
+
         return UserDataPolicy(
             allowed_tables=allowed_tables,
             denied_tables=denied_tables,
             column_access=column_access,
             mask_strategies=mask_strategies,
             rls_predicates=tuple(rls_preds),
+            domain_policies=_norm_sem_map(sem_raw.get("domains") if isinstance(sem_raw, dict) else None),
+            entity_policies=_norm_sem_map(sem_raw.get("entities") if isinstance(sem_raw, dict) else None),
+            relation_policies=_norm_sem_map(sem_raw.get("relations") if isinstance(sem_raw, dict) else None),
             default_table_policy="deny",
+            is_admin_bypass=False,
         )
 
     def record_audit(

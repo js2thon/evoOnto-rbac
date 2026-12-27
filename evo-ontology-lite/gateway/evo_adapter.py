@@ -98,6 +98,13 @@ class GuardedEvoOntology:
             return records, 0
 
         hidden_count = 0
+        term_domain_by_id: dict[str, str] = {}
+        for t in records.get("terms", []):
+            tid = str(t.get("id") or "")
+            scope = str(t.get("scope") or "").strip()
+            if tid and scope and scope.lower() != "global":
+                term_domain_by_id[tid] = scope
+
         allowed_mappings: list[dict[str, Any]] = []
         allowed_term_ids: set[str] = set()
         blocked_term_ids: set[str] = set()
@@ -108,7 +115,14 @@ class GuardedEvoOntology:
             if term_id:
                 all_term_ids_with_mapping.add(term_id)
             tbl = str(m.get("table") or "").strip().lower()
+            tbl_domain = tbl.rsplit(".", 1)[0] if "." in tbl else ""
             col = str(m.get("column") or "").strip().lower()
+            if policy.is_domain_denied(tbl_domain, term_domain_by_id.get(term_id, "")):
+                hidden_count += 1
+                continue
+            if term_id and policy.is_entity_denied(term_id):
+                hidden_count += 1
+                continue
             if not tbl or not policy.is_table_allowed(tbl):
                 hidden_count += 1
                 continue
@@ -133,9 +147,15 @@ class GuardedEvoOntology:
         allowed_evidence_refs: set[str] = set()
         for t in records.get("terms", []):
             tid = str(t.get("id") or "")
+            scope = str(t.get("scope") or "").strip()
             is_unmapped = tid not in all_term_ids_with_mapping
-            is_global = str(t.get("scope") or "").strip().lower() == "global"
-            if tid in blocked_term_ids or (is_unmapped and not is_global):
+            is_global = scope.lower() == "global"
+            if (
+                (scope and policy.is_domain_denied(scope))
+                or (tid and policy.is_entity_denied(tid))
+                or tid in blocked_term_ids
+                or (is_unmapped and not is_global)
+            ):
                 hidden_count += 1
                 continue
             allowed_terms.append(dict(t))
@@ -155,7 +175,8 @@ class GuardedEvoOntology:
         allowed_relations = [
             dict(r)
             for r in records.get("relations", [])
-            if str(r.get("source") or r.get("from_term") or "") in valid_term_ids
+            if not policy.is_relation_denied(str(r.get("id") or ""))
+            and str(r.get("source") or r.get("from_term") or "") in valid_term_ids
             and str(r.get("target") or r.get("to_term") or "") in valid_term_ids
         ]
         hidden_count += len(records.get("relations", [])) - len(allowed_relations)
@@ -164,12 +185,15 @@ class GuardedEvoOntology:
             dict(c)
             for c in records.get("constraints", [])
             if (
-                (bool(c.get("target")) and str(c.get("target")) in valid_term_ids)
-                or (
-                    not c.get("target")
-                    and (
-                        str(c.get("scope") or "").strip().lower() == "global"
-                        or str(c.get("constraint_type") or "").strip().lower() == "security"
+                not (str(c.get("scope") or "").strip() and policy.is_domain_denied(str(c.get("scope") or "").strip()))
+                and (
+                    (bool(c.get("target")) and str(c.get("target")) in valid_term_ids)
+                    or (
+                        not c.get("target")
+                        and (
+                            str(c.get("scope") or "").strip().lower() == "global"
+                            or str(c.get("constraint_type") or "").strip().lower() == "security"
+                        )
                     )
                 )
             )

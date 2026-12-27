@@ -2,6 +2,7 @@ import pg from 'pg';
 import type { TablePolicy } from '../src/types/governance.ts';
 import type { ServerUserRecord } from './store.ts';
 import { isValidSqlIdentifier, lookupTablePolicy } from './policyMatch.ts';
+import { extractDomainFromTableName, isDomainDenied } from './semanticPolicy.ts';
 
 const { Client } = pg;
 
@@ -278,6 +279,13 @@ export function buildGuardedPgQueryPlan(
   const hasMultipleTables = referencedTables.length > 1;
 
   for (const tbl of referencedTables) {
+    const tblDomain = extractDomainFromTableName(tbl);
+    if (tblDomain && isDomainDenied(user, tblDomain)) {
+      throw createGuardError(
+        `权限拒绝 (403)：当前用户被 L1 业务域策略禁止访问「${tblDomain}」（表 ${tbl}）。`,
+        403
+      );
+    }
     const policy = lookupTablePolicy(user.policies, tbl);
     if (!policy || !policy.visible) {
       throw createGuardError(`权限拒绝 (403)：当前用户无权访问表 ${tbl}。`, 403);

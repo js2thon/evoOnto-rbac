@@ -1,13 +1,20 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Plus, RotateCcw, Eye, EyeOff, Lock, ShieldCheck, Database, ArrowRight } from 'lucide-react';
 import {
   AutoOntologyRole,
   ColumnAccess,
   DataphinAccountType,
   OntologyTableDef,
+  SemanticAccess,
+  SemanticPolicies,
   UserProfile,
 } from '../types/governance';
 import { ACCESS_LABELS, ROLE_LABELS } from '../data/seed';
+import { api, type PolicyOntologyMeta } from '../lib/api';
+import {
+  EffectivePermissionPreview,
+  SemanticPolicyPanel,
+} from './SemanticPolicyPanel';
 
 interface PoliciesViewProps {
   currentUserRole: AutoOntologyRole;
@@ -32,6 +39,9 @@ export function PoliciesView({
   const [selectedUserId, setSelectedUserId] = useState<string>(users[0]?.id ?? '');
   const [selectedTableId, setSelectedTableId] = useState<string>(tables[0]?.id ?? '');
   const [showAddForm, setShowAddForm] = useState(false);
+  const [rightTab, setRightTab] = useState<'semantic' | 'tables' | 'preview'>('tables');
+  const [ontologyMeta, setOntologyMeta] = useState<PolicyOntologyMeta | null>(null);
+  const [metaLoading, setMetaLoading] = useState(false);
 
   const [newName, setNewName] = useState('');
   const [newTitle, setNewTitle] = useState('');
@@ -39,6 +49,25 @@ export function PoliciesView({
   const [newRole, setNewRole] = useState<AutoOntologyRole>('viewer');
   const [newAccountType, setNewAccountType] = useState<DataphinAccountType>('SOURCE_USER_ID');
   const [newDelegationUid, setNewDelegationUid] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+    setMetaLoading(true);
+    api
+      .getPolicyOntologyMeta()
+      .then((res) => {
+        if (!cancelled) setOntologyMeta(res);
+      })
+      .catch(() => {
+        if (!cancelled) setOntologyMeta(null);
+      })
+      .finally(() => {
+        if (!cancelled) setMetaLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tables.length]);
 
   const activeUser = users.find((u) => u.id === selectedUserId) ?? users[0];
   const activeTable = tables.find((t) => t.id === selectedTableId) ?? tables[0];
@@ -162,15 +191,54 @@ export function PoliciesView({
     });
   };
 
+  const updateSemanticPolicy = (
+    layer: keyof SemanticPolicies,
+    key: string,
+    access: SemanticAccess
+  ) => {
+    if (!activeUser) return;
+    onUpdateUser(activeUser.id, (prev) => {
+      const prevSem = prev.semanticPolicies || {};
+      const nextMap: Record<string, SemanticAccess> = { ...(prevSem[layer] || {}) };
+      if (access === 'inherit') {
+        delete nextMap[key];
+      } else {
+        nextMap[key] = access;
+      }
+      return {
+        ...prev,
+        semanticPolicies: {
+          ...prevSem,
+          [layer]: nextMap,
+        },
+      };
+    });
+  };
+
+  const isActiveTableDomainBlocked = (() => {
+    if (!activeUser || !activeTable || activeUser.role === 'admin') return false;
+    const domMap = activeUser.semanticPolicies?.domains;
+    if (!domMap) return false;
+    const schema = activeTable.fullName.includes('.')
+      ? activeTable.fullName.split('.')[0].toLowerCase()
+      : '';
+    const domLow = (activeTable.domain || '').toLowerCase();
+    return Object.entries(domMap).some(([k, v]) => {
+      if (v !== 'deny') return false;
+      const kl = k.trim().toLowerCase();
+      return kl === domLow || (Boolean(schema) && kl === schema);
+    });
+  })();
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-6 border-b border-slate-200">
         <div className="space-y-1.5">
           <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
-            身份映射与数据权限策略
+            身份映射与多层数据权限策略
           </h1>
           <p className="text-sm text-slate-600">
-            配置终端用户的 Dataphin 代理标识、表级可见性、样本采集策略、行级过滤条件及列级权限。修改将实时作用于 MCP 仿真器。
+            支持 L1 业务域、L2 对象/实体、L3 关系链路与 L5 物理表/列/行（RLS）纵深管控；多层冲突时按最严交集执行。
           </p>
         </div>
 
@@ -376,8 +444,48 @@ export function PoliciesView({
           </div>
           )}
 
-          {/* Table Selector Tabs & Column ACL Matrix */}
-          {!activeTable ? (
+          {/* Layer switcher tabs */}
+          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit flex-wrap">
+            {(
+              [
+                { id: 'semantic', label: '业务域与语义（L1–L3）' },
+                { id: 'tables', label: '物理表与字段（L5）' },
+                { id: 'preview', label: '生效权限预览' },
+              ] as const
+            ).map((tab) => {
+              const active = rightTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setRightTab(tab.id)}
+                  className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                    active
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {rightTab === 'semantic' && activeUser ? (
+            <SemanticPolicyPanel
+              activeUser={activeUser}
+              isAdmin={isAdmin}
+              meta={ontologyMeta}
+              metaLoading={metaLoading}
+              onUpdateSemantic={updateSemanticPolicy}
+            />
+          ) : rightTab === 'preview' && activeUser ? (
+            <EffectivePermissionPreview
+              activeUser={activeUser}
+              tables={tables}
+              meta={ontologyMeta}
+            />
+          ) : !activeTable ? (
             <div className="bg-white border border-slate-200 rounded-xl p-10 flex flex-col items-center text-center gap-3">
               <div className="w-10 h-10 rounded-full bg-slate-100 flex items-center justify-center text-slate-500">
                 <Database className="w-5 h-5" />
@@ -426,6 +534,13 @@ export function PoliciesView({
                 );
               })}
             </div>
+
+            {/* L1 domain override warning */}
+            {isActiveTableDomainBlocked && (
+              <div className="px-5 py-2.5 bg-red-50 border-b border-red-200 text-xs text-red-800">
+                注意：当前表所属业务域已被 L1 业务域策略显式禁止，即使下方勾选「本体召回可见」，该用户仍会被拦截。
+              </div>
+            )}
 
             {/* Table-Level Controls */}
             {activePolicy && (

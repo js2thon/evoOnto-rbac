@@ -4,6 +4,12 @@ import path from 'path';
 import type { OntologyTableDef, TableColumnDef } from '../src/types/governance.ts';
 import type { ServerUserRecord } from './store.ts';
 import { lookupTablePolicy } from './policyMatch.ts';
+import {
+  extractDomainFromTableName,
+  isDomainDenied,
+  isEntityDenied,
+  isRelationDenied,
+} from './semanticPolicy.ts';
 
 export type EvoFamily = 'terms' | 'mappings' | 'relations' | 'constraints' | 'evidence';
 
@@ -182,6 +188,15 @@ function filterRecordsForUser(
   }
 
   let hiddenCount = 0;
+  const termDomainById = new Map<string, string>();
+  for (const t of records.terms) {
+    const tid = String(t.id || '');
+    const scope = String(t.scope || '').trim();
+    if (tid && scope && scope.toLowerCase() !== 'global') {
+      termDomainById.set(tid, scope);
+    }
+  }
+
   const allTermIdsWithMapping = new Set<string>();
   const allowedTermIds = new Set<string>();
   const allowedMappings: Record<string, unknown>[] = [];
@@ -190,9 +205,23 @@ function filterRecordsForUser(
     const termId = String(m.term_id || m.target_term || '');
     if (termId) allTermIdsWithMapping.add(termId);
     const tbl = String(m.table || '').trim();
+    const tblDomain = extractDomainFromTableName(tbl);
     const col = String(m.column || '').trim().toLowerCase();
-    const policy = tbl ? lookupTablePolicy(user.policies, tbl) : null;
 
+    // L1: Domain policy denial cascades to all mappings under that domain
+    if (isDomainDenied(user, tblDomain, termDomainById.get(termId))) {
+      hiddenCount += 1;
+      continue;
+    }
+
+    // L2: Explicit entity/term denial hides its physical mappings
+    if (termId && isEntityDenied(user, termId)) {
+      hiddenCount += 1;
+      continue;
+    }
+
+    // L5: Physical table visibility & column ACL
+    const policy = tbl ? lookupTablePolicy(user.policies, tbl) : null;
     if (!policy || !policy.visible) {
       hiddenCount += 1;
       continue;
@@ -226,9 +255,16 @@ function filterRecordsForUser(
   const allowedTerms: Record<string, unknown>[] = [];
   for (const t of records.terms) {
     const tid = String(t.id || '');
+    const scope = String(t.scope || '').trim();
     const isUnmapped = !allTermIdsWithMapping.has(tid);
-    const isGlobalScope = String(t.scope || '').trim().toLowerCase() === 'global';
-    if (blockedTermIds.has(tid) || (isUnmapped && !isGlobalScope)) {
+    const isGlobalScope = scope.toLowerCase() === 'global';
+
+    if (
+      (scope && isDomainDenied(user, scope)) ||
+      (tid && isEntityDenied(user, tid)) ||
+      blockedTermIds.has(tid) ||
+      (isUnmapped && !isGlobalScope)
+    ) {
       hiddenCount += 1;
       continue;
     }
@@ -249,6 +285,9 @@ function filterRecordsForUser(
   const validTermIds = new Set(allowedTerms.map((t) => String(t.id || '')));
 
   const allowedRelations = records.relations.filter((r) => {
+    const relId = String(r.id || '');
+    // L3: Explicit relation denial hides the link
+    if (relId && isRelationDenied(user, relId)) return false;
     const src = String(r.source || r.from_term || '');
     const dst = String(r.target || r.to_term || '');
     return validTermIds.has(src) && validTermIds.has(dst);
@@ -256,10 +295,14 @@ function filterRecordsForUser(
   hiddenCount += records.relations.length - allowedRelations.length;
 
   const allowedConstraints = records.constraints.filter((c) => {
+    const scope = String(c.scope || '').trim();
+    if (scope && isDomainDenied(user, scope)) return false;
     const target = c.target ? String(c.target) : '';
     if (target) return validTermIds.has(target);
-    const scope = String(c.scope || '').trim().toLowerCase();
-    return scope === 'global' || String(c.constraint_type || '').toLowerCase() === 'security';
+    return (
+      scope.toLowerCase() === 'global' ||
+      String(c.constraint_type || '').toLowerCase() === 'security'
+    );
   });
   hiddenCount += records.constraints.length - allowedConstraints.length;
 
@@ -628,6 +671,115 @@ export function exportRawVersion(requestedVersion?: string): {
   return {
     version,
     ...records,
+  };
+}
+
+export interface PolicyOntologyMeta {
+  version: string;
+  domains: { id: string; tableCount: number; entityCount: number }[];
+  entities: { id: string; name: string; type: string; domain: string; mappingCount: number }[];
+  relations: {
+    id: string;
+    source: string;
+    sourceName: string;
+    relationType: string;
+    target: string;
+    targetName: string;
+    description: string;
+  }[];
+}
+
+export function getPolicyOntologyMeta(
+  user: ServerUserRecord,
+  options: { hideDeniedColumns: boolean; disableSensitiveSamples: boolean }
+): PolicyOntologyMeta {
+  const wsDir = resolveWorkspaceDir();
+  const { version, records } = loadRawRecords(wsDir);
+  const view =
+    user.role === 'admin'
+      ? records
+      : filterRecordsForUser(records, user, options).filtered;
+
+  const domainStats = new Map<string, { tables: Set<string>; entities: Set<string> }>();
+  const ensureDomain = (raw: string) => {
+    const d = raw.trim();
+    if (!d) return null;
+    if (!domainStats.has(d)) domainStats.set(d, { tables: new Set(), entities: new Set() });
+    return domainStats.get(d)!;
+  };
+
+  const termMappingsCount = new Map<string, number>();
+  const termFirstTableDomain = new Map<string, string>();
+  const termNameById = new Map<string, string>();
+
+  for (const m of view.mappings) {
+    const tid = String(m.term_id || m.target_term || '').trim();
+    const tbl = String(m.table || '').trim();
+    const d = extractDomainFromTableName(tbl);
+    if (d) {
+      const st = ensureDomain(d);
+      if (st && tbl) st.tables.add(tbl.toLowerCase());
+      if (st && tid) st.entities.add(tid);
+      if (tid && !termFirstTableDomain.has(tid)) termFirstTableDomain.set(tid, d);
+    }
+    if (tid) {
+      termMappingsCount.set(tid, (termMappingsCount.get(tid) || 0) + 1);
+    }
+  }
+
+  const entities: PolicyOntologyMeta['entities'] = [];
+  for (const t of view.terms) {
+    const id = String(t.id || '').trim();
+    if (!id) continue;
+    const name = String(t.name || id).trim();
+    const type = String(t.type || 'entity').trim();
+    const scope = String(t.scope || '').trim();
+    const domain =
+      termFirstTableDomain.get(id) || (scope && scope.toLowerCase() !== 'global' ? scope : '');
+    if (domain) {
+      const st = ensureDomain(domain);
+      if (st) st.entities.add(id);
+    }
+    termNameById.set(id, name);
+    entities.push({
+      id,
+      name,
+      type,
+      domain,
+      mappingCount: termMappingsCount.get(id) || 0,
+    });
+  }
+
+  const relations: PolicyOntologyMeta['relations'] = view.relations
+    .map((r) => {
+      const id = String(r.id || '').trim();
+      const source = String(r.source || r.from_term || '').trim();
+      const target = String(r.target || r.to_term || '').trim();
+      return {
+        id,
+        source,
+        sourceName: termNameById.get(source) || source,
+        relationType: String(r.relation_type || 'related_to').trim(),
+        target,
+        targetName: termNameById.get(target) || target,
+        description: String(r.description || '').trim(),
+      };
+    })
+    .filter((r) => Boolean(r.id));
+
+  const domains = Array.from(domainStats.entries())
+    .map(([id, st]) => ({
+      id,
+      tableCount: st.tables.size,
+      entityCount: st.entities.size,
+    }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+
+  return {
+    version,
+    domains,
+    entities: entities.sort((a, b) => a.name.localeCompare(b.name)),
+    relations: relations.sort((a, b) => a.id.localeCompare(b.id)),
   };
 }
 

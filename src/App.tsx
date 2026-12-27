@@ -224,6 +224,15 @@ export default function App() {
         api.saveUserPolicy(userId, tbl.id, nextPolicy).catch(() => refreshWorkspace());
       }
     }
+
+    if (
+      JSON.stringify(existing.semanticPolicies || {}) !==
+      JSON.stringify(updated.semanticPolicies || {})
+    ) {
+      api
+        .saveUserSemanticPolicy(userId, updated.semanticPolicies || {})
+        .catch(() => refreshWorkspace());
+    }
   };
 
   const handleAddUser = async (user: UserProfile) => {

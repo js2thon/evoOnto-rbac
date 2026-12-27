@@ -104,8 +104,40 @@ class UserDataPolicy:
     mask_strategies: Mapping[str, str] = field(default_factory=dict)
     sensitive_columns: Set[str] = field(default_factory=set)
     rls_predicates: tuple[RlsPredicate, ...] = ()
+    domain_policies: Mapping[str, str] = field(default_factory=dict)
+    entity_policies: Mapping[str, str] = field(default_factory=dict)
+    relation_policies: Mapping[str, str] = field(default_factory=dict)
     default_table_policy: str = "deny"
     is_admin_bypass: bool = False
+
+    def _lookup_ci(self, mapping: Mapping[str, str], key: str) -> str | None:
+        clean = key.strip().lower()
+        if not clean or not mapping:
+            return None
+        for k, v in mapping.items():
+            if k.strip().lower() == clean:
+                return v
+        return None
+
+    def is_domain_denied(self, *candidates: str) -> bool:
+        if self.is_admin_bypass:
+            return False
+        for cand in candidates:
+            if not cand:
+                continue
+            if self._lookup_ci(self.domain_policies, cand) == "deny":
+                return True
+        return False
+
+    def is_entity_denied(self, term_id: str) -> bool:
+        if self.is_admin_bypass or not term_id:
+            return False
+        return self._lookup_ci(self.entity_policies, term_id) == "deny"
+
+    def is_relation_denied(self, relation_id: str) -> bool:
+        if self.is_admin_bypass or not relation_id:
+            return False
+        return self._lookup_ci(self.relation_policies, relation_id) == "deny"
 
     def is_table_allowed(self, full_table_name: str) -> bool:
         target = full_table_name.strip().lower()
@@ -113,6 +145,10 @@ class UserDataPolicy:
             return False
         if self.is_admin_bypass:
             return True
+        if "." in target:
+            schema = target.rsplit(".", 1)[0]
+            if self.is_domain_denied(schema):
+                return False
         if any(_table_key_matches(target, d) for d in self.denied_tables):
             return False
         if any(_table_key_matches(target, a) for a in self.allowed_tables):

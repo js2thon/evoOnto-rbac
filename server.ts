@@ -36,6 +36,7 @@ import {
   exportRawVersion,
   getLocalManifest,
   getLocalWorkspaceSnapshot,
+  getPolicyOntologyMeta,
   listDynamicOntologyTables,
   listLocalProposals,
   publishLocalProposal,
@@ -54,6 +55,10 @@ import {
 } from './server/ontologyImporter.ts';
 import { executeGuardedPostgresQuery } from './server/pgQueryExecutor.ts';
 import { lookupTablePolicy } from './server/policyMatch.ts';
+import {
+  isTableAllowedWithDomain,
+  normalizeSemanticPolicies,
+} from './server/semanticPolicy.ts';
 import {
   enrichIntrospectedTerms,
   getActiveLlmModelLabel,
@@ -1015,6 +1020,31 @@ async function startServer(): Promise<void> {
     res.json({ user: sanitizeUser(user) });
   });
 
+  app.put('/api/users/:id/semantic-policy', requireAuth, requireRole('admin'), (req, res) => {
+    const state = loadState();
+    const user = state.users.find((u) => u.id === req.params.id);
+    if (!user) {
+      res.status(404).json({ error: '用户不存在。' });
+      return;
+    }
+    const raw = req.body?.semanticPolicies;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      res.status(400).json({ error: '缺少 semanticPolicies 对象参数。' });
+      return;
+    }
+    user.semanticPolicies = normalizeSemanticPolicies(raw);
+    saveState(state);
+    res.json({ user: sanitizeUser(user) });
+  });
+
+  app.get('/api/policies/ontology-meta', requireAuth, (req, res) => {
+    try {
+      res.json(getPolicyOntologyMeta(req.caller!.user, getEvoOptions()));
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '读取本体权限元数据失败。' });
+    }
+  });
+
   app.get('/api/ontology/tables', requireAuth, (_req, res) => {
     try {
       res.json({ tables: listDynamicOntologyTables(ONTOLOGY_TABLES) });
@@ -1029,6 +1059,7 @@ async function startServer(): Promise<void> {
       const existing = state.users.find((u) => u.id === seedUser.id);
       if (existing) {
         existing.policies = seedUser.policies;
+        existing.semanticPolicies = { domains: {}, entities: {}, relations: {} };
         existing.accountType = seedUser.accountType;
         existing.delegationUid = seedUser.delegationUid;
       }
@@ -1091,9 +1122,7 @@ async function startServer(): Promise<void> {
     }
 
     const catalog = allTables.filter((t) => {
-      if (targetUser.role === 'admin') return true;
-      const pol = lookupTablePolicy(targetUser.policies, t.fullName, t.id);
-      return Boolean(pol?.visible);
+      return isTableAllowedWithDomain(targetUser, t.fullName, t.id, t.domain).allowed;
     }).map((t) => {
       const policy = lookupTablePolicy(targetUser.policies, t.fullName, t.id);
       const visibleColumns = t.columns
@@ -1764,9 +1793,7 @@ async function startServer(): Promise<void> {
       const dynamicTables = listDynamicOntologyTables(ONTOLOGY_TABLES);
       const extraTables = dynamicTables
         .filter((t) => {
-          if (caller.role === 'admin') return true;
-          const pol = lookupTablePolicy(caller.policies, t.fullName, t.id);
-          return Boolean(pol?.visible);
+          return isTableAllowedWithDomain(caller, t.fullName, t.id, t.domain).allowed;
         })
         .map((t) => {
           const pol = lookupTablePolicy(caller.policies, t.fullName, t.id);
@@ -1800,6 +1827,7 @@ async function startServer(): Promise<void> {
             role: caller.role,
             delegationUid: caller.delegationUid,
             policies: caller.policies,
+            semanticPolicies: caller.semanticPolicies || {},
             simOpts: state.simulatorOptions,
             evoOpts,
             pgLive: isPgEnvConfigured(),

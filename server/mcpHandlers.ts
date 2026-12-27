@@ -321,9 +321,18 @@ export async function handleUserMcpRpc(
       const deniedTables: string[] = [];
       const columnAccess: Record<string, Record<string, string>> = {};
       const rowRules: Record<string, unknown> = {};
+      const deniedDomains = Object.entries(caller.semanticPolicies?.domains || {})
+        .filter(([, v]) => v === 'deny')
+        .map(([k]) => k)
+        .sort();
+      const deniedDomainSet = new Set(deniedDomains.map((d) => d.toLowerCase()));
       for (const [tblKey, pol] of Object.entries(caller.policies || {})) {
-        if (pol?.visible) allowedTables.push(tblKey);
-        else deniedTables.push(tblKey);
+        const schema = tblKey.includes('.') ? tblKey.split('.')[0].toLowerCase() : '';
+        if (caller.role === 'admin' || (pol?.visible && !deniedDomainSet.has(schema))) {
+          allowedTables.push(tblKey);
+        } else {
+          deniedTables.push(tblKey);
+        }
         columnAccess[tblKey] = { ...(pol?.columns || {}) };
         if (pol?.rowRule) rowRules[tblKey] = pol.rowRule;
       }
@@ -331,6 +340,11 @@ export async function handleUserMcpRpc(
         user_id: caller.id,
         delegation_uid: caller.delegationUid,
         role: caller.role,
+        semantic_policies: {
+          domains: caller.semanticPolicies?.domains || {},
+          entities: caller.semanticPolicies?.entities || {},
+          relations: caller.semanticPolicies?.relations || {},
+        },
         allowed_tables: allowedTables.sort(),
         denied_tables: deniedTables.sort(),
         column_access: columnAccess,
