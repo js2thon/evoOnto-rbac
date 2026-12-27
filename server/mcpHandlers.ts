@@ -1,0 +1,542 @@
+import {
+  browseLocalSemantics,
+  commitLocalBundle,
+  exportRawVersion,
+  getLocalManifest,
+  listLocalProposals,
+  publishLocalProposal,
+  rejectLocalProposal,
+  resolveLocalSemantics,
+  stageLocalProposal,
+} from './evoWorkspace.ts';
+import {
+  computeTrajectoryStats,
+  listEvolutionRuns,
+  runOfflineEvolutionLoop,
+} from './evolutionEngine.ts';
+import { parseExternalOntology, type ExternalOntologyFormat } from './ontologyImporter.ts';
+import { introspectPostgresSchema, isPgEnvConfigured } from './pgIntrospector.ts';
+import { executeGuardedPostgresQuery } from './pgQueryExecutor.ts';
+import type { ServerUserRecord } from './store.ts';
+
+interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
+}
+
+interface McpToolDef {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export const USER_MCP_TOOLS: McpToolDef[] = [
+  {
+    name: 'browse_semantics',
+    description:
+      'Search the permission-filtered ontology for relevant terms, mappings, relations, and constraints.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Keyword or business question phrase' },
+        kind: {
+          type: 'string',
+          enum: ['term', 'mapping', 'relation', 'constraint', 'all'],
+        },
+        limit: { type: 'integer', minimum: 1, maximum: 24 },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'resolve_semantics',
+    description:
+      'Resolve business concept mentions to authorized physical table/column mappings and constraints.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mentions: {
+          type: 'array',
+          items: { type: 'string' },
+          maxItems: 5,
+        },
+        context: { type: 'string' },
+      },
+      required: ['mentions'],
+    },
+  },
+  {
+    name: 'execute_sql',
+    description:
+      'Execute a validated read-only SELECT SQL query enforcing table/column ACL, masking, and row-level filtering.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sql: { type: 'string', description: 'Read-only SELECT query with explicit column list' },
+      },
+      required: ['sql'],
+    },
+  },
+  {
+    name: 'get_my_permissions',
+    description:
+      'Return the authenticated caller effective role, visible tables, column ACL, and row-level rules.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+];
+
+export const ADMIN_MCP_TOOLS: McpToolDef[] = [
+  {
+    name: 'get_ontology_snapshot',
+    description: 'Read the full ontology snapshot (active or specified version) and available versions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        version: { type: 'string', description: 'Optional version tag, defaults to active version' },
+      },
+    },
+  },
+  {
+    name: 'upsert_ontology_item',
+    description:
+      'Create or update an ontology term, mapping, relation, or constraint. Can publish immediately or stage as a pending proposal.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        family: { type: 'string', enum: ['terms', 'mappings', 'relations', 'constraints'] },
+        record: {
+          type: 'object',
+          description: 'Ontology record object (must include non-empty id)',
+        },
+        reason: { type: 'string', description: 'Change rationale' },
+        publish_immediately: {
+          type: 'boolean',
+          description: 'Default true: publish into a new version right away; false: stage for review',
+        },
+      },
+      required: ['family', 'record'],
+    },
+  },
+  {
+    name: 'delete_ontology_item',
+    description:
+      'Remove an ontology item by family and id. Can publish immediately or stage as a pending deletion proposal.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        family: { type: 'string', enum: ['terms', 'mappings', 'relations', 'constraints'] },
+        id: { type: 'string', description: 'Target record id to delete' },
+        reason: { type: 'string' },
+        publish_immediately: { type: 'boolean' },
+      },
+      required: ['family', 'id'],
+    },
+  },
+  {
+    name: 'list_evolution_proposals',
+    description: 'List ontology evolution proposals (optionally filtered by status).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ['pending', 'published', 'rejected', 'all'] },
+      },
+    },
+  },
+  {
+    name: 'publish_evolution_proposal',
+    description: 'Approve and publish a pending ontology proposal as a new active version.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        proposal_id: { type: 'string' },
+      },
+      required: ['proposal_id'],
+    },
+  },
+  {
+    name: 'reject_evolution_proposal',
+    description: 'Reject a pending ontology proposal without modifying the active version.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        proposal_id: { type: 'string' },
+      },
+      required: ['proposal_id'],
+    },
+  },
+  {
+    name: 'import_ontology_bundle',
+    description:
+      'Parse an external ontology document (EvoOntology JSON, JSON-LD, OWL Turtle, or YAML) and optionally commit it as a new version.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        content: { type: 'string', description: 'Raw ontology file content (<= 2MB)' },
+        format: {
+          type: 'string',
+          enum: ['auto', 'evo_json', 'json_ld', 'turtle', 'yaml'],
+        },
+        commit: { type: 'boolean', description: 'Default false (dry-run preview only)' },
+      },
+      required: ['content'],
+    },
+  },
+  {
+    name: 'introspect_postgres_schema',
+    description:
+      'Read-only scan of the server-configured PostgreSQL schema (PG_ONTOLOGY_URL) to generate terms, mappings, relations, and privacy constraints.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        schema: { type: 'string', description: 'PostgreSQL schema name, default public' },
+        table_filter: { type: 'string', description: 'Optional substring filter for table names' },
+        max_tables: { type: 'integer', minimum: 1, maximum: 80 },
+        commit: { type: 'boolean', description: 'Default false (preview only)' },
+      },
+    },
+  },
+  {
+    name: 'run_trajectory_evolution',
+    description:
+      'Trigger the multi-round Miner -> Critic offline ontology self-evolution loop over recorded query trajectories.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        rounds: { type: 'integer', minimum: 1, maximum: 5 },
+        min_confidence: { type: 'number', minimum: 0.4, maximum: 0.95 },
+        max_trajectories: { type: 'integer', minimum: 5, maximum: 120 },
+        mode: { type: 'string', enum: ['stage_proposals', 'auto_publish'] },
+      },
+    },
+  },
+  {
+    name: 'list_evolution_runs',
+    description: 'Return trajectory library statistics and historical self-evolution run reports.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+];
+
+function wrapToolResult(id: string | number | null | undefined, result: unknown, isError = false) {
+  return {
+    jsonrpc: '2.0',
+    id: id ?? null,
+    result: {
+      content: [{ type: 'text', text: JSON.stringify(result) }],
+      isError,
+    },
+  };
+}
+
+function makeRpcError(id: string | number | null | undefined, code: number, message: string) {
+  return {
+    jsonrpc: '2.0',
+    id: id ?? null,
+    error: { code, message },
+  };
+}
+
+export async function handleUserMcpRpc(
+  body: unknown,
+  caller: ServerUserRecord,
+  options: {
+    hideDeniedColumns: boolean;
+    disableSensitiveSamples: boolean;
+    blockSelectStar: boolean;
+  }
+) {
+  const payload = (body && typeof body === 'object' ? body : {}) as JsonRpcRequest;
+  const rpcId = payload.id;
+  const method = String(payload.method || '');
+  const params =
+    payload.params && typeof payload.params === 'object' ? payload.params : {};
+
+  if (method === 'initialize') {
+    return {
+      jsonrpc: '2.0',
+      id: rpcId ?? null,
+      result: {
+        protocolVersion: String(params.protocolVersion || '2025-06-18'),
+        capabilities: { tools: {} },
+        serverInfo: { name: 'evoontology-qa-mcp', version: '1.0.0' },
+      },
+    };
+  }
+  if (method === 'ping') {
+    return { jsonrpc: '2.0', id: rpcId ?? null, result: {} };
+  }
+  if (method === 'tools/list') {
+    return { jsonrpc: '2.0', id: rpcId ?? null, result: { tools: USER_MCP_TOOLS } };
+  }
+  if (method !== 'tools/call') {
+    return makeRpcError(rpcId, -32601, `Method not found: ${method}`);
+  }
+
+  const name = String(params.name || '');
+  const args =
+    params.arguments && typeof params.arguments === 'object'
+      ? (params.arguments as Record<string, unknown>)
+      : {};
+
+  try {
+    if (name === 'browse_semantics') {
+      const result = browseLocalSemantics(String(args.query || ''), caller, options, {
+        kind: typeof args.kind === 'string' ? args.kind : 'all',
+        limit: Number(args.limit || 6),
+      });
+      return wrapToolResult(rpcId, result);
+    }
+    if (name === 'resolve_semantics') {
+      const mentions = Array.isArray(args.mentions) ? args.mentions.map(String) : [];
+      const result = resolveLocalSemantics(mentions, caller, options, {
+        context: typeof args.context === 'string' ? args.context : '',
+      });
+      return wrapToolResult(rpcId, result);
+    }
+    if (name === 'execute_sql') {
+      const sql = String(args.sql || '').trim();
+      if (!sql) {
+        return wrapToolResult(rpcId, { error: 'sql 参数不能为空' }, true);
+      }
+      if (!isPgEnvConfigured()) {
+        return wrapToolResult(
+          rpcId,
+          {
+            error:
+              '当前未配置 PG_ONTOLOGY_URL 或 EVO_GATEWAY_URL（Dataphin 网关），暂时无法执行物理库 SQL。',
+            status_code: 503,
+          },
+          true
+        );
+      }
+      const pgRes = await executeGuardedPostgresQuery(sql, caller, {
+        blockSelectStar: options.blockSelectStar,
+        maxRows: 100,
+      });
+      return wrapToolResult(rpcId, pgRes);
+    }
+    if (name === 'get_my_permissions') {
+      const allowedTables: string[] = [];
+      const deniedTables: string[] = [];
+      const columnAccess: Record<string, Record<string, string>> = {};
+      const rowRules: Record<string, unknown> = {};
+      for (const [tblKey, pol] of Object.entries(caller.policies || {})) {
+        if (pol?.visible) allowedTables.push(tblKey);
+        else deniedTables.push(tblKey);
+        columnAccess[tblKey] = { ...(pol?.columns || {}) };
+        if (pol?.rowRule) rowRules[tblKey] = pol.rowRule;
+      }
+      return wrapToolResult(rpcId, {
+        user_id: caller.id,
+        delegation_uid: caller.delegationUid,
+        role: caller.role,
+        allowed_tables: allowedTables.sort(),
+        denied_tables: deniedTables.sort(),
+        column_access: columnAccess,
+        row_rules: rowRules,
+        is_admin_bypass: caller.role === 'admin',
+      });
+    }
+    return wrapToolResult(rpcId, { error: `Unknown tool: ${name}` }, true);
+  } catch (err) {
+    const statusCode = (err as Error & { status?: number }).status || 500;
+    return wrapToolResult(
+      rpcId,
+      { error: (err as Error).message || '工具执行失败', status_code: statusCode },
+      true
+    );
+  }
+}
+
+export async function handleAdminMcpRpc(
+  body: unknown,
+  caller: ServerUserRecord
+) {
+  if (caller.role !== 'admin') {
+    return makeRpcError(null, -32003, '仅管理员（admin）允许访问本体治理与自进化 MCP。');
+  }
+
+  const payload = (body && typeof body === 'object' ? body : {}) as JsonRpcRequest;
+  const rpcId = payload.id;
+  const method = String(payload.method || '');
+  const params =
+    payload.params && typeof payload.params === 'object' ? payload.params : {};
+
+  if (method === 'initialize') {
+    return {
+      jsonrpc: '2.0',
+      id: rpcId ?? null,
+      result: {
+        protocolVersion: String(params.protocolVersion || '2025-06-18'),
+        capabilities: { tools: {} },
+        serverInfo: { name: 'evoontology-admin-mcp', version: '1.0.0' },
+      },
+    };
+  }
+  if (method === 'ping') {
+    return { jsonrpc: '2.0', id: rpcId ?? null, result: {} };
+  }
+  if (method === 'tools/list') {
+    return { jsonrpc: '2.0', id: rpcId ?? null, result: { tools: ADMIN_MCP_TOOLS } };
+  }
+  if (method !== 'tools/call') {
+    return makeRpcError(rpcId, -32601, `Method not found: ${method}`);
+  }
+
+  const name = String(params.name || '');
+  const args =
+    params.arguments && typeof params.arguments === 'object'
+      ? (params.arguments as Record<string, unknown>)
+      : {};
+
+  try {
+    if (name === 'get_ontology_snapshot') {
+      const version = typeof args.version === 'string' && args.version.trim() ? args.version.trim() : undefined;
+      const raw = exportRawVersion(version);
+      const manifest = getLocalManifest(caller, {
+        hideDeniedColumns: false,
+        disableSensitiveSamples: false,
+      });
+      return wrapToolResult(rpcId, {
+        ...raw,
+        available_versions: manifest.available_versions,
+        counts: {
+          terms: raw.terms.length,
+          mappings: raw.mappings.length,
+          relations: raw.relations.length,
+          constraints: raw.constraints.length,
+          evidence: raw.evidence.length,
+        },
+      });
+    }
+
+    if (name === 'upsert_ontology_item') {
+      const family = String(args.family || '');
+      const record =
+        args.record && typeof args.record === 'object' && !Array.isArray(args.record)
+          ? (args.record as Record<string, unknown>)
+          : null;
+      if (!record || !String(record.id || '').trim()) {
+        return wrapToolResult(rpcId, { error: 'record 对象必须包含非空的 id 字段' }, true);
+      }
+      const staged = stageLocalProposal(caller, {
+        family,
+        operation: 'upsert',
+        record,
+        reason: typeof args.reason === 'string' ? args.reason : '管理员 MCP 更新本体',
+      });
+      const publishNow = args.publish_immediately !== false;
+      if (publishNow) {
+        const published = publishLocalProposal(staged.id, caller.delegationUid);
+        return wrapToolResult(rpcId, { mode: 'published', proposal: published });
+      }
+      return wrapToolResult(rpcId, { mode: 'staged', proposal: staged });
+    }
+
+    if (name === 'delete_ontology_item') {
+      const family = String(args.family || '');
+      const id = String(args.id || '').trim();
+      if (!id) {
+        return wrapToolResult(rpcId, { error: 'id 不能为空' }, true);
+      }
+      const staged = stageLocalProposal(caller, {
+        family,
+        operation: 'delete',
+        record: { id },
+        reason: typeof args.reason === 'string' ? args.reason : '管理员 MCP 删除本体项',
+      });
+      const publishNow = args.publish_immediately !== false;
+      if (publishNow) {
+        const published = publishLocalProposal(staged.id, caller.delegationUid);
+        return wrapToolResult(rpcId, { mode: 'published', proposal: published });
+      }
+      return wrapToolResult(rpcId, { mode: 'staged', proposal: staged });
+    }
+
+    if (name === 'list_evolution_proposals') {
+      const statusFilter = String(args.status || 'all');
+      const all = listLocalProposals();
+      const filtered =
+        statusFilter === 'all' ? all : all.filter((p) => p.status === statusFilter);
+      return wrapToolResult(rpcId, { total: filtered.length, proposals: filtered });
+    }
+
+    if (name === 'publish_evolution_proposal') {
+      const proposalId = String(args.proposal_id || '').trim();
+      const published = publishLocalProposal(proposalId, caller.delegationUid);
+      return wrapToolResult(rpcId, { proposal: published });
+    }
+
+    if (name === 'reject_evolution_proposal') {
+      const proposalId = String(args.proposal_id || '').trim();
+      const rejected = rejectLocalProposal(proposalId, caller.delegationUid);
+      return wrapToolResult(rpcId, { proposal: rejected });
+    }
+
+    if (name === 'import_ontology_bundle') {
+      const content = String(args.content || '');
+      const format = (typeof args.format === 'string' ? args.format : 'auto') as ExternalOntologyFormat;
+      const bundle = parseExternalOntology(content, format);
+      const totalItems =
+        bundle.terms.length +
+        bundle.mappings.length +
+        bundle.relations.length +
+        bundle.constraints.length;
+      const committed =
+        Boolean(args.commit) && totalItems > 0
+          ? commitLocalBundle(bundle, caller.delegationUid)
+          : null;
+      return wrapToolResult(rpcId, { bundle, committed });
+    }
+
+    if (name === 'introspect_postgres_schema') {
+      if (!isPgEnvConfigured()) {
+        return wrapToolResult(
+          rpcId,
+          { error: '服务端未配置 PG_ONTOLOGY_URL，无法执行 PostgreSQL 只读探查。' },
+          true
+        );
+      }
+      // Strictly use server env PG_ONTOLOGY_URL (never accept arbitrary host/credentials via MCP)
+      const bundle = await introspectPostgresSchema({
+        useEnv: true,
+        schema: typeof args.schema === 'string' && args.schema.trim() ? args.schema.trim() : 'public',
+        tableFilter: typeof args.table_filter === 'string' ? args.table_filter : '',
+        maxTables: Number(args.max_tables || 30),
+      });
+      const committed =
+        Boolean(args.commit) && bundle.tables_scanned > 0
+          ? commitLocalBundle(bundle, caller.delegationUid)
+          : null;
+      return wrapToolResult(rpcId, { bundle, committed });
+    }
+
+    if (name === 'run_trajectory_evolution') {
+      const run = await runOfflineEvolutionLoop({
+        adminUser: caller,
+        rounds: Number(args.rounds || 2),
+        minConfidence: Number(args.min_confidence ?? 0.7),
+        maxTrajectories: Number(args.max_trajectories || 40),
+        mode: args.mode === 'auto_publish' ? 'auto_publish' : 'stage_proposals',
+      });
+      return wrapToolResult(rpcId, { run });
+    }
+
+    if (name === 'list_evolution_runs') {
+      return wrapToolResult(rpcId, {
+        trajectory_stats: computeTrajectoryStats(),
+        runs: listEvolutionRuns(),
+      });
+    }
+
+    return wrapToolResult(rpcId, { error: `Unknown admin tool: ${name}` }, true);
+  } catch (err) {
+    const statusCode = (err as Error & { status?: number }).status || 500;
+    return wrapToolResult(
+      rpcId,
+      { error: (err as Error).message || '管理员 MCP 工具执行失败', status_code: statusCode },
+      true
+    );
+  }
+}

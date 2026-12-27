@@ -74,6 +74,7 @@ import {
   runOfflineEvolutionLoop,
   syncTrajectoriesFromAuditLogs,
 } from './server/evolutionEngine.ts';
+import { handleAdminMcpRpc, handleUserMcpRpc } from './server/mcpHandlers.ts';
 
 dotenv.config();
 
@@ -1303,8 +1304,41 @@ async function startServer(): Promise<void> {
     }
   };
 
-  app.post('/mcp', requireAuth, (req, res) => {
-    void forwardToEvo(req, res, '/mcp');
+  // User Q&A MCP (read-only ontology browsing/resolution + guarded SQL + permissions)
+  app.post('/mcp', requireAuth, async (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      await forwardToEvo(req, res, '/mcp');
+      return;
+    }
+    try {
+      const state = loadState();
+      const rpcRes = await handleUserMcpRpc(req.body, req.caller!.user, {
+        hideDeniedColumns: state.simulatorOptions.enableMetadataPrefilter,
+        disableSensitiveSamples: state.simulatorOptions.disableSensitiveSamples,
+        blockSelectStar: state.simulatorOptions.blockSelectStar,
+      });
+      res.json(rpcRes);
+    } catch (err) {
+      res.status(500).json({
+        jsonrpc: '2.0',
+        id: req.body?.id ?? null,
+        error: { code: -32603, message: (err as Error).message || 'MCP 服务异常' },
+      });
+    }
+  });
+
+  // Admin Ontology Governance & Self-Evolution MCP (strictly admin role only)
+  app.post('/mcp/admin', requireAuth, requireRole('admin'), async (req, res) => {
+    try {
+      const rpcRes = await handleAdminMcpRpc(req.body, req.caller!.user);
+      res.json(rpcRes);
+    } catch (err) {
+      res.status(500).json({
+        jsonrpc: '2.0',
+        id: req.body?.id ?? null,
+        error: { code: -32603, message: (err as Error).message || '管理员 MCP 服务异常' },
+      });
+    }
   });
 
   app.get('/api/evo/manifest', requireAuth, (req, res) => {

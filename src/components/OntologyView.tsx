@@ -677,6 +677,7 @@ export function OntologyView({
         <McpConfigPanel
           version={snapshot?.version || ''}
           source={snapshot?.source}
+          isAdmin={isAdmin}
           onClose={() => setMcpPanelOpen(false)}
         />
       )}
