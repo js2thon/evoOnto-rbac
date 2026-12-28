@@ -17,8 +17,9 @@ import {
 import { parseExternalOntology, type ExternalOntologyFormat } from './ontologyImporter.ts';
 import { introspectPostgresSchema, isPgEnvConfigured } from './pgIntrospector.ts';
 import { executeGuardedPostgresQuery } from './pgQueryExecutor.ts';
-import { loadState, type ServerUserRecord } from './store.ts';
+import { loadState, saveState, type ServerUserRecord } from './store.ts';
 import { resolveTableDomain } from './semanticPolicy.ts';
+import type { AuditLogEntry, AuthMethod, DecisionStatus } from '../src/types/governance.ts';
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -76,6 +77,10 @@ export const USER_MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         sql: { type: 'string', description: 'Read-only SELECT query with explicit column list' },
+        question: {
+          type: 'string',
+          description: 'Optional natural-language business question that triggered this SQL query.',
+        },
       },
       required: ['sql'],
     },
@@ -238,6 +243,44 @@ function makeRpcError(id: string | number | null | undefined, code: number, mess
   };
 }
 
+function appendMcpAuditLog(entry: {
+  caller: ServerUserRecord;
+  authMethod: AuthMethod;
+  question: string;
+  sql: string;
+  targetTables: string[];
+  delegationEnabled: boolean;
+  decision: DecisionStatus;
+  httpStatus: 200 | 403;
+  returnedRows: number;
+  summary: string;
+}) {
+  try {
+    const state = loadState();
+    const record: AuditLogEntry = {
+      id: `aud_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      userName: entry.caller.name,
+      delegationUid: entry.caller.delegationUid,
+      role: entry.caller.role,
+      authMethod: entry.authMethod,
+      targetTables: entry.targetTables,
+      question: entry.question,
+      sql: entry.sql,
+      delegationEnabled: entry.delegationEnabled,
+      decision: entry.decision,
+      httpStatus: entry.httpStatus,
+      returnedRows: entry.returnedRows,
+      summary: entry.summary,
+      isBaseline: false,
+    };
+    state.auditLogs = [record, ...state.auditLogs].slice(0, 200);
+    saveState(state);
+  } catch {
+    // Do not fail MCP response if audit persistence fails
+  }
+}
+
 export async function handleUserMcpRpc(
   body: unknown,
   caller: ServerUserRecord,
@@ -245,6 +288,8 @@ export async function handleUserMcpRpc(
     hideDeniedColumns: boolean;
     disableSensitiveSamples: boolean;
     blockSelectStar: boolean;
+    authMethod?: AuthMethod;
+    enableJdbcDelegation?: boolean;
   }
 ) {
   const payload = (body && typeof body === 'object' ? body : {}) as JsonRpcRequest;
@@ -297,25 +342,84 @@ export async function handleUserMcpRpc(
     }
     if (name === 'execute_sql') {
       const sql = String(args.sql || '').trim();
+      const question = String(args.question || '').trim() || 'MCP execute_sql 调用';
+      const authMethod: AuthMethod = options.authMethod || 'mcp_oauth_bearer';
+      const delegationEnabled = options.enableJdbcDelegation !== false;
       if (!sql) {
         return wrapToolResult(rpcId, { error: 'sql 参数不能为空' }, true);
       }
       if (!isPgEnvConfigured()) {
+        const errMsg =
+          '当前未配置 PG_ONTOLOGY_URL 或 EVO_GATEWAY_URL（Dataphin 网关），暂时无法执行物理库 SQL。';
+        appendMcpAuditLog({
+          caller,
+          authMethod,
+          question,
+          sql,
+          targetTables: [],
+          delegationEnabled,
+          decision: 'deny',
+          httpStatus: 403,
+          returnedRows: 0,
+          summary: errMsg,
+        });
         return wrapToolResult(
           rpcId,
           {
-            error:
-              '当前未配置 PG_ONTOLOGY_URL 或 EVO_GATEWAY_URL（Dataphin 网关），暂时无法执行物理库 SQL。',
+            error: errMsg,
             status_code: 503,
           },
           true
         );
       }
-      const pgRes = await executeGuardedPostgresQuery(sql, caller, {
-        blockSelectStar: options.blockSelectStar,
-        maxRows: 100,
-      });
-      return wrapToolResult(rpcId, pgRes);
+      try {
+        const pgRes = await executeGuardedPostgresQuery(sql, caller, {
+          blockSelectStar: options.blockSelectStar,
+          maxRows: 100,
+        });
+        const isFiltered =
+          pgRes.masked_columns.length > 0 || pgRes.applied_row_filters.length > 0;
+        const details: string[] = [`MCP execute_sql · 返回 ${pgRes.row_count} 行`];
+        if (pgRes.masked_columns.length > 0) {
+          details.push(`脱敏列: ${pgRes.masked_columns.join(', ')}`);
+        }
+        if (pgRes.applied_row_filters.length > 0) {
+          details.push(`行级过滤: ${pgRes.applied_row_filters.join('; ')}`);
+        }
+        appendMcpAuditLog({
+          caller,
+          authMethod,
+          question,
+          sql: pgRes.executed_sql || sql,
+          targetTables: pgRes.referenced_tables,
+          delegationEnabled,
+          decision: isFiltered ? 'filtered' : 'allow',
+          httpStatus: 200,
+          returnedRows: pgRes.row_count,
+          summary: details.join(' · '),
+        });
+        return wrapToolResult(rpcId, pgRes);
+      } catch (pgErr) {
+        const statusCode = (pgErr as Error & { status?: number }).status || 500;
+        const errMsg = (pgErr as Error).message || '工具执行失败';
+        appendMcpAuditLog({
+          caller,
+          authMethod,
+          question,
+          sql,
+          targetTables: [],
+          delegationEnabled,
+          decision: statusCode === 403 ? 'deny' : 'filtered',
+          httpStatus: statusCode === 403 ? 403 : 200,
+          returnedRows: 0,
+          summary: errMsg,
+        });
+        return wrapToolResult(
+          rpcId,
+          { error: errMsg, status_code: statusCode },
+          true
+        );
+      }
     }
     if (name === 'get_my_permissions') {
       const allowedTables: string[] = [];

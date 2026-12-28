@@ -1482,6 +1482,8 @@ async function startServer(): Promise<void> {
         hideDeniedColumns: state.simulatorOptions.enableMetadataPrefilter,
         disableSensitiveSamples: state.simulatorOptions.disableSensitiveSamples,
         blockSelectStar: state.simulatorOptions.blockSelectStar,
+        authMethod: req.caller!.authMethod,
+        enableJdbcDelegation: state.simulatorOptions.enableJdbcDelegation,
       });
       res.json(rpcRes);
     } catch (err) {

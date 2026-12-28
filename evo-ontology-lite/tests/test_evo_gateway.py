@@ -210,6 +210,24 @@ class TestPolicyStoreAndSqliteExecutor(unittest.TestCase):
         with self.assertRaises(sqlite3.DatabaseError):
             executor.execute_query("DELETE FROM orders", caller)
 
+    def test_audit_records_question(self) -> None:
+        audit_file = self.tmpdir / "evo-audit.jsonl"
+        store = GovernancePolicyStore(self.state_file, audit_file)
+        caller = CallerContext("u-sales", "viewer", "SOURCE_USER_ID", "EMP_S01")
+        store.record_audit(
+            caller=caller,
+            action="execute_sql",
+            decision="allow",
+            reason_code="OK",
+            question="华东大区订单总额是多少？",
+            detail="SELECT gmv_amount FROM dw_sales.dws_order_summary",
+            tables=["dw_sales.dws_order_summary"],
+            row_count=2,
+        )
+        entries = store.list_audit(limit=10)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["question"], "华东大区订单总额是多少？")
+
     def test_hmac_signature_check(self) -> None:
         os.environ["AUTO_ONTOLOGY_INTERNAL_SIGNING_SECRET"] = "evo-test-secret"
         try:

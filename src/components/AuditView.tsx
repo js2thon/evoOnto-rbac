@@ -128,7 +128,7 @@ export function AuditView({ logs, onClearLogs }: AuditViewProps) {
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="搜索用户名、delegation_uid、表名或 SQL..."
+            placeholder="搜索用户名、delegation_uid、用户提问、表名或 SQL..."
             className="w-full pl-9 pr-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
           />
         </div>
@@ -172,11 +172,12 @@ export function AuditView({ logs, onClearLogs }: AuditViewProps) {
       ) : (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
           <div className="xl:col-span-8 bg-white border border-slate-200 rounded-xl overflow-x-auto">
-            <table className="w-full text-left border-collapse min-w-[680px]">
+            <table className="w-full text-left border-collapse min-w-[820px]">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-600">
                   <th className="py-2.5 px-4">时间</th>
                   <th className="py-2.5 px-4">用户 / delegation_uid</th>
+                  <th className="py-2.5 px-4">用户提问</th>
                   <th className="py-2.5 px-4">目标表</th>
                   <th className="py-2.5 px-4">校验结果</th>
                   <th className="py-2.5 px-4 text-right">返回行</th>
@@ -200,6 +201,11 @@ export function AuditView({ logs, onClearLogs }: AuditViewProps) {
                         <p className="font-medium text-slate-900">{log.userName}</p>
                         <p className="font-mono text-[11px] text-slate-500">
                           {log.delegationEnabled ? log.delegationUid : 'PUBLIC_AK (未代理)'}
+                        </p>
+                      </td>
+                      <td className="py-3 px-4 max-w-[220px]">
+                        <p className="text-slate-800 truncate" title={log.question || ''}>
+                          {log.question || '—'}
                         </p>
                       </td>
                       <td className="py-3 px-4 font-mono text-slate-700">
@@ -257,7 +263,7 @@ export function AuditView({ logs, onClearLogs }: AuditViewProps) {
 
               <div className="space-y-1">
                 <p className="text-xs text-slate-500">用户提问</p>
-                <p className="text-xs text-slate-800 leading-relaxed">{activeLog.question}</p>
+                <p className="text-xs text-slate-800 leading-relaxed">{activeLog.question || '—'}</p>
               </div>
 
               <div className="space-y-1">

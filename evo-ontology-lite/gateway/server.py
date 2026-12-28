@@ -59,7 +59,7 @@ def _require_admin(caller: CallerContext) -> None:
         raise HTTPException(status_code=403, detail="Admin role required")
 
 
-def _execute_guarded_sql(sql: str, caller: CallerContext) -> dict[str, Any]:
+def _execute_guarded_sql(sql: str, caller: CallerContext, question: str = "") -> dict[str, Any]:
     policy = policy_store.resolve_policy(caller)
     opts = policy_store.get_options()
     dialect = "sqlite" if EXECUTION_BACKEND == "sqlite" else "spark"
@@ -78,6 +78,7 @@ def _execute_guarded_sql(sql: str, caller: CallerContext) -> dict[str, Any]:
             action="execute_sql",
             decision="deny",
             reason_code=exc.code,
+            question=question,
             detail=str(exc),
         )
         raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -90,6 +91,7 @@ def _execute_guarded_sql(sql: str, caller: CallerContext) -> dict[str, Any]:
             action="execute_sql",
             decision="deny",
             reason_code=exc.code,
+            question=question,
             detail=str(exc),
             tables=tables,
         )
@@ -109,6 +111,7 @@ def _execute_guarded_sql(sql: str, caller: CallerContext) -> dict[str, Any]:
         action="execute_sql",
         decision="allow",
         reason_code="OK",
+        question=question,
         detail=safe_sql,
         tables=tables,
         masked_columns=raw_result["masked_columns"],
@@ -133,6 +136,7 @@ class ResolveBody(BaseModel):
 
 class SqlBody(BaseModel):
     sql: str
+    question: str = ""
 
 
 class ProposalBody(BaseModel):
@@ -210,6 +214,7 @@ def api_browse(request: Request, body: BrowseBody) -> dict[str, Any]:
         action="browse_semantics",
         decision="allow",
         reason_code="OK",
+        question=body.query,
         detail=body.query,
         hidden_items=res["hidden_items_for_caller"],
     )
@@ -235,6 +240,7 @@ def api_resolve(request: Request, body: ResolveBody) -> dict[str, Any]:
         action="resolve_semantics",
         decision="allow",
         reason_code="OK",
+        question=body.context or ",".join(body.mentions),
         detail=",".join(body.mentions),
         hidden_items=res["hidden_items_for_caller"],
     )
@@ -244,7 +250,7 @@ def api_resolve(request: Request, body: ResolveBody) -> dict[str, Any]:
 @app.post("/api/evo/sql")
 def api_sql(request: Request, body: SqlBody) -> dict[str, Any]:
     caller = _authenticate(request)
-    return _execute_guarded_sql(body.sql, caller)
+    return _execute_guarded_sql(body.sql, caller, question=body.question)
 
 
 @app.get("/api/evo/evolution/proposals")
@@ -362,7 +368,10 @@ MCP_TOOLS = [
         "description": "Execute a validated read-only SQL query via Dataphin JDBC Delegation (enforces column visibility, masking, and RLS).",
         "inputSchema": {
             "type": "object",
-            "properties": {"sql": {"type": "string"}},
+            "properties": {
+                "sql": {"type": "string"},
+                "question": {"type": "string"},
+            },
             "required": ["sql"],
         },
     },
@@ -424,7 +433,11 @@ async def mcp_endpoint(request: Request) -> dict[str, Any]:
                     disable_sensitive_samples=opts["disable_sensitive_samples"],
                 )
             elif name == "execute_sql":
-                result = _execute_guarded_sql(str(args.get("sql") or ""), caller)
+                result = _execute_guarded_sql(
+                    str(args.get("sql") or ""),
+                    caller,
+                    question=str(args.get("question") or ""),
+                )
             elif name == "get_my_permissions":
                 result = {
                     "user_id": caller.user_id,
