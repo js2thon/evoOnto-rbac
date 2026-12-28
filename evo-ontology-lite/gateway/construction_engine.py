@@ -46,6 +46,31 @@ for _grp in _SYNONYM_GROUPS:
     for _w in _s:
         _SYN_MAP[_w] = _s
 
+_CUSTOM_SYN_MAP: dict[str, set[str]] = {}
+
+
+def set_runtime_custom_synonyms(custom_groups: list[list[str]] | tuple[tuple[str, ...], ...]) -> None:
+    """Register custom bilingual synonym groups merged with built-in groups."""
+    global _CUSTOM_SYN_MAP
+    next_map: dict[str, set[str]] = {}
+    for grp in custom_groups or []:
+        words = {str(w or "").strip().lower() for w in grp if str(w or "").strip()}
+        if len(words) < 2:
+            continue
+        for w in words:
+            merged = next_map.setdefault(w, set())
+            merged.update(words)
+    _CUSTOM_SYN_MAP = next_map
+
+
+def _effective_syn_terms(tok: str) -> set[str]:
+    out: set[str] = set()
+    if tok in _SYN_MAP:
+        out.update(_SYN_MAP[tok])
+    if tok in _CUSTOM_SYN_MAP:
+        out.update(_CUSTOM_SYN_MAP[tok])
+    return out
+
 
 def _ngram_vec(text: str) -> dict[str, float]:
     clean = re.sub(r"[\s_\-./]+", "", str(text or "").lower())
@@ -76,13 +101,14 @@ def _similarity(a: str, b: str) -> float:
     nb = sum(v * v for v in vb.values()) ** 0.5
     vec_sim = dot / (na * nb) if na and nb else 0.0
 
-    ta = set(re.findall(r"[a-z0-9\u4e00-\u9fff]{2,}", al.replace("_", " ")))
-    tb = set(re.findall(r"[a-z0-9\u4e00-\u9fff]{2,}", bl.replace("_", " ")))
+    ta = set(re.findall(r"[a-z0-9_\u4e00-\u9fff]{2,}", al)) | set(re.findall(r"[a-z0-9\u4e00-\u9fff]{2,}", al.replace("_", " ")))
+    tb = set(re.findall(r"[a-z0-9_\u4e00-\u9fff]{2,}", bl)) | set(re.findall(r"[a-z0-9\u4e00-\u9fff]{2,}", bl.replace("_", " ")))
     exp_a = set(ta)
     for tok in ta:
-        if tok in _SYN_MAP:
-            exp_a.update(_SYN_MAP[tok])
-    syn_exact = any(tok in _SYN_MAP and tok in exp_a for tok in tb)
+        syns = _effective_syn_terms(tok)
+        if syns:
+            exp_a.update(syns)
+    syn_exact = any(bool(_effective_syn_terms(tok)) and tok in exp_a for tok in tb)
     overlap = len(exp_a & tb) / max(1.0, (len(tb) * max(1, len(ta))) ** 0.5) if tb else 0.0
     substr_bonus = 0.25 if (al in bl or bl in al) else 0.0
     syn_bonus = 0.6 if syn_exact else 0.0

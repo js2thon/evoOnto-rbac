@@ -16,6 +16,9 @@ export interface GoldenEvalCase {
   expectedConstraints: string[];
   pathSource?: string;
   pathTarget?: string;
+  expectMetricFilter?: string;
+  expectMaskedColumn?: string;
+  expectDerivedFormula?: string;
   createdAt: string;
 }
 
@@ -26,6 +29,9 @@ export interface EvalCaseOutcome {
   termRecall: number;
   constraintRecall: number;
   pathOk: boolean;
+  metricFilterOk: boolean;
+  maskingOk: boolean;
+  formulaOk: boolean;
   missingTerms: string[];
   missingConstraints: string[];
 }
@@ -78,6 +84,9 @@ export function addGoldenEvalCase(
     expectedConstraints?: string[];
     pathSource?: string;
     pathTarget?: string;
+    expectMetricFilter?: string;
+    expectMaskedColumn?: string;
+    expectDerivedFormula?: string;
   }
 ): GoldenEvalCase {
   const q = String(input.question || '').trim();
@@ -91,6 +100,9 @@ export function addGoldenEvalCase(
       .filter(Boolean),
     pathSource: input.pathSource?.trim() || undefined,
     pathTarget: input.pathTarget?.trim() || undefined,
+    expectMetricFilter: input.expectMetricFilter?.trim() || undefined,
+    expectMaskedColumn: input.expectMaskedColumn?.trim() || undefined,
+    expectDerivedFormula: input.expectDerivedFormula?.trim() || undefined,
     createdAt: new Date().toISOString(),
   };
   const list = loadGoldenEvalCases(wsDir);
@@ -188,7 +200,46 @@ export function evaluateOntologyVersion(
         ? findOntologyPaths(records, c.pathSource, c.pathTarget, 4).join_path_found
         : true;
 
-    const passed = termRecall === 1 && constraintRecall === 1 && pathOk;
+    const metricFilterOk = c.expectMetricFilter
+      ? (records.constraints || []).some((con) => {
+          const flt = String(con.sql_filter || con.default_where || '').trim().toLowerCase();
+          return flt.includes(c.expectMetricFilter!.trim().toLowerCase());
+        })
+      : true;
+
+    const maskingOk = c.expectMaskedColumn
+      ? (records.constraints || []).some((con) => {
+          const ctype = String(con.constraint_type || '').toLowerCase();
+          const tgt = String(con.target || '').toLowerCase();
+          const desc = String(con.description || '').toLowerCase();
+          const colLow = c.expectMaskedColumn!.trim().toLowerCase();
+          return (
+            (ctype === 'privacy' || ctype === 'security') &&
+            (tgt.includes(colLow) || desc.includes(colLow))
+          );
+        }) ||
+        (records.mappings || []).some(
+          (m) =>
+            String(m.column || '').toLowerCase() === c.expectMaskedColumn!.trim().toLowerCase() &&
+            m.masked_for_user === true
+        )
+      : true;
+
+    const formulaOk = c.expectDerivedFormula
+      ? terms.some(
+          (t) =>
+            typeof t.formula === 'string' &&
+            t.formula.toLowerCase().includes(c.expectDerivedFormula!.trim().toLowerCase())
+        )
+      : true;
+
+    const passed =
+      termRecall === 1 &&
+      constraintRecall === 1 &&
+      pathOk &&
+      metricFilterOk &&
+      maskingOk &&
+      formulaOk;
     return {
       id: c.id,
       question: c.question,
@@ -196,6 +247,9 @@ export function evaluateOntologyVersion(
       termRecall: Number(termRecall.toFixed(2)),
       constraintRecall: Number(constraintRecall.toFixed(2)),
       pathOk,
+      metricFilterOk,
+      maskingOk,
+      formulaOk,
       missingTerms,
       missingConstraints,
     };

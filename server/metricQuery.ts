@@ -1,4 +1,4 @@
-import { getLocalWorkspaceSnapshot } from './evoWorkspace.ts';
+import { exportRawVersion, getLocalWorkspaceSnapshot } from './evoWorkspace.ts';
 import { isPgEnvConfigured } from './pgIntrospector.ts';
 import { executeGuardedPostgresQuery } from './pgQueryExecutor.ts';
 import { isValidSqlIdentifier } from './policyMatch.ts';
@@ -108,8 +108,9 @@ export function listAuthorizedMetrics(
     if (id) termsById.set(id, t);
   }
 
-  // Collect all authorized columns per table so group_by/filters only use visible columns
+  // Collect authorized columns (for user group_by/filters) AND raw schema columns (for mandatory default_filters)
   const colsByTable = new Map<string, Set<string>>();
+  const rawColsByTable = new Map<string, Set<string>>();
   for (const m of snap.mappings) {
     const tbl = String(m.table || '').trim();
     const col = String(m.column || '').trim();
@@ -117,9 +118,27 @@ export function listAuthorizedMetrics(
     const set = colsByTable.get(tbl.toLowerCase()) || new Set<string>();
     set.add(col);
     colsByTable.set(tbl.toLowerCase(), set);
+    const rset = rawColsByTable.get(tbl.toLowerCase()) || new Set<string>();
+    rset.add(col);
+    rawColsByTable.set(tbl.toLowerCase(), rset);
+  }
+  const rawSnap = exportRawVersion(snap.version);
+  for (const m of rawSnap.mappings || []) {
+    const tbl = String(m.table || '').trim();
+    const col = String(m.column || '').trim();
+    if (!tbl || !col || !isSafeTableRef(tbl) || !isValidSqlIdentifier(col)) continue;
+    const rset = rawColsByTable.get(tbl.toLowerCase()) || new Set<string>();
+    rset.add(col);
+    rawColsByTable.set(tbl.toLowerCase(), rset);
   }
   for (const tblDef of ONTOLOGY_TABLES) {
     const key = tblDef.fullName.toLowerCase();
+    const rset = rawColsByTable.get(key) || new Set<string>();
+    for (const c of tblDef.columns) {
+      if (isValidSqlIdentifier(c.name)) rset.add(c.name);
+    }
+    rawColsByTable.set(key, rset);
+
     const pol = caller.policies?.[tblDef.id];
     const allowedByPolicy = caller.role === 'admin' || Boolean(pol?.visible);
     if (!allowedByPolicy) continue;
@@ -161,14 +180,18 @@ export function listAuthorizedMetrics(
 
     const boundConstraints: string[] = [];
     const defaultFilters: string[] = [];
+    const rawCols = rawColsByTable.get(tbl.toLowerCase()) || tblCols;
+    const rawColsLower = new Set(Array.from(rawCols).map((c) => c.toLowerCase()));
     for (const c of snap.constraints) {
       const tgt = String(c.target || '').trim();
       if (tgt !== termId) continue;
       boundConstraints.push(String(c.id || c.description || ''));
       const sqlFlt = String(c.sql_filter || c.default_where || '').trim();
       if (sqlFlt && SAFE_SIMPLE_FILTER_RE.test(sqlFlt)) {
+        // Validate against raw schema columns so mandatory business filters are NEVER
+        // silently dropped when a non-admin role hides the filter column.
         const fltCol = sqlFlt.split(/\s+/)[0].toLowerCase();
-        if (dims.some((d) => d.toLowerCase() === fltCol)) {
+        if (rawColsLower.has(fltCol)) {
           defaultFilters.push(sqlFlt);
         }
       }
@@ -236,6 +259,275 @@ function appendMetricAuditLog(entry: {
   } catch {
     // Do not block query result if audit persistence fails
   }
+}
+
+function formatTimeBucket(rawVal: unknown, grain: MetricTimeGrain): string {
+  const s = String(rawVal ?? '').trim();
+  if (!s) return 'unknown';
+  const d = new Date(s.replace(' ', 'T'));
+  if (Number.isNaN(d.getTime())) return s;
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  if (grain === 'year') return `${y}-01-01`;
+  if (grain === 'quarter') {
+    const qm = String(Math.floor(d.getUTCMonth() / 3) * 3 + 1).padStart(2, '0');
+    return `${y}-${qm}-01`;
+  }
+  if (grain === 'month') return `${y}-${m}-01`;
+  if (grain === 'week') {
+    const tmp = new Date(Date.UTC(y, d.getUTCMonth(), d.getUTCDate()));
+    const dow = tmp.getUTCDay() || 7;
+    tmp.setUTCDate(tmp.getUTCDate() - dow + 1);
+    return tmp.toISOString().slice(0, 10);
+  }
+  return `${y}-${m}-${day}`;
+}
+
+function evalSimplePredicate(row: Record<string, unknown>, expr: string): boolean {
+  const cleaned = expr.trim().replace(/^\(|\)$/g, '').trim();
+  if (!cleaned) return true;
+  const inMatch = cleaned.match(/^([a-zA-Z_][a-zA-Z0-9_]*)\s+IN\s*\((.+)\)$/i);
+  if (inMatch) {
+    const key = Object.keys(row).find((k) => k.toLowerCase() === inMatch[1].toLowerCase());
+    if (!key) return false;
+    const rawVal = row[key];
+    const items = inMatch[2]
+      .split(',')
+      .map((s) => s.trim().replace(/^'|'$/g, '').replace(/''/g, "'"));
+    return items.some((it) => String(rawVal ?? '') === it);
+  }
+  const m = cleaned.match(/^([a-zA-Z_][a-zA-Z0-9_]*)\s*(=|!=|<>|>=|<=|>|<)\s*(.+)$/);
+  if (!m) return true;
+  const key = Object.keys(row).find((k) => k.toLowerCase() === m[1].toLowerCase());
+  if (!key) return false;
+  const op = m[2];
+  const rawRhs = m[3].trim().replace(/^'|'$/g, '').replace(/''/g, "'");
+  const lhsVal = row[key];
+  const lNum = Number(lhsVal);
+  const rNum = Number(rawRhs);
+  const numeric = Number.isFinite(lNum) && Number.isFinite(rNum) && rawRhs !== '';
+  if (op === '=') return numeric ? lNum === rNum : String(lhsVal ?? '') === rawRhs;
+  if (op === '!=' || op === '<>') return numeric ? lNum !== rNum : String(lhsVal ?? '') !== rawRhs;
+  if (op === '>') return numeric ? lNum > rNum : String(lhsVal ?? '') > rawRhs;
+  if (op === '>=') return numeric ? lNum >= rNum : String(lhsVal ?? '') >= rawRhs;
+  if (op === '<') return numeric ? lNum < rNum : String(lhsVal ?? '') < rawRhs;
+  if (op === '<=') return numeric ? lNum <= rNum : String(lhsVal ?? '') <= rawRhs;
+  return true;
+}
+
+function evalAggregateCall(fn: string, argRaw: string, rows: Record<string, unknown>[]): number {
+  const upperFn = fn.toUpperCase();
+  const isDistinct = /^\s*DISTINCT\s+/i.test(argRaw);
+  const colExpr = argRaw.replace(/^\s*DISTINCT\s+/i, '').trim();
+  if (upperFn === 'COUNT') {
+    if (colExpr === '*') return rows.length;
+    const vals = rows
+      .map((r) => {
+        const k = Object.keys(r).find((x) => x.toLowerCase() === colExpr.toLowerCase());
+        return k ? r[k] : undefined;
+      })
+      .filter((v) => v !== undefined && v !== null && v !== '');
+    return isDistinct ? new Set(vals.map(String)).size : vals.length;
+  }
+  const nums = rows
+    .map((r) => {
+      const k = Object.keys(r).find((x) => x.toLowerCase() === colExpr.toLowerCase());
+      const v = k ? Number(r[k]) : NaN;
+      return Number.isFinite(v) ? v : null;
+    })
+    .filter((v): v is number => v !== null);
+  if (nums.length === 0) return 0;
+  const effective = isDistinct ? Array.from(new Set(nums)) : nums;
+  if (upperFn === 'SUM') return effective.reduce((a, b) => a + b, 0);
+  if (upperFn === 'AVG') return effective.reduce((a, b) => a + b, 0) / effective.length;
+  if (upperFn === 'MIN') return Math.min(...effective);
+  if (upperFn === 'MAX') return Math.max(...effective);
+  return 0;
+}
+
+/**
+ * Safe recursive-descent arithmetic evaluator for pre-validated derived metric expressions.
+ * Zero eval() / new Function().
+ */
+function evalSafeMetricFormula(expr: string, rows: Record<string, unknown>[]): number | null {
+  // Replace aggregate calls with numeric literals computed from rows
+  const replaced = expr.replace(
+    /\b(SUM|AVG|COUNT|MIN|MAX)\s*\(\s*([^()]+?)\s*\)/gi,
+    (_m, fn: string, arg: string) => String(evalAggregateCall(fn, arg, rows))
+  );
+  // Tokenize numbers, operators, parens, commas, NULLIF, COALESCE, ABS, ROUND
+  const tokens: string[] = [];
+  const tokRe = /\s*([A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?|[+\-*/(),])\s*/g;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  while ((match = tokRe.exec(replaced)) !== null) {
+    if (match.index !== lastIdx) return null;
+    tokens.push(match[1]);
+    lastIdx = tokRe.lastIndex;
+  }
+  if (lastIdx !== replaced.length) return null;
+
+  let pos = 0;
+  const peek = () => tokens[pos];
+  const consume = () => tokens[pos++];
+
+  const parseExpr = (): number | null => {
+    let left = parseTerm();
+    if (left === null) return null;
+    while (peek() === '+' || peek() === '-') {
+      const op = consume();
+      const right = parseTerm();
+      if (right === null) return null;
+      left = op === '+' ? left + right : left - right;
+    }
+    return left;
+  };
+  const parseTerm = (): number | null => {
+    let left = parseFactor();
+    if (left === null) return null;
+    while (peek() === '*' || peek() === '/') {
+      const op = consume();
+      const right = parseFactor();
+      if (right === null) return null;
+      if (op === '/') left = right === 0 || !Number.isFinite(right) ? NaN : left / right;
+      else left = left * right;
+    }
+    return left;
+  };
+  const parseFactor = (): number | null => {
+    const tk = peek();
+    if (!tk) return null;
+    if (tk === '-') {
+      consume();
+      const v = parseFactor();
+      return v === null ? null : -v;
+    }
+    if (tk === '(') {
+      consume();
+      const v = parseExpr();
+      if (consume() !== ')') return null;
+      return v;
+    }
+    if (/^\d+(?:\.\d+)?$/.test(tk)) {
+      consume();
+      return Number(tk);
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(tk)) {
+      const fn = consume().toUpperCase();
+      if (consume() !== '(') return null;
+      const args: (number | null)[] = [];
+      if (peek() !== ')') {
+        while (true) {
+          args.push(parseExpr());
+          if (peek() === ',') consume();
+          else break;
+        }
+      }
+      if (consume() !== ')') return null;
+      if (fn === 'NULLIF' && args.length === 2) {
+        if (args[0] === null || args[1] === null) return null;
+        return args[0] === args[1] ? NaN : args[0];
+      }
+      if (fn === 'COALESCE' && args.length >= 1) {
+        for (const a of args) {
+          if (a !== null && Number.isFinite(a)) return a;
+        }
+        return 0;
+      }
+      if (fn === 'ABS' && args.length === 1 && args[0] !== null) return Math.abs(args[0]);
+      if (fn === 'ROUND' && args.length >= 1 && args[0] !== null) {
+        const digits = args[1] !== undefined && args[1] !== null && Number.isFinite(args[1]) ? Math.round(args[1]) : 0;
+        const p = 10 ** Math.max(0, Math.min(digits, 6));
+        return Math.round(args[0] * p) / p;
+      }
+      return null;
+    }
+    return null;
+  };
+  const out = parseExpr();
+  if (pos !== tokens.length || out === null) return null;
+  return Number.isFinite(out) ? Number(out.toFixed(4)) : null;
+}
+
+export function evaluateLocalMetricOnBaseline(params: {
+  metric: AuthorizedMetricDef;
+  caller: ServerUserRecord;
+  groupCols: string[];
+  timeGrain: MetricTimeGrain | null;
+  whereClauses: string[];
+  limit: number;
+  baselineRows?: Record<string, unknown>[];
+}): {
+  columns: string[];
+  rows: Record<string, unknown>[];
+  appliedRowFilters: string[];
+} | null {
+  const tblDef = ONTOLOGY_TABLES.find(
+    (t) =>
+      t.fullName.toLowerCase() === params.metric.table.toLowerCase() ||
+      t.tableName.toLowerCase() === params.metric.table.toLowerCase()
+  );
+  const sourceRows = params.baselineRows ?? tblDef?.rows;
+  if (!sourceRows) return null;
+
+  const polKey = tblDef?.id || params.metric.table.toLowerCase().replace(/[^a-z0-9_]+/g, '_');
+  const pol = params.caller.policies?.[polKey] || params.caller.policies?.[params.metric.table];
+  const appliedRowFilters: string[] = [];
+  let filteredRows: Record<string, unknown>[] = [...sourceRows];
+  if (params.caller.role !== 'admin' && pol?.rowRule && pol.rowRule.values.length > 0) {
+    const { column, operator, values } = pol.rowRule;
+    const escaped = values.map((v) => `'${String(v).replace(/'/g, "''")}'`);
+    const pred =
+      operator === 'IN' ? `${column} IN (${escaped.join(', ')})` : `${column} = ${escaped[0]}`;
+    appliedRowFilters.push(pred);
+    filteredRows = filteredRows.filter((r) => evalSimplePredicate(r, pred));
+  }
+  for (const wc of params.whereClauses) {
+    filteredRows = filteredRows.filter((r) => evalSimplePredicate(r, wc));
+  }
+
+  const buckets = new Map<string, { dims: Record<string, unknown>; rows: Record<string, unknown>[] }>();
+  for (const row of filteredRows) {
+    const dims: Record<string, unknown> = {};
+    if (params.timeGrain && params.metric.time_column) {
+      const tk = Object.keys(row).find(
+        (k) => k.toLowerCase() === params.metric.time_column!.toLowerCase()
+      );
+      dims.time_bucket = formatTimeBucket(tk ? row[tk] : '', params.timeGrain);
+    }
+    for (const gc of params.groupCols) {
+      const k = Object.keys(row).find((x) => x.toLowerCase() === gc.toLowerCase());
+      dims[gc] = k ? row[k] : null;
+    }
+    const key = JSON.stringify(dims);
+    const cur = buckets.get(key) || { dims, rows: [] };
+    cur.rows.push(row);
+    buckets.set(key, cur);
+  }
+  if (buckets.size === 0 && params.groupCols.length === 0 && !params.timeGrain) {
+    buckets.set('{}', { dims: {}, rows: [] });
+  }
+
+  const valueAlias = `${params.metric.column}_value`;
+  const columns = [
+    ...(params.timeGrain && params.metric.time_column ? ['time_bucket'] : []),
+    ...params.groupCols,
+    valueAlias,
+  ];
+  const outRows: Record<string, unknown>[] = [];
+  for (const bucket of buckets.values()) {
+    const val = evalSafeMetricFormula(params.metric.aggregation, bucket.rows);
+    outRows.push({ ...bucket.dims, [valueAlias]: val });
+  }
+  if (params.groupCols.length > 0 || params.timeGrain) {
+    outRows.sort((a, b) => Number(b[valueAlias] ?? 0) - Number(a[valueAlias] ?? 0));
+  }
+  return {
+    columns,
+    rows: outRows.slice(0, params.limit),
+    appliedRowFilters,
+  };
 }
 
 export async function executeDeterministicMetricQuery(
@@ -393,15 +685,29 @@ export async function executeDeterministicMetricQuery(
       err.status = 403;
       throw err;
     }
+    const localComputed = evaluateLocalMetricOnBaseline({
+      metric,
+      caller,
+      groupCols,
+      timeGrain,
+      whereClauses,
+      limit,
+    });
+    const outCols = localComputed ? localComputed.columns : trace.resultColumns;
+    const outRows = localComputed ? localComputed.rows : trace.resultRows;
+    const rowFilters = localComputed
+      ? Array.from(new Set([...trace.appliedRowFilters, ...localComputed.appliedRowFilters]))
+      : trace.appliedRowFilters;
     return {
       metric: { id: metric.id, name: metric.name, aggregation: metric.aggregation, table: metric.table },
       compiled_sql: compiledSql,
       executed_sql: trace.effectiveSql,
-      columns: trace.resultColumns,
-      rows: trace.resultRows,
-      row_count: trace.resultRows.length,
+      columns: outCols,
+      rows: outRows,
+      row_count: outRows.length,
       masked_columns: trace.maskedColumns,
-      applied_row_filters: trace.appliedRowFilters,
+      applied_row_filters: rowFilters,
+      applied_default_filters: metric.default_filters,
       referenced_tables: trace.referencedTables,
       truncated: false,
       provenance: {
@@ -409,10 +715,11 @@ export async function executeDeterministicMetricQuery(
         execution_backend: 'local_policy_engine',
         metric_id: metric.id,
         aggregation: metric.aggregation,
-        row_count: trace.resultRows.length,
+        row_count: outRows.length,
         truncated: false,
         masked_columns: trace.maskedColumns,
-        applied_row_filters: trace.appliedRowFilters,
+        applied_row_filters: rowFilters,
+        applied_default_filters: metric.default_filters,
         referenced_tables: trace.referencedTables,
       },
     };

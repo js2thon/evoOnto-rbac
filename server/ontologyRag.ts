@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import type { OntologyRecordsMap } from './reasoningEngine.ts';
 
 export const BUSINESS_SYNONYM_GROUPS: string[][] = [
@@ -22,10 +24,120 @@ export const BUSINESS_SYNONYM_GROUPS: string[][] = [
 ];
 
 const SYNONYM_LOOKUP = new Map<string, Set<string>>();
-for (const group of BUSINESS_SYNONYM_GROUPS) {
-  const normSet = new Set(group.map((w) => w.toLowerCase()));
-  for (const w of normSet) {
-    SYNONYM_LOOKUP.set(w, normSet);
+let customSynonymGroups: string[][] = [];
+
+function rebuildSynonymLookup(): void {
+  SYNONYM_LOOKUP.clear();
+  for (const group of [...BUSINESS_SYNONYM_GROUPS, ...customSynonymGroups]) {
+    const cleaned = Array.from(
+      new Set(group.map((w) => String(w || '').trim().toLowerCase()).filter(Boolean))
+    );
+    if (cleaned.length < 2) continue;
+    const normSet = new Set(cleaned);
+    for (const w of normSet) {
+      const existing = SYNONYM_LOOKUP.get(w);
+      if (existing) {
+        for (const s of normSet) existing.add(s);
+      } else {
+        SYNONYM_LOOKUP.set(w, new Set(normSet));
+      }
+    }
+  }
+}
+
+rebuildSynonymLookup();
+
+function synonymsFilePath(wsDir: string): string {
+  return path.join(wsDir, 'synonyms.json');
+}
+
+export function loadCustomSynonyms(wsDir: string): string[][] {
+  const file = synonymsFilePath(wsDir);
+  if (!fs.existsSync(file)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((g): g is unknown[] => Array.isArray(g))
+      .map((g) => g.map((w) => String(w || '').trim()).filter(Boolean))
+      .filter((g) => g.length >= 2);
+  } catch {
+    return [];
+  }
+}
+
+export function registerRuntimeCustomSynonyms(groups: string[][]): void {
+  customSynonymGroups = groups
+    .map((g) => Array.from(new Set(g.map((w) => String(w || '').trim()).filter(Boolean))))
+    .filter((g) => g.length >= 2)
+    .slice(0, 200);
+  rebuildSynonymLookup();
+}
+
+export function saveCustomSynonyms(wsDir: string, groups: string[][]): string[][] {
+  const normalized = groups
+    .map((g) => Array.from(new Set(g.map((w) => String(w || '').trim()).filter(Boolean))))
+    .filter((g) => g.length >= 2)
+    .slice(0, 200);
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.writeFileSync(synonymsFilePath(wsDir), JSON.stringify(normalized, null, 2), 'utf-8');
+  registerRuntimeCustomSynonyms(normalized);
+  return normalized;
+}
+
+export function getEffectiveSynonymGroups(wsDir?: string): {
+  builtin: string[][];
+  custom: string[][];
+} {
+  if (wsDir) {
+    const loaded = loadCustomSynonyms(wsDir);
+    registerRuntimeCustomSynonyms(loaded);
+  }
+  return {
+    builtin: BUSINESS_SYNONYM_GROUPS,
+    custom: customSynonymGroups,
+  };
+}
+
+export function cosineEmbeddingSimilarity(a: number[], b: number[]): number {
+  if (!a.length || a.length !== b.length) return 0;
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    na += a[i] * a[i];
+    nb += b[i] * b[i];
+  }
+  if (!na || !nb) return 0;
+  return dot / (Math.sqrt(na) * Math.sqrt(nb));
+}
+
+export async function computeOptionalEmbedding(
+  text: string,
+  config?: { baseUrl?: string; apiKey?: string; model?: string }
+): Promise<number[] | null> {
+  const baseUrl = (config?.baseUrl || process.env.ONTOLOGY_EMBEDDING_URL || '').trim().replace(/\/+$/, '');
+  const apiKey = (config?.apiKey || process.env.ONTOLOGY_EMBEDDING_API_KEY || '').trim();
+  const model = (config?.model || process.env.ONTOLOGY_EMBEDDING_MODEL || '').trim();
+  if (!baseUrl || !apiKey || !model) return null;
+  try {
+    const endpoint = baseUrl.endsWith('/embeddings') ? baseUrl : `${baseUrl}/embeddings`;
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({ model, input: text.slice(0, 1500) }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { data?: { embedding?: number[] }[] };
+    const vec = data?.data?.[0]?.embedding;
+    return Array.isArray(vec) && vec.every((n) => typeof n === 'number') ? vec : null;
+  } catch {
+    return null;
   }
 }
 
@@ -114,7 +226,7 @@ export function hybridSimilarity(query: string, candidate: string): number {
   if (!qLow || !cLow) return 0;
   if (qLow === cLow) return 1;
 
-  // Check exact synonym group match
+  // Check exact synonym group match (handles both tokenized words and underscored identifiers)
   const qSyns = expandSynonyms(qLow);
   const cTokens = tokenizeHybrid(cLow);
   let synExact = false;
@@ -123,6 +235,15 @@ export function hybridSimilarity(query: string, candidate: string): number {
     if (group && qSyns.has(tk)) {
       synExact = true;
       break;
+    }
+  }
+  if (!synExact) {
+    const cRawWords = cLow.match(/[a-z0-9_\u4e00-\u9fff]+/g) || [];
+    for (const rw of cRawWords) {
+      if (SYNONYM_LOOKUP.has(rw) && qSyns.has(rw)) {
+        synExact = true;
+        break;
+      }
     }
   }
 

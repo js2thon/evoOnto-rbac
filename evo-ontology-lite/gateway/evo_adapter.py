@@ -11,7 +11,18 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .construction_engine import build_ontology_from_schema
+from .construction_engine import (
+    _SYNONYM_GROUPS,
+    _similarity,
+    build_ontology_from_schema,
+    set_runtime_custom_synonyms,
+)
+from .eval_suite import (
+    add_eval_case as _add_eval_case,
+    delete_eval_case as _delete_eval_case,
+    load_eval_cases as _load_eval_cases,
+    run_eval_regression as _run_eval_regression,
+)
 from .evolution_rules import (
     propose_from_trajectories,
     validate_candidate_against_ontology,
@@ -22,6 +33,8 @@ from .ontology_guard import (
     _table_key_matches,
     is_sensitive_column_name,
 )
+from .ontology_impact import analyze_ontology_impact
+from .ontology_importer import parse_external_ontology
 from .reasoning_engine import (
     check_consistency as run_consistency_check,
     find_paths as run_find_paths,
@@ -374,6 +387,7 @@ class GuardedEvoOntology:
         hide_denied_columns: bool = True,
         disable_sensitive_samples: bool = True,
     ) -> dict[str, Any]:
+        self._sync_custom_synonyms()
         ver, raw = self.load_records(version)
         filtered, hidden = self._filter_records(
             raw,
@@ -388,18 +402,31 @@ class GuardedEvoOntology:
             [f"{kind}s"] if kind in ("term", "mapping", "relation", "constraint") else ["terms", "mappings", "relations", "constraints"]
         )
 
-        scored: list[tuple[int, str, dict[str, Any]]] = []
+        scored: list[tuple[float, str, dict[str, Any]]] = []
         for fam in families:
             for item in filtered.get(fam, []):
-                haystack = json.dumps(item, ensure_ascii=False).lower()
+                hay_parts = [
+                    str(item.get("id") or ""),
+                    str(item.get("name") or ""),
+                    str(item.get("definition") or ""),
+                    str(item.get("description") or ""),
+                    str(item.get("table") or ""),
+                    str(item.get("column") or ""),
+                    *[str(a) for a in (item.get("aliases") or [])],
+                ]
+                hay_raw = " ".join(hay_parts)
+                haystack = hay_raw.lower()
                 i_tokens = _tokenize(haystack)
-                if q_tokens:
-                    score = len(q_tokens & i_tokens)
-                    if query_low and query_low in haystack:
-                        score += 2
+                if not query_low:
+                    score = 1.0
                 else:
-                    score = 1
-                if not q_tokens or score > 0 or (query_low and query_low in haystack):
+                    sim = max(_similarity(query_low, hay_raw), _similarity(query_low, str(item.get("name") or item.get("id") or "")))
+                    score = float(len(q_tokens & i_tokens)) * 0.6
+                    if query_low in haystack:
+                        score += 2.0
+                    if sim >= 0.35:
+                        score += sim * 4.0
+                if not query_low or score >= 0.6 or (query_low in haystack):
                     scored.append((score, fam[:-1], item))
 
         scored.sort(key=lambda pair: (-pair[0], str(pair[2].get("id", ""))))
@@ -476,6 +503,7 @@ class GuardedEvoOntology:
         hide_denied_columns: bool = True,
         disable_sensitive_samples: bool = True,
     ) -> dict[str, Any]:
+        self._sync_custom_synonyms()
         ver, raw = self.load_records(version)
         filtered, hidden = self._filter_records(
             raw,
@@ -499,9 +527,8 @@ class GuardedEvoOntology:
                 or any(m_low in str(a).lower() for a in t.get("aliases") or [])
             ]
             match_mode = "exact_substring"
-            if not matched_terms and m_tokens:
-                match_mode = "bigram_overlap"
-                ranked: list[tuple[int, dict[str, Any]]] = []
+            if not matched_terms:
+                ranked: list[tuple[float, float, dict[str, Any]]] = []
                 for t in filtered["terms"]:
                     hay = " ".join(
                         [
@@ -510,12 +537,20 @@ class GuardedEvoOntology:
                             str(t.get("definition") or ""),
                             *[str(a) for a in t.get("aliases") or []],
                         ]
-                    ).lower()
-                    overlap = len(m_tokens & _tokenize(hay))
-                    if overlap > 0:
-                        ranked.append((overlap, t))
+                    )
+                    sim = max(
+                        _similarity(m_low, str(t.get("name") or "")),
+                        _similarity(m_low, hay),
+                        *[_similarity(m_low, str(a)) for a in (t.get("aliases") or [])],
+                    )
+                    overlap = float(len(m_tokens & _tokenize(hay.lower())))
+                    score = sim * 2.0 + overlap * 0.4
+                    if sim >= 0.35 or overlap > 0:
+                        ranked.append((score, sim, t))
                 ranked.sort(key=lambda pair: -pair[0])
-                matched_terms = [item for _, item in ranked[:5]]
+                if ranked:
+                    match_mode = "hybrid_synonym" if ranked[0][1] >= 0.35 else "bigram_overlap"
+                    matched_terms = [item for _, _, item in ranked[:5]]
 
             term_ids = {str(t.get("id")) for t in matched_terms}
             combined_low = f"{m_low} {ctx_low}".strip()
@@ -840,7 +875,13 @@ class GuardedEvoOntology:
                 continue
         return out
 
-    def publish_proposal(self, proposal_id: str, *, admin_uid: str) -> dict[str, Any]:
+    def publish_proposal(
+        self,
+        proposal_id: str,
+        *,
+        admin_uid: str,
+        enforce_eval_gate: bool = False,
+    ) -> dict[str, Any]:
         """Admin-only gate: applies a staged proposal and publishes ontology vN+1."""
         if not _SAFE_VERSION_RE.match(proposal_id):
             raise ValueError("Invalid proposal_id")
@@ -854,6 +895,7 @@ class GuardedEvoOntology:
                 raise ValueError(f"Proposal already {proposal.get('status')}")
 
             cur_ver, records = self.load_records()
+            base_snap = {k: list(v) for k, v in records.items()}
             gate = validate_candidate_against_ontology(proposal, records)
             if not gate["gate"]["passed"]:
                 raise ValueError(
@@ -865,6 +907,14 @@ class GuardedEvoOntology:
             if proposal["operation"] == "upsert":
                 items.append(proposal["record"])
             records[fam] = items
+
+            if enforce_eval_gate and _load_eval_cases(self.workspace):
+                reg = _run_eval_regression(self.workspace, "candidate", records, cur_ver, base_snap)
+                if reg["regressions"] or (reg["deltaPassRate"] is not None and reg["deltaPassRate"] < 0):
+                    raise ValueError(
+                        f"Golden eval gate blocked publish: regressions={reg['regressions']} "
+                        f"({reg['base']['passRate']}% -> {reg['target']['passRate']}%)"
+                    )
 
             next_ver = _bump_version(cur_ver)
             next_dir = self.workspace / "versions" / next_ver
@@ -963,6 +1013,144 @@ class GuardedEvoOntology:
                 "published_by": admin_uid,
                 "merged_counts": merged_counts,
             }
+
+    def analyze_impact(
+        self,
+        family: str,
+        item_id: str,
+        policy: UserDataPolicy,
+        *,
+        version: str | None = None,
+        hide_denied_columns: bool = True,
+        disable_sensitive_samples: bool = True,
+    ) -> dict[str, Any]:
+        _, raw = self.load_records(version)
+        view = (
+            raw
+            if policy.is_admin_bypass
+            else self._filter_records(
+                raw,
+                policy,
+                hide_denied_columns=hide_denied_columns,
+                disable_sensitive_samples=disable_sensitive_samples,
+            )[0]
+        )
+        return analyze_ontology_impact(view, family, item_id, eval_cases=_load_eval_cases(self.workspace))
+
+    def list_eval_cases(self) -> list[dict[str, Any]]:
+        return _load_eval_cases(self.workspace)
+
+    def create_eval_case(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return _add_eval_case(self.workspace, payload)
+
+    def remove_eval_case(self, case_id: str) -> bool:
+        return _delete_eval_case(self.workspace, case_id)
+
+    def run_eval_regression(
+        self,
+        policy: UserDataPolicy,
+        *,
+        target_version: str | None = None,
+        base_version: str | None = None,
+        hide_denied_columns: bool = True,
+        disable_sensitive_samples: bool = True,
+    ) -> dict[str, Any]:
+        t_ver, t_raw = self.load_records(target_version)
+        t_view = (
+            t_raw
+            if policy.is_admin_bypass
+            else self._filter_records(
+                t_raw,
+                policy,
+                hide_denied_columns=hide_denied_columns,
+                disable_sensitive_samples=disable_sensitive_samples,
+            )[0]
+        )
+        if not base_version:
+            return _run_eval_regression(self.workspace, t_ver, t_view)
+        b_ver, b_raw = self.load_records(base_version)
+        b_view = (
+            b_raw
+            if policy.is_admin_bypass
+            else self._filter_records(
+                b_raw,
+                policy,
+                hide_denied_columns=hide_denied_columns,
+                disable_sensitive_samples=disable_sensitive_samples,
+            )[0]
+        )
+        return _run_eval_regression(self.workspace, t_ver, t_view, b_ver, b_view)
+
+    def import_bundle(self, content: str, fmt: str = "auto", *, commit: bool = False, admin_uid: str = "admin") -> dict[str, Any]:
+        parsed = parse_external_ontology(content, fmt)
+        total = sum(len(parsed.get(k) or []) for k in ("terms", "mappings", "relations", "constraints"))
+        committed = self.commit_bundle(parsed, admin_uid=admin_uid) if commit and total > 0 else None
+        return {"bundle": parsed, "committed": committed}
+
+    def _sync_custom_synonyms(self) -> list[list[str]]:
+        syn_file = self.workspace / "synonyms.json"
+        custom: list[list[str]] = []
+        if syn_file.exists():
+            try:
+                loaded = json.loads(syn_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    custom = [
+                        [str(w).strip() for w in g if str(w).strip()]
+                        for g in loaded
+                        if isinstance(g, list)
+                    ]
+                    custom = [g for g in custom if len(g) >= 2]
+            except Exception:
+                custom = []
+        set_runtime_custom_synonyms(custom)
+        return custom
+
+    def get_synonyms(self) -> dict[str, Any]:
+        custom = self._sync_custom_synonyms()
+        return {"builtin": [list(g) for g in _SYNONYM_GROUPS], "custom": custom}
+
+    def update_synonyms(self, groups: list[list[str]]) -> dict[str, Any]:
+        cleaned = [
+            list(dict.fromkeys(str(w).strip() for w in g if str(w).strip()))
+            for g in groups
+            if isinstance(g, list)
+        ]
+        cleaned = [g for g in cleaned if len(g) >= 2][:200]
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        (self.workspace / "synonyms.json").write_text(
+            json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        set_runtime_custom_synonyms(cleaned)
+        return {"builtin": [list(g) for g in _SYNONYM_GROUPS], "custom": cleaned}
+
+    def list_metrics(self, policy: UserDataPolicy, *, hide_denied_columns: bool = True, disable_sensitive_samples: bool = True) -> dict[str, Any]:
+        ver, raw = self.load_records()
+        filtered, hidden = self._filter_records(
+            raw,
+            policy,
+            hide_denied_columns=hide_denied_columns,
+            disable_sensitive_samples=disable_sensitive_samples,
+        )
+        terms_by_id = {str(t.get("id") or ""): t for t in filtered["terms"] if t.get("id")}
+        metrics = []
+        seen: set[str] = set()
+        for m in filtered["mappings"]:
+            tid = str(m.get("term_id") or m.get("target_term") or "").strip()
+            if not tid or tid in seen:
+                continue
+            term = terms_by_id.get(tid) or {}
+            if str(term.get("type") or "").lower() != "metric" and not str(m.get("aggregation_semantics") or "").strip():
+                continue
+            seen.add(tid)
+            metrics.append({
+                "id": tid,
+                "name": str(term.get("name") or tid),
+                "table": str(m.get("table") or ""),
+                "column": str(m.get("column") or ""),
+                "aggregation": str(term.get("formula") or m.get("derived_formula") or m.get("aggregation_semantics") or f"SUM({m.get('column') or '*'})"),
+                "time_column": m.get("time_column") or term.get("time_column"),
+            })
+        return {"version": ver, "metrics": metrics, "hidden_items_for_caller": hidden}
 
 
 def _bump_version(cur: str) -> str:

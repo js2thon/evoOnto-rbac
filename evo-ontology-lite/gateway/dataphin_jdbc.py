@@ -114,6 +114,62 @@ class DataphinJdbcExecutor:
                     pass
             _JDBC_SEMAPHORE.release()
 
+    def introspect_schema(
+        self,
+        caller: CallerContext,
+        *,
+        table_filter: str = "",
+        max_tables: int = 30,
+    ) -> dict[str, Any]:
+        """Read-only Dataphin metadata scan producing a ConstructionEngine raw schema bundle."""
+        import jaydebeapi
+
+        if not os.path.exists(self.jar_path):
+            raise FileNotFoundError(
+                f"Dataphin JDBC driver jar not found at {self.jar_path}."
+            )
+        jdbc_url = self._build_url(caller)
+        conn = None
+        cursor = None
+        tables: list[dict[str, Any]] = []
+        try:
+            conn = jaydebeapi.connect(
+                self.driver_class,
+                jdbc_url,
+                [self.platform_ak, self.platform_sk],
+                self.jar_path,
+            )
+            cursor = conn.cursor()
+            cursor.execute("SHOW TABLES")
+            all_names = [str(r[0]) for r in cursor.fetchmany(max_tables * 4) if r and r[0]]
+            filt = table_filter.strip().lower()
+            picked = [n for n in all_names if not filt or filt in n.lower()][: max(1, min(max_tables, 80))]
+            for tbl in picked:
+                if not tbl.replace("_", "").replace(".", "").isalnum():
+                    continue
+                cursor.execute(f"DESCRIBE {tbl}")
+                cols = []
+                for cr in cursor.fetchmany(200):
+                    if not cr or not cr[0]:
+                        continue
+                    cname = str(cr[0]).strip()
+                    ctype = str(cr[1] if len(cr) > 1 else "string").strip()
+                    ccomment = str(cr[2] if len(cr) > 2 else "").strip()
+                    cols.append({"name": cname, "type": ctype, "comment": ccomment})
+                tables.append({"name": tbl, "comment": "", "columns": cols})
+            return {"schema": self.compute_project, "tables": tables, "foreign_keys": []}
+        finally:
+            if cursor is not None:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
     def health_check(self) -> dict[str, Any]:
         return {
             "backend": "dataphin",

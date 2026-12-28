@@ -59,6 +59,8 @@ export function MappingsVisualView({
   const [draftColumn, setDraftColumn] = useState('');
   const [draftAgg, setDraftAgg] = useState('');
   const [draftGrain, setDraftGrain] = useState('');
+  const [draftTimeCol, setDraftTimeCol] = useState('');
+  const [draftDerivedFormula, setDraftDerivedFormula] = useState('');
   const [draftConfidence, setDraftConfidence] = useState('high');
   const [draftReason, setDraftReason] = useState('');
   const [saving, setSaving] = useState(false);
@@ -197,6 +199,8 @@ export function MappingsVisualView({
     setDraftColumn(m.column || '');
     setDraftAgg(m.aggregation_semantics || '');
     setDraftGrain(m.grain || '');
+    setDraftTimeCol(m.time_column || '');
+    setDraftDerivedFormula(m.derived_formula || '');
     setDraftConfidence(m.validation?.confidence || 'medium');
     setDraftReason('');
   };
@@ -211,6 +215,8 @@ export function MappingsVisualView({
     setDraftColumn('');
     setDraftAgg('');
     setDraftGrain('');
+    setDraftTimeCol('');
+    setDraftDerivedFormula('');
     setDraftConfidence('high');
     setDraftReason('');
   };
@@ -237,6 +243,8 @@ export function MappingsVisualView({
           column: draftColumn.trim(),
           aggregation_semantics: draftAgg.trim() || undefined,
           grain: draftGrain.trim() || undefined,
+          time_column: draftTimeCol.trim() || undefined,
+          derived_formula: draftDerivedFormula.trim() || undefined,
           validation: {
             confidence: draftConfidence,
             evidence: selectedMapping?.validation?.evidence || [],
@@ -770,6 +778,27 @@ export function MappingsVisualView({
                     value={draftGrain}
                     onChange={(e) => setDraftGrain(e.target.value)}
                     placeholder="order_id / day"
+                    className="w-full h-9 px-2.5 font-mono bg-white border border-slate-300 rounded-lg"
+                  />
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="block space-y-1">
+                  <span className="text-slate-600 font-medium">时间列（可选）</span>
+                  <input
+                    value={draftTimeCol}
+                    onChange={(e) => setDraftTimeCol(e.target.value)}
+                    placeholder="order_date"
+                    className="w-full h-9 px-2.5 font-mono bg-white border border-slate-300 rounded-lg"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-slate-600 font-medium">衍生公式（可选）</span>
+                  <input
+                    value={draftDerivedFormula}
+                    onChange={(e) => setDraftDerivedFormula(e.target.value)}
+                    placeholder="SUM(a)/COUNT(b)"
                     className="w-full h-9 px-2.5 font-mono bg-white border border-slate-300 rounded-lg"
                   />
                 </label>

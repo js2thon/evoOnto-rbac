@@ -560,6 +560,153 @@ async def diff_versions_endpoint(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@app.get("/api/evo/impact")
+async def impact_endpoint(
+    family: str,
+    id: str,
+    request: Request,
+    version: str | None = None,
+) -> dict[str, Any]:
+    caller = await _authenticate(request)
+    if family not in ("terms", "mappings", "relations", "constraints"):
+        raise HTTPException(status_code=400, detail="invalid family")
+    policy = policy_store.resolve_policy(caller)
+    opts = policy_store.get_options()
+    return ontology.analyze_impact(
+        family,
+        id,
+        policy,
+        version=version,
+        hide_denied_columns=opts["hide_denied_columns"],
+        disable_sensitive_samples=opts["disable_sensitive_samples"],
+    )
+
+
+@app.get("/api/evo/eval/cases")
+async def list_eval_cases_endpoint(request: Request) -> dict[str, Any]:
+    await _authenticate(request)
+    return {"cases": ontology.list_eval_cases()}
+
+
+@app.post("/api/evo/eval/cases")
+async def create_eval_case_endpoint(request: Request) -> dict[str, Any]:
+    caller = await _authenticate(request)
+    _require_admin(caller)
+    body = await request.json()
+    try:
+        created = ontology.create_eval_case(body if isinstance(body, dict) else {})
+        return {"case": created}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/evo/eval/cases/{case_id}")
+async def delete_eval_case_endpoint(case_id: str, request: Request) -> dict[str, Any]:
+    caller = await _authenticate(request)
+    _require_admin(caller)
+    if not ontology.remove_eval_case(case_id):
+        raise HTTPException(status_code=404, detail="eval case not found")
+    return {"ok": True}
+
+
+@app.post("/api/evo/eval/run")
+async def run_eval_endpoint(request: Request) -> dict[str, Any]:
+    caller = await _authenticate(request)
+    policy = policy_store.resolve_policy(caller)
+    opts = policy_store.get_options()
+    body = await request.json() if (await request.body()) else {}
+    return ontology.run_eval_regression(
+        policy,
+        target_version=(body.get("targetVersion") or None) if isinstance(body, dict) else None,
+        base_version=(body.get("baseVersion") or None) if isinstance(body, dict) else None,
+        hide_denied_columns=opts["hide_denied_columns"],
+        disable_sensitive_samples=opts["disable_sensitive_samples"],
+    )
+
+
+@app.get("/api/evo/synonyms")
+async def get_synonyms_endpoint(request: Request) -> dict[str, Any]:
+    await _authenticate(request)
+    return ontology.get_synonyms()
+
+
+@app.put("/api/evo/synonyms")
+async def put_synonyms_endpoint(request: Request) -> dict[str, Any]:
+    caller = await _authenticate(request)
+    _require_admin(caller)
+    body = await request.json()
+    groups = body.get("custom") if isinstance(body, dict) else []
+    if not isinstance(groups, list):
+        raise HTTPException(status_code=400, detail="custom must be an array of string arrays")
+    return ontology.update_synonyms(groups)
+
+
+@app.post("/api/evo/import")
+async def import_ontology_endpoint(request: Request) -> dict[str, Any]:
+    caller = await _authenticate(request)
+    _require_admin(caller)
+    body = await request.json()
+    try:
+        return ontology.import_bundle(
+            str(body.get("content") or ""),
+            str(body.get("format") or "auto"),
+            commit=bool(body.get("commit", False)),
+            admin_uid=caller.delegation_uid,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/evo/export")
+async def export_ontology_endpoint(request: Request, version: str | None = None) -> dict[str, Any]:
+    caller = await _authenticate(request)
+    policy = policy_store.resolve_policy(caller)
+    opts = policy_store.get_options()
+    ver, raw = ontology.load_records(version)
+    if policy.is_admin_bypass:
+        return {"version": ver, **raw}
+    filtered, _ = ontology._filter_records(
+        raw,
+        policy,
+        hide_denied_columns=opts["hide_denied_columns"],
+        disable_sensitive_samples=opts["disable_sensitive_samples"],
+    )
+    return {"version": ver, **filtered}
+
+
+@app.get("/api/evo/metrics")
+async def list_metrics_endpoint(request: Request) -> dict[str, Any]:
+    caller = await _authenticate(request)
+    policy = policy_store.resolve_policy(caller)
+    opts = policy_store.get_options()
+    return ontology.list_metrics(
+        policy,
+        hide_denied_columns=opts["hide_denied_columns"],
+        disable_sensitive_samples=opts["disable_sensitive_samples"],
+    )
+
+
+@app.post("/api/evo/introspect/dataphin")
+async def introspect_dataphin_endpoint(request: Request) -> dict[str, Any]:
+    caller = await _authenticate(request)
+    _require_admin(caller)
+    if not hasattr(executor, "introspect_schema"):
+        raise HTTPException(status_code=501, detail="Current execution backend is not Dataphin JDBC")
+    body = await request.json() if (await request.body()) else {}
+    raw_schema = executor.introspect_schema(
+        caller,
+        table_filter=str(body.get("tableFilter") or ""),
+        max_tables=int(body.get("maxTables") or 30),
+    )
+    mode = str(body.get("mode") or "dry_run")
+    return ontology.build_from_schema(
+        raw_schema,
+        caller=caller,
+        mode=mode,
+        source_name="dataphin_jdbc",
+    )
+
+
 # --- Streamable JSON-RPC 2.0 HTTP MCP Endpoint ---
 
 MCP_QA_INSTRUCTIONS = "\n".join(
@@ -654,6 +801,59 @@ MCP_TOOLS = [
                 "max_hops": {"type": "integer", "minimum": 1, "maximum": 6},
             },
             "required": ["source", "target"],
+        },
+    },
+    {
+        "name": "list_metrics",
+        "description": "List authorized business metrics from the active ontology.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "analyze_impact",
+        "description": "Analyze direct and indirect blast radius (mappings, relations, constraints, derived metrics, default paths, eval cases) before editing or deleting a node.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "family": {"type": "string", "enum": ["terms", "mappings", "relations", "constraints"]},
+                "id": {"type": "string"},
+            },
+            "required": ["family", "id"],
+        },
+    },
+    {
+        "name": "eval_ontology",
+        "description": "Run Golden Eval regression checks against the active or specified ontology version.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target_version": {"type": "string"},
+                "base_version": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "import_ontology_bundle",
+        "description": "Admin-only: parse EvoOntology JSON, JSON-LD, dbt YAML, OpenAPI JSON, or CSV dictionary and optionally commit.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "content": {"type": "string"},
+                "format": {"type": "string", "enum": ["auto", "evo_json", "json_ld", "dbt_yaml", "openapi_json", "csv_dict"]},
+                "commit": {"type": "boolean"},
+            },
+            "required": ["content"],
+        },
+    },
+    {
+        "name": "diff_versions",
+        "description": "Compare two ontology versions (added, removed, modified, consistency delta).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "base_version": {"type": "string"},
+                "target_version": {"type": "string"},
+            },
+            "required": ["base_version", "target_version"],
         },
     },
 ]
@@ -783,6 +983,41 @@ async def mcp_endpoint(request: Request) -> dict[str, Any]:
                     max_hops=int(args.get("max_hops") or 4),
                     hide_denied_columns=opts["hide_denied_columns"],
                     disable_sensitive_samples=opts["disable_sensitive_samples"],
+                )
+            elif name == "list_metrics":
+                result = ontology.list_metrics(
+                    policy,
+                    hide_denied_columns=opts["hide_denied_columns"],
+                    disable_sensitive_samples=opts["disable_sensitive_samples"],
+                )
+            elif name == "analyze_impact":
+                result = ontology.analyze_impact(
+                    str(args.get("family") or "terms"),
+                    str(args.get("id") or ""),
+                    policy,
+                    hide_denied_columns=opts["hide_denied_columns"],
+                    disable_sensitive_samples=opts["disable_sensitive_samples"],
+                )
+            elif name == "eval_ontology":
+                result = ontology.run_eval_regression(
+                    policy,
+                    target_version=str(args.get("target_version") or "") or None,
+                    base_version=str(args.get("base_version") or "") or None,
+                    hide_denied_columns=opts["hide_denied_columns"],
+                    disable_sensitive_samples=opts["disable_sensitive_samples"],
+                )
+            elif name == "import_ontology_bundle":
+                _require_admin(caller)
+                result = ontology.import_bundle(
+                    str(args.get("content") or ""),
+                    str(args.get("format") or "auto"),
+                    commit=bool(args.get("commit", False)),
+                    admin_uid=caller.delegation_uid,
+                )
+            elif name == "diff_versions":
+                result = ontology.diff_versions(
+                    str(args.get("base_version") or ""),
+                    str(args.get("target_version") or ""),
                 )
             else:
                 result = {"error": f"Unknown tool: {name}"}

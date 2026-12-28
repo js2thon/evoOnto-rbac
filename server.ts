@@ -44,6 +44,7 @@ import {
   exportRawVersion,
   findLocalOntologyPaths,
   getLocalManifest,
+  getLocalSynonyms,
   getLocalWorkspaceSnapshot,
   getPolicyOntologyMeta,
   listDynamicOntologyTables,
@@ -58,6 +59,7 @@ import {
   runLocalEvalRegression,
   stageLocalProposal,
   switchLocalActiveVersion,
+  updateLocalSynonyms,
 } from './server/evoWorkspace.ts';
 import type { ImpactFamily } from './server/ontologyImpact.ts';
 import type { RawSchemaBundleInput } from './server/constructionEngine.ts';
@@ -2521,9 +2523,11 @@ async function startServer(): Promise<void> {
         return;
       }
       try {
+        const body = (req.body || {}) as { enforceEvalGate?: boolean };
         const proposal = publishLocalProposal(
           req.params.proposalId,
-          req.caller!.user.delegationUid
+          req.caller!.user.delegationUid,
+          { enforceEvalGate: Boolean(body.enforceEvalGate) }
         );
         res.json({ data: proposal });
       } catch (err) {
@@ -2719,6 +2723,10 @@ async function startServer(): Promise<void> {
   });
 
   app.get('/api/evo/impact', requireAuth, requireTokenScope('semantics:read'), (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
     const allowedFamilies = new Set<ImpactFamily>(['terms', 'mappings', 'relations', 'constraints']);
     const family = String(req.query.family || 'terms').trim() as ImpactFamily;
     const id = String(req.query.id || '').trim();
@@ -2745,11 +2753,43 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.get('/api/evo/eval/cases', requireAuth, requireTokenScope('semantics:read'), (_req, res) => {
+  app.get('/api/evo/synonyms', requireAuth, requireTokenScope('semantics:read'), (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
+    res.json(getLocalSynonyms());
+  });
+
+  app.put('/api/evo/synonyms', requireAuth, requireRole('admin'), (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
+    const body = (req.body || {}) as { custom?: unknown };
+    if (!Array.isArray(body.custom)) {
+      res.status(400).json({ error: 'custom 必须为同义词数组列表。' });
+      return;
+    }
+    const groups = body.custom
+      .filter((g): g is unknown[] => Array.isArray(g))
+      .map((g) => g.map(String));
+    res.json(updateLocalSynonyms(groups));
+  });
+
+  app.get('/api/evo/eval/cases', requireAuth, requireTokenScope('semantics:read'), (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
     res.json({ cases: listLocalEvalCases() });
   });
 
   app.post('/api/evo/eval/cases', requireAuth, requireRole('admin'), (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
     try {
       const body = (req.body || {}) as {
         question?: string;
@@ -2757,6 +2797,9 @@ async function startServer(): Promise<void> {
         expectedConstraints?: string[];
         pathSource?: string;
         pathTarget?: string;
+        expectMetricFilter?: string;
+        expectMaskedColumn?: string;
+        expectDerivedFormula?: string;
       };
       const created = createLocalEvalCase({
         question: String(body.question || ''),
@@ -2766,6 +2809,9 @@ async function startServer(): Promise<void> {
           : undefined,
         pathSource: typeof body.pathSource === 'string' ? body.pathSource : undefined,
         pathTarget: typeof body.pathTarget === 'string' ? body.pathTarget : undefined,
+        expectMetricFilter: typeof body.expectMetricFilter === 'string' ? body.expectMetricFilter : undefined,
+        expectMaskedColumn: typeof body.expectMaskedColumn === 'string' ? body.expectMaskedColumn : undefined,
+        expectDerivedFormula: typeof body.expectDerivedFormula === 'string' ? body.expectDerivedFormula : undefined,
       });
       res.status(201).json({ case: created });
     } catch (err) {
@@ -2774,6 +2820,10 @@ async function startServer(): Promise<void> {
   });
 
   app.delete('/api/evo/eval/cases/:id', requireAuth, requireRole('admin'), (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
     const ok = removeLocalEvalCase(String(req.params.id || ''));
     if (!ok) {
       res.status(404).json({ error: '未找到指定评估用例。' });
@@ -2783,6 +2833,10 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/evo/eval/run', requireAuth, requireTokenScope('semantics:read'), (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
     try {
       const body = (req.body || {}) as { targetVersion?: string; baseVersion?: string };
       const report = runLocalEvalRegression(
@@ -2847,8 +2901,12 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // External ontology import (EvoOntology JSON / JSON-LD / OWL Turtle / YAML)
+  // External ontology import (EvoOntology JSON / JSON-LD / OWL Turtle / YAML / dbt / OpenAPI / CSV)
   app.post('/api/evo/import', requireAuth, requireRole('admin'), (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
     try {
       const body = (req.body || {}) as {
         content?: string;
@@ -2873,6 +2931,10 @@ async function startServer(): Promise<void> {
 
   // Export active or specified ontology version as downloadable JSON
   app.get('/api/evo/export', requireAuth, (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
     try {
       const version = typeof req.query.version === 'string' ? req.query.version : undefined;
       const exported = exportRawVersion(version);

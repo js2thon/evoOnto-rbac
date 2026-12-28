@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import {
   api,
+  type EvoImpactReport,
   type EvoProposal,
   type EvoResolveResponse,
   type EvoVersionDiff,
@@ -112,11 +113,23 @@ export function OntologyView({
   const [proposalTable, setProposalTable] = useState('');
   const [proposalColumn, setProposalColumn] = useState('');
   const [proposalAgg, setProposalAgg] = useState('');
+  const [proposalFormula, setProposalFormula] = useState('');
+  const [proposalTimeCol, setProposalTimeCol] = useState('');
+  const [proposalCardinality, setProposalCardinality] = useState('N:1');
+  const [proposalIsDefault, setProposalIsDefault] = useState(false);
+  const [proposalSqlFilter, setProposalSqlFilter] = useState('');
   const [proposalSource, setProposalSource] = useState('');
   const [proposalTarget, setProposalTarget] = useState('');
   const [proposalRelType, setProposalRelType] = useState('belongs_to');
   const [proposalReason, setProposalReason] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [enforceEvalGate, setEnforceEvalGate] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<{
+    input: SaveOntologyChangeInput;
+    impact: EvoImpactReport | null;
+    loading: boolean;
+    error: string | null;
+  } | null>(null);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
 
   // PostgreSQL read-only schema introspection state (admin only)
@@ -471,6 +484,8 @@ export function OntologyView({
           type: 'metric',
           definition: proposalDef.trim(),
           scope: proposalScope.trim() || 'general',
+          formula: proposalFormula.trim() || undefined,
+          time_column: proposalTimeCol.trim() || undefined,
           aliases: proposalAliases
             .split(/[,，]/)
             .map((a) => a.trim())
@@ -485,6 +500,8 @@ export function OntologyView({
           table: proposalTable.trim(),
           column: proposalColumn.trim(),
           aggregation_semantics: proposalAgg.trim() || undefined,
+          time_column: proposalTimeCol.trim() || undefined,
+          derived_formula: proposalFormula.trim() || undefined,
           validation: { confidence: 'medium', evidence: [] },
           lifecycle: { state: 'active' },
         };
@@ -495,6 +512,8 @@ export function OntologyView({
           relation_type: proposalRelType.trim() || 'related_to',
           target: proposalTarget.trim(),
           connection_condition: proposalDef.trim(),
+          cardinality: proposalCardinality || undefined,
+          is_default: proposalIsDefault || undefined,
           lifecycle: { state: 'active' },
         };
       } else {
@@ -504,6 +523,7 @@ export function OntologyView({
           constraint_type: 'security',
           severity: 'warn',
           scope: 'sql_generation',
+          sql_filter: proposalSqlFilter.trim() || undefined,
           trigger_keywords: proposalAliases
             .split(/[,，]/)
             .map((a) => a.trim())
@@ -535,6 +555,11 @@ export function OntologyView({
       setProposalAliases('');
       setProposalColumn('');
       setProposalAgg('');
+      setProposalFormula('');
+      setProposalTimeCol('');
+      setProposalCardinality('N:1');
+      setProposalIsDefault(false);
+      setProposalSqlFilter('');
       setProposalReason('');
       if (isAdmin) {
         await loadProposals();
@@ -550,7 +575,7 @@ export function OntologyView({
   const handlePublish = async (id: string) => {
     setActionMessage(null);
     try {
-      const res = await api.publishEvoProposal(id);
+      const res = await api.publishEvoProposal(id, { enforceEvalGate });
       const nextVer = res.data.published_version;
       setActionMessage(`已发布新本体版本 ${nextVer || ''}。`);
       await Promise.all([loadWorkspace(), loadProposals()]);
@@ -592,7 +617,7 @@ export function OntologyView({
     }
   };
 
-  const handleSaveVisualChange = async (input: SaveOntologyChangeInput) => {
+  const executeVisualChange = async (input: SaveOntologyChangeInput) => {
     setActionMessage(null);
     try {
       const staged = await api.proposeEvoChange({
@@ -602,7 +627,7 @@ export function OntologyView({
         reason: input.reason,
       });
       if (input.publishImmediately && isAdmin) {
-        const pub = await api.publishEvoProposal(staged.data.id);
+        const pub = await api.publishEvoProposal(staged.data.id, { enforceEvalGate });
         const nextVer = pub.data.published_version;
         setActionMessage(`已保存并发布新本体版本 ${nextVer || ''}。`);
         await Promise.all([loadWorkspace(), loadProposals()]);
@@ -620,6 +645,30 @@ export function OntologyView({
       setActionMessage((err as Error).message || '保存本体变更失败。');
       throw err;
     }
+  };
+
+  const handleSaveVisualChange = async (input: SaveOntologyChangeInput) => {
+    if (input.operation === 'delete') {
+      const id = String(input.record.id || '').trim();
+      setPendingDelete({ input, impact: null, loading: true, error: null });
+      try {
+        const impact = await api.analyzeOntologyImpact(
+          input.family,
+          id,
+          selectedVersion || snapshot?.version
+        );
+        setPendingDelete({ input, impact, loading: false, error: null });
+      } catch (err) {
+        setPendingDelete({
+          input,
+          impact: null,
+          loading: false,
+          error: (err as Error).message || '影响面分析失败，仍可确认删除。',
+        });
+      }
+      return;
+    }
+    await executeVisualChange(input);
   };
 
   const q = searchQuery.trim().toLowerCase();
@@ -1562,6 +1611,28 @@ export function OntologyView({
                   className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg"
                 />
               </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">
+                  衍生指标公式（可选）
+                </span>
+                <input
+                  value={proposalFormula}
+                  onChange={(e) => setProposalFormula(e.target.value)}
+                  placeholder="SUM(refund_amt) / NULLIF(SUM(gmv), 0)"
+                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">
+                  时间维度字段（可选）
+                </span>
+                <input
+                  value={proposalTimeCol}
+                  onChange={(e) => setProposalTimeCol(e.target.value)}
+                  placeholder="order_date"
+                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
             </div>
           )}
 
@@ -1605,6 +1676,24 @@ export function OntologyView({
                   className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
                 />
               </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">衍生公式（可选）</span>
+                <input
+                  value={proposalFormula}
+                  onChange={(e) => setProposalFormula(e.target.value)}
+                  placeholder="SUM(net_amt) / COUNT(DISTINCT user_id)"
+                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">默认时间列（可选）</span>
+                <input
+                  value={proposalTimeCol}
+                  onChange={(e) => setProposalTimeCol(e.target.value)}
+                  placeholder="created_at"
+                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
             </div>
           )}
 
@@ -1640,7 +1729,7 @@ export function OntologyView({
                   className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
                 />
               </label>
-              <label className="space-y-1 md:col-span-3">
+              <label className="space-y-1 md:col-span-2">
                 <span className="text-xs font-medium text-slate-700">关联条件说明</span>
                 <input
                   value={proposalDef}
@@ -1648,6 +1737,28 @@ export function OntologyView({
                   placeholder="a.customer_id = b.customer_id"
                   className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
                 />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700">关系基数</span>
+                <select
+                  value={proposalCardinality}
+                  onChange={(e) => setProposalCardinality(e.target.value)}
+                  className="w-full h-9 px-2.5 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                >
+                  <option value="1:1">1:1</option>
+                  <option value="1:N">1:N</option>
+                  <option value="N:1">N:1</option>
+                  <option value="N:M">N:M</option>
+                </select>
+              </label>
+              <label className="md:col-span-3 inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={proposalIsDefault}
+                  onChange={(e) => setProposalIsDefault(e.target.checked)}
+                  className="rounded border-slate-300"
+                />
+                设为多路径消歧时的默认推荐路径（is_default）
               </label>
             </div>
           )}
@@ -1673,6 +1784,17 @@ export function OntologyView({
                   onChange={(e) => setProposalAliases(e.target.value)}
                   placeholder="全部字段, SELECT *"
                   className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg"
+                />
+              </label>
+              <label className="space-y-1 md:col-span-2">
+                <span className="text-xs font-medium text-slate-700">
+                  强制 SQL 过滤条件（可选，指标查询自动注入）
+                </span>
+                <input
+                  value={proposalSqlFilter}
+                  onChange={(e) => setProposalSqlFilter(e.target.value)}
+                  placeholder="status = 'paid'"
+                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg"
                 />
               </label>
               <label className="space-y-1 md:col-span-2">
@@ -2045,13 +2167,24 @@ export function OntologyView({
                 </h3>
               </div>
               {isAdmin && (
-                <button
-                  type="button"
-                  onClick={() => void loadProposals()}
-                  className="text-xs text-slate-600 hover:text-slate-900 cursor-pointer"
-                >
-                  刷新队列
-                </button>
+                <div className="flex flex-wrap items-center gap-4">
+                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={enforceEvalGate}
+                      onChange={(e) => setEnforceEvalGate(e.target.checked)}
+                      className="rounded border-slate-300"
+                    />
+                    发布前启用 Golden Eval 回归门禁
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void loadProposals()}
+                    className="text-xs text-slate-600 hover:text-slate-900 cursor-pointer"
+                  >
+                    刷新队列
+                  </button>
+                </div>
               )}
             </div>
 
@@ -2152,6 +2285,103 @@ export function OntologyView({
             }}
             onNavigateLlm={onNavigateLlm}
           />
+        </div>
+      )}
+      {pendingDelete && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl shadow-xl max-w-lg w-full p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-0.5">
+                <h3 className="text-sm font-semibold text-slate-900">
+                  删除影响面确认
+                </h3>
+                <p className="text-xs text-slate-500 font-mono">
+                  {FAMILY_LABELS[pendingDelete.input.family]} · {String(pendingDelete.input.record.id || '')}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingDelete(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded cursor-pointer"
+                aria-label="关闭确认框"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {pendingDelete.loading ? (
+              <p className="text-xs text-slate-600">正在分析直接与间接下游依赖…</p>
+            ) : pendingDelete.error ? (
+              <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                {pendingDelete.error}
+              </p>
+            ) : pendingDelete.impact ? (
+              <div className="space-y-3 text-xs">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span
+                    className={`px-2 py-0.5 text-[11px] font-medium rounded border ${
+                      pendingDelete.impact.severity === 'high'
+                        ? 'bg-red-50 text-red-700 border-red-200'
+                        : pendingDelete.impact.severity === 'medium'
+                          ? 'bg-amber-50 text-amber-700 border-amber-200'
+                          : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    }`}
+                  >
+                    风险等级：{pendingDelete.impact.severity === 'high' ? '高' : pendingDelete.impact.severity === 'medium' ? '中' : '低'}
+                  </span>
+                  <span className="text-slate-700">{pendingDelete.impact.summary}</span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-slate-600">
+                  <div className="bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+                    映射：<strong className="text-slate-900 tabular-nums">{pendingDelete.impact.affectedMappings.length}</strong>
+                  </div>
+                  <div className="bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+                    关系：<strong className="text-slate-900 tabular-nums">{pendingDelete.impact.affectedRelations.length}</strong>
+                  </div>
+                  <div className="bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+                    约束：<strong className="text-slate-900 tabular-nums">{pendingDelete.impact.affectedConstraints.length}</strong>
+                  </div>
+                  <div className="bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+                    指标：<strong className="text-slate-900 tabular-nums">{pendingDelete.impact.affectedMetrics.length}</strong>
+                  </div>
+                  <div className="bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+                    衍生指标：<strong className="text-slate-900 tabular-nums">{pendingDelete.impact.affectedDerivedMetrics?.length ?? 0}</strong>
+                  </div>
+                  <div className="bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+                    默认路径：<strong className="text-slate-900 tabular-nums">{pendingDelete.impact.affectedDefaultPaths?.length ?? 0}</strong>
+                  </div>
+                  <div className="bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+                    评估用例：<strong className="text-slate-900 tabular-nums">{pendingDelete.impact.affectedEvalCases?.length ?? 0}</strong>
+                  </div>
+                  <div className="bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+                    涉及用户：<strong className="text-slate-900 tabular-nums">{pendingDelete.impact.affectedUsersCount}</strong>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setPendingDelete(null)}
+                className="px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={pendingDelete.loading}
+                onClick={() => {
+                  const targetInput = pendingDelete.input;
+                  setPendingDelete(null);
+                  void executeVisualChange(targetInput);
+                }}
+                className="px-3.5 py-1.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg cursor-pointer"
+              >
+                {pendingDelete.input.publishImmediately && isAdmin ? '确认删除并发布' : '确认提交删除提案'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

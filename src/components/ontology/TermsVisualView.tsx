@@ -78,6 +78,8 @@ export function TermsVisualView({
   const [draftScope, setDraftScope] = useState('general');
   const [draftDef, setDraftDef] = useState('');
   const [draftAliases, setDraftAliases] = useState('');
+  const [draftFormula, setDraftFormula] = useState('');
+  const [draftTimeCol, setDraftTimeCol] = useState('');
   const [draftReason, setDraftReason] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -282,6 +284,8 @@ export function TermsVisualView({
     setDraftScope(resolveTermDomain(term));
     setDraftDef(term.definition || '');
     setDraftAliases((term.aliases || []).join(', '));
+    setDraftFormula(term.formula || term.derived_formula || '');
+    setDraftTimeCol(term.time_column || '');
     setDraftReason('');
   };
 
@@ -294,6 +298,8 @@ export function TermsVisualView({
     setDraftScope(scopeFilter !== 'all' ? scopeFilter : scopes[0] || 'general');
     setDraftDef('');
     setDraftAliases('');
+    setDraftFormula('');
+    setDraftTimeCol('');
     setDraftReason('');
   };
 
@@ -318,6 +324,8 @@ export function TermsVisualView({
           type: draftType,
           scope: nextScope,
           definition: draftDef.trim(),
+          formula: draftType === 'metric' && draftFormula.trim() ? draftFormula.trim() : undefined,
+          time_column: draftType === 'metric' && draftTimeCol.trim() ? draftTimeCol.trim() : undefined,
           aliases: draftAliases
             .split(/[,，/]/)
             .map((a) => a.trim())
@@ -873,6 +881,29 @@ export function TermsVisualView({
                   className="w-full h-9 px-2.5 bg-white border border-slate-300 rounded-lg"
                 />
               </label>
+
+              {draftType === 'metric' && (
+                <>
+                  <label className="block space-y-1">
+                    <span className="text-slate-600 font-medium">衍生指标公式（可选）</span>
+                    <input
+                      value={draftFormula}
+                      onChange={(e) => setDraftFormula(e.target.value)}
+                      placeholder="SUM(a) / NULLIF(COUNT(DISTINCT b), 0)"
+                      className="w-full h-9 px-2.5 font-mono bg-white border border-slate-300 rounded-lg"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-slate-600 font-medium">时间维度列（可选）</span>
+                    <input
+                      value={draftTimeCol}
+                      onChange={(e) => setDraftTimeCol(e.target.value)}
+                      placeholder="order_date"
+                      className="w-full h-9 px-2.5 font-mono bg-white border border-slate-300 rounded-lg"
+                    />
+                  </label>
+                </>
+              )}
 
               <label className="block space-y-1">
                 <span className="text-slate-600 font-medium">变更说明（可选）</span>

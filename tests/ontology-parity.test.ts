@@ -3,13 +3,27 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { hybridSimilarity, selectOntologySubgraph } from '../server/ontologyRag.ts';
+import {
+  hybridSimilarity,
+  saveCustomSynonyms,
+  selectOntologySubgraph,
+} from '../server/ontologyRag.ts';
 import { diffOntologyVersions } from '../server/ontologyDiff.ts';
 import { analyzeOntologyImpact } from '../server/ontologyImpact.ts';
 import { addGoldenEvalCase, runEvalRegression } from '../server/evalSuite.ts';
 import { parseExternalOntology } from '../server/ontologyImporter.ts';
 import { checkConsistency, findOntologyPaths } from '../server/reasoningEngine.ts';
-import { commitLocalBundle } from '../server/evoWorkspace.ts';
+import {
+  browseLocalSemantics,
+  commitLocalBundle,
+  publishLocalProposal,
+  resolveLocalSemantics,
+  stageLocalProposal,
+} from '../server/evoWorkspace.ts';
+import {
+  evaluateLocalMetricOnBaseline,
+  listAuthorizedMetrics,
+} from '../server/metricQuery.ts';
 import type { ServerUserRecord } from '../server/store.ts';
 
 const goldenPath = path.resolve('tests/fixtures/ontology_golden.json');
@@ -188,9 +202,9 @@ crm.customer,phone,手机号,mobile,客户联系电话,,true`;
 });
 
 test('commitLocalBundle enforces unified consistency validation gate', () => {
-  const prevWs = process.env.EVO_WORKSPACE_DIR;
+  const prevWs = process.env.EVO_WORKSPACE_PATH;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evo-gate-'));
-  process.env.EVO_WORKSPACE_DIR = tmpDir;
+  process.env.EVO_WORKSPACE_PATH = tmpDir;
   try {
     const first = commitLocalBundle(golden.records, 'admin');
     assert.ok(first.published_version);
@@ -213,6 +227,287 @@ test('commitLocalBundle enforces unified consistency validation gate', () => {
         'admin'
       );
     }, /一致性|错误|门禁|Validation|error/i);
+  } finally {
+    if (prevWs === undefined) delete process.env.EVO_WORKSPACE_PATH;
+    else process.env.EVO_WORKSPACE_PATH = prevWs;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P0: listAuthorizedMetrics keeps mandatory default_filters when filter column is denied & evaluates derived formula locally', () => {
+  const prevWs = process.env.EVO_WORKSPACE_PATH;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evo-metric-p0-'));
+  process.env.EVO_WORKSPACE_PATH = tmpDir;
+  try {
+    commitLocalBundle(
+      {
+        terms: [
+          {
+            id: 't_orders',
+            name: '订单',
+            type: 'entity',
+            scope: 'sales',
+          },
+          {
+            id: 't_aov',
+            name: '客单价',
+            type: 'metric',
+            scope: 'sales',
+            formula: 'SUM(gmv_amount) / NULLIF(COUNT(order_id), 0)',
+            time_column: 'order_date',
+          },
+        ],
+        mappings: [
+          {
+            id: 'm_aov',
+            term_id: 't_aov',
+            table: 'dwd.sales_order_di',
+            column: 'gmv_amount',
+            aggregation_semantics: 'SUM(gmv_amount)',
+            time_column: 'order_date',
+          },
+          {
+            id: 'm_status',
+            term_id: 't_orders',
+            table: 'dwd.sales_order_di',
+            column: 'order_status',
+          },
+          {
+            id: 'm_order_id',
+            term_id: 't_orders',
+            table: 'dwd.sales_order_di',
+            column: 'order_id',
+          },
+          {
+            id: 'm_order_date',
+            term_id: 't_orders',
+            table: 'dwd.sales_order_di',
+            column: 'order_date',
+          },
+        ],
+        relations: [],
+        constraints: [
+          {
+            id: 'c_paid_only',
+            target: 't_aov',
+            constraint_type: 'business_filter',
+            severity: 'warn',
+            sql_filter: "order_status = 'paid'",
+            description: '仅统计已支付订单',
+          },
+        ],
+        evidence: [],
+      },
+      'admin'
+    );
+
+    const nonAdmin = {
+      id: 'u_analyst_p0',
+      name: 'Bob',
+      role: 'analyst',
+      email: 'bob@x.com',
+      delegationUid: 'bob',
+      accountType: 'personal',
+      policies: {
+        dwd_sales_order_di: {
+          visible: true,
+          columns: {
+            gmv_amount: 'allow',
+            order_id: 'allow',
+            order_date: 'allow',
+            order_status: 'deny',
+          },
+          rowFilter: '',
+        },
+      },
+    } as unknown as ServerUserRecord;
+
+    const listed = listAuthorizedMetrics(nonAdmin, {
+      hideDeniedColumns: true,
+      disableSensitiveSamples: true,
+    });
+    const aov = listed.metrics.find((m) => m.id === 't_aov');
+    assert.ok(aov, 't_aov should be listed for authorized analyst');
+    assert.ok(
+      aov.default_filters.some((f) => f.includes('order_status')),
+      'mandatory default_filter must NOT be dropped when non-admin denies filter column'
+    );
+
+    const evalRes = evaluateLocalMetricOnBaseline({
+      metric: aov,
+      caller: nonAdmin,
+      groupCols: [],
+      timeGrain: 'month',
+      whereClauses: aov.default_filters,
+      limit: 10,
+      baselineRows: [
+        { order_id: 'o1', gmv_amount: 100, order_date: '2025-05-01', order_status: 'paid' },
+        { order_id: 'o2', gmv_amount: 200, order_date: '2025-05-12', order_status: 'paid' },
+        { order_id: 'o3', gmv_amount: 999, order_date: '2025-05-20', order_status: 'cancelled' },
+      ],
+    });
+    assert.ok(evalRes, 'baseline metric evaluation should succeed without SQL engine');
+    assert.ok(evalRes.columns.includes('time_bucket'));
+    assert.ok(evalRes.columns.includes('gmv_amount_value'));
+    assert.equal(evalRes.rows.length, 1);
+    assert.equal(evalRes.rows[0].gmv_amount_value, 150);
+  } finally {
+    if (prevWs === undefined) delete process.env.EVO_WORKSPACE_PATH;
+    else process.env.EVO_WORKSPACE_PATH = prevWs;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P1: hybrid synonyms + custom synonyms drive browseLocalSemantics and resolveLocalSemantics', () => {
+  const prevWs = process.env.EVO_WORKSPACE_PATH;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evo-syn-'));
+  process.env.EVO_WORKSPACE_PATH = tmpDir;
+  try {
+    saveCustomSynonyms(tmpDir, [['客单价', 'AOV', 'avg_ticket']]);
+    commitLocalBundle(
+      {
+        terms: [
+          { id: 't_gmv', name: 'GMV', type: 'metric', scope: 'sales', definition: '成交总额' },
+          { id: 't_ticket', name: 'avg_ticket', type: 'metric', scope: 'sales', definition: '平均每单金额' },
+        ],
+        mappings: [
+          { id: 'm_gmv', term_id: 't_gmv', table: 'sales.orders', column: 'gmv_amount' },
+          { id: 'm_ticket', term_id: 't_ticket', table: 'sales.orders', column: 'ticket_amount' },
+        ],
+        relations: [],
+        constraints: [],
+        evidence: [],
+      },
+      'admin'
+    );
+
+    const admin = {
+      id: 'u_admin',
+      name: 'Admin',
+      role: 'admin',
+      email: 'admin@x.com',
+      delegationUid: 'admin',
+      accountType: 'personal',
+      policies: {
+        'sales.orders': { visible: true, columns: { gmv_amount: 'allow', ticket_amount: 'allow' }, rowFilter: '' },
+      },
+    } as unknown as ServerUserRecord;
+
+    const browseRes = browseLocalSemantics('销售额', admin, {
+      hideDeniedColumns: true,
+      disableSensitiveSamples: true,
+    });
+    assert.ok(
+      browseRes.items.some((i) => String((i as Record<string, unknown>).id || '') === 't_gmv'),
+      '销售额 should recall GMV via builtin synonym'
+    );
+
+    const resolveRes = resolveLocalSemantics(['客单价'], admin, {
+      hideDeniedColumns: true,
+      disableSensitiveSamples: true,
+    });
+    assert.ok(
+      resolveRes.resolved[0]?.terms.some((t) => t.id === 't_ticket'),
+      '客单价 should resolve avg_ticket via custom synonym'
+    );
+  } finally {
+    if (prevWs === undefined) delete process.env.EVO_WORKSPACE_PATH;
+    else process.env.EVO_WORKSPACE_PATH = prevWs;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P2: indirect impact analysis, eval assertions & publish gate, and enhanced dbt YAML', () => {
+  const prevWs = process.env.EVO_WORKSPACE_PATH;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evo-p2-'));
+  process.env.EVO_WORKSPACE_PATH = tmpDir;
+  try {
+    const records = structuredClone(golden.records);
+    records.terms.push({
+      id: 't_arpu',
+      name: 'ARPU',
+      type: 'metric',
+      scope: 'sales',
+      formula: 'SUM(t_gmv) / COUNT(t_customer)',
+      time_column: 'order_date',
+    });
+    commitLocalBundle(records, 'admin');
+
+    const evalCase = addGoldenEvalCase(tmpDir, {
+      question: '查询客户GMV',
+      expectedTerms: ['客户', 'GMV'],
+      expectedConstraints: ['c_valid_order'],
+      expectDerivedFormula: 'SUM(t_gmv)',
+    });
+    const impact = analyzeOntologyImpact(records, 'terms', 't_gmv', [], [evalCase]);
+    assert.ok(impact.affectedDerivedMetrics.some((d) => d.id === 't_arpu'));
+    assert.ok(impact.affectedEvalCases.some((c) => c.id === evalCase.id));
+
+    const relImpact = analyzeOntologyImpact(records, 'relations', 'r_cust_ord_default', [], [evalCase]);
+    assert.ok(relImpact.affectedDefaultPaths.some((p) => p.id === 'r_cust_ord_default'));
+
+    const adminUser = {
+      id: 'u_admin_p2',
+      name: 'Admin',
+      role: 'admin',
+      email: 'admin@x.com',
+      delegationUid: 'admin',
+      accountType: 'personal',
+      policies: {},
+    } as unknown as ServerUserRecord;
+
+    // Publish gate should block a consistent update that causes Golden Eval regression
+    const regProp = stageLocalProposal(adminUser, {
+      family: 'terms',
+      operation: 'upsert',
+      record: {
+        id: 't_gmv',
+        name: '无关指标XYZ',
+        type: 'metric',
+        scope: 'sales',
+        aliases: [],
+      },
+      reason: 'simulate golden eval regression without breaking consistency',
+    });
+    assert.throws(
+      () => publishLocalProposal(regProp.id, 'admin', { enforceEvalGate: true }),
+      /回归|Golden Eval|退化|regression/i
+    );
+
+    // Enhanced dbt YAML with anchor/alias, multiline description, and semantic_models
+    const richDbt = `
+version: 2
+x-common-desc: &common_desc
+  description: |
+    多行描述第一行
+    多行描述第二行
+models:
+  - name: fct_orders
+    description: |
+      订单事实表
+      含支付金额
+    columns:
+      - name: order_id
+        <<: *common_desc
+semantic_models:
+  - name: orders_sm
+    entities:
+      - name: order
+        type: primary
+    measures:
+      - name: total_revenue
+        agg: sum
+        expr: gmv_amount
+        description: 总营收
+    dimensions:
+      - name: order_date
+        type: time
+`;
+    const parsed = parseExternalOntology(richDbt, 'dbt_yaml');
+    assert.equal(parsed.detected_format, 'dbt_yaml');
+    assert.ok(parsed.terms.some((t) => String(t.definition || '').includes('订单事实表')));
+    assert.ok(parsed.terms.some((t) => String(t.name || '').includes('total_revenue') || String(t.definition || '').includes('总营收')));
+    assert.ok(parsed.mappings.some((m) => String(m.aggregation_semantics || '').toUpperCase().includes('SUM')));
   } finally {
     if (prevWs === undefined) delete process.env.EVO_WORKSPACE_DIR;
     else process.env.EVO_WORKSPACE_DIR = prevWs;

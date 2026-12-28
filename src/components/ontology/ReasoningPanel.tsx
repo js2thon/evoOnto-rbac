@@ -90,7 +90,18 @@ export function ReasoningPanel({
   const [newEvalQ, setNewEvalQ] = useState('');
   const [newEvalTerms, setNewEvalTerms] = useState('');
   const [newEvalConstraints, setNewEvalConstraints] = useState('');
+  const [newEvalMetricFilter, setNewEvalMetricFilter] = useState('');
+  const [newEvalMaskedCol, setNewEvalMaskedCol] = useState('');
+  const [newEvalFormula, setNewEvalFormula] = useState('');
   const [evalSaving, setEvalSaving] = useState(false);
+
+  const [synLoaded, setSynLoaded] = useState(false);
+  const [synBuiltinCount, setSynBuiltinCount] = useState(0);
+  const [synCustom, setSynCustom] = useState<string[][]>([]);
+  const [newSynGroup, setNewSynGroup] = useState('');
+  const [synSaving, setSynSaving] = useState(false);
+  const [synErr, setSynErr] = useState('');
+  const [synMsg, setSynMsg] = useState('');
 
   const runConsistency = async () => {
     setChecking(true);
@@ -245,10 +256,16 @@ export function ReasoningPanel({
         question: newEvalQ.trim(),
         expectedTerms,
         expectedConstraints: expectedConstraints.length > 0 ? expectedConstraints : undefined,
+        expectMetricFilter: newEvalMetricFilter.trim() || undefined,
+        expectMaskedColumn: newEvalMaskedCol.trim() || undefined,
+        expectDerivedFormula: newEvalFormula.trim() || undefined,
       });
       setNewEvalQ('');
       setNewEvalTerms('');
       setNewEvalConstraints('');
+      setNewEvalMetricFilter('');
+      setNewEvalMaskedCol('');
+      setNewEvalFormula('');
       await loadEvalCases();
     } catch (err) {
       setEvalErr((err as Error).message || '新增用例失败');
@@ -265,6 +282,53 @@ export function ReasoningPanel({
     } catch (err) {
       setEvalErr((err as Error).message || '删除用例失败');
     }
+  };
+
+  const loadSynonyms = async () => {
+    setSynErr('');
+    setSynMsg('');
+    try {
+      const res = await api.getOntologySynonyms();
+      setSynBuiltinCount(res.builtin.length);
+      setSynCustom(res.custom);
+      setSynLoaded(true);
+    } catch (err) {
+      setSynErr((err as Error).message || '加载同义词词典失败');
+    }
+  };
+
+  const handleSaveSynonyms = async (nextGroups: string[][]) => {
+    setSynSaving(true);
+    setSynErr('');
+    setSynMsg('');
+    try {
+      const res = await api.saveOntologySynonyms(nextGroups);
+      setSynBuiltinCount(res.builtin.length);
+      setSynCustom(res.custom);
+      setSynMsg(`已保存 ${res.custom.length} 组自定义同义词，并同步至语义检索。`);
+    } catch (err) {
+      setSynErr((err as Error).message || '保存同义词失败');
+    } finally {
+      setSynSaving(false);
+    }
+  };
+
+  const handleAddSynGroup = async (e: FormEvent) => {
+    e.preventDefault();
+    const words = Array.from(
+      new Set(
+        newSynGroup
+          .split(/[,，/、]/)
+          .map((w) => w.trim())
+          .filter(Boolean)
+      )
+    );
+    if (words.length < 2) {
+      setSynErr('每组同义词至少填写 2 个词（用逗号分隔）。');
+      return;
+    }
+    setNewSynGroup('');
+    await handleSaveSynonyms([...synCustom, words]);
   };
 
   const impactIdSuggestions = (() => {
@@ -782,7 +846,7 @@ export function ReasoningPanel({
               </span>
               <span className="text-slate-700">{impactReport.summary}</span>
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px] text-slate-600">
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 text-[11px] text-slate-600">
               <div className="bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
                 映射：<strong className="text-slate-900 tabular-nums">{impactReport.affectedMappings.length}</strong>
               </div>
@@ -796,12 +860,31 @@ export function ReasoningPanel({
                 指标：<strong className="text-slate-900 tabular-nums">{impactReport.affectedMetrics.length}</strong>
               </div>
               <div className="bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+                衍生指标：<strong className="text-slate-900 tabular-nums">{impactReport.affectedDerivedMetrics?.length ?? 0}</strong>
+              </div>
+              <div className="bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+                默认路径：<strong className="text-slate-900 tabular-nums">{impactReport.affectedDefaultPaths?.length ?? 0}</strong>
+              </div>
+              <div className="bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+                评估用例：<strong className="text-slate-900 tabular-nums">{impactReport.affectedEvalCases?.length ?? 0}</strong>
+              </div>
+              <div className="bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
                 涉及用户：<strong className="text-slate-900 tabular-nums">{impactReport.affectedUsersCount}</strong>
               </div>
             </div>
             {impactReport.affectedTables.length > 0 && (
               <p className="text-[11px] text-slate-500 font-mono">
                 涉及物理表：{impactReport.affectedTables.join('、')}
+              </p>
+            )}
+            {impactReport.affectedDerivedMetrics && impactReport.affectedDerivedMetrics.length > 0 && (
+              <p className="text-[11px] text-amber-800">
+                间接影响衍生指标：{impactReport.affectedDerivedMetrics.map((d) => `${d.name} (${d.reason})`).join('；')}
+              </p>
+            )}
+            {impactReport.affectedEvalCases && impactReport.affectedEvalCases.length > 0 && (
+              <p className="text-[11px] text-slate-600">
+                受影响评估用例：{impactReport.affectedEvalCases.map((c) => c.question).join('；')}
               </p>
             )}
           </div>
@@ -863,7 +946,7 @@ export function ReasoningPanel({
             <div className="flex flex-wrap items-center gap-3">
               <span className="font-mono text-slate-700">版本 {evalReport.target.version}</span>
               <span className="px-2 py-0.5 rounded border bg-slate-50 border-slate-200 font-medium tabular-nums">
-                通过率 {(evalReport.target.passRate * 100).toFixed(1)}% ({evalReport.target.passedCases}/{evalReport.target.totalCases})
+                通过率 {evalReport.target.passRate.toFixed(1)}% ({evalReport.target.passedCases}/{evalReport.target.totalCases})
               </span>
               <span className="text-slate-600 tabular-nums">
                 术语召回 {(evalReport.target.avgTermRecall * 100).toFixed(1)}% · 约束召回 {(evalReport.target.avgConstraintRecall * 100).toFixed(1)}%
@@ -877,7 +960,7 @@ export function ReasoningPanel({
                   }`}
                 >
                   较基线 {evalReport.deltaPassRate >= 0 ? '+' : ''}
-                  {(evalReport.deltaPassRate * 100).toFixed(1)}%
+                  {evalReport.deltaPassRate.toFixed(1)}%
                 </span>
               )}
             </div>
@@ -889,7 +972,7 @@ export function ReasoningPanel({
             <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden">
               {evalReport.target.cases.map((c) => (
                 <div key={c.id} className="px-3.5 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div className="min-w-0">
+                  <div className="min-w-0 space-y-0.5">
                     <span className="text-slate-800">{c.question}</span>
                     {c.missingTerms.length > 0 && (
                       <p className="text-[11px] text-red-600">缺少术语：{c.missingTerms.join('、')}</p>
@@ -897,6 +980,23 @@ export function ReasoningPanel({
                     {c.missingConstraints.length > 0 && (
                       <p className="text-[11px] text-amber-700">未命中约束：{c.missingConstraints.join('、')}</p>
                     )}
+                    <div className="flex flex-wrap gap-1.5 text-[10px]">
+                      {typeof c.metricFilterOk === 'boolean' && (
+                        <span className={c.metricFilterOk ? 'text-emerald-700' : 'text-red-600'}>
+                          过滤断言{c.metricFilterOk ? '通过' : '失败'}
+                        </span>
+                      )}
+                      {typeof c.maskingOk === 'boolean' && (
+                        <span className={c.maskingOk ? 'text-emerald-700' : 'text-red-600'}>
+                          脱敏断言{c.maskingOk ? '通过' : '失败'}
+                        </span>
+                      )}
+                      {typeof c.formulaOk === 'boolean' && (
+                        <span className={c.formulaOk ? 'text-emerald-700' : 'text-red-600'}>
+                          公式断言{c.formulaOk ? '通过' : '失败'}
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <span
                     className={`px-1.5 py-0.5 text-[10px] font-medium rounded border shrink-0 ${
@@ -926,6 +1026,9 @@ export function ReasoningPanel({
                       <div className="text-slate-800 truncate">{c.question}</div>
                       <div className="text-[11px] text-slate-500 font-mono truncate">
                         术语: {c.expectedTerms.join(', ') || '—'} · 约束: {c.expectedConstraints.join(', ') || '—'}
+                        {c.expectMetricFilter ? ` · 过滤: ${c.expectMetricFilter}` : ''}
+                        {c.expectMaskedColumn ? ` · 脱敏: ${c.expectMaskedColumn}` : ''}
+                        {c.expectDerivedFormula ? ` · 公式: ${c.expectDerivedFormula}` : ''}
                       </div>
                     </div>
                     {isAdmin && (
@@ -942,31 +1045,123 @@ export function ReasoningPanel({
               </div>
             )}
             {isAdmin && (
-              <form onSubmit={(e) => void handleAddEvalCase(e)} className="grid grid-cols-1 md:grid-cols-12 gap-2">
+              <form onSubmit={(e) => void handleAddEvalCase(e)} className="space-y-2">
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-2">
+                  <input
+                    value={newEvalQ}
+                    onChange={(e) => setNewEvalQ(e.target.value)}
+                    placeholder="评估问题，如：华东客户本月GMV"
+                    className="md:col-span-5 h-8 px-2.5 text-xs bg-white border border-slate-300 rounded-lg"
+                  />
+                  <input
+                    value={newEvalTerms}
+                    onChange={(e) => setNewEvalTerms(e.target.value)}
+                    placeholder="期望术语（逗号分隔）"
+                    className="md:col-span-3 h-8 px-2.5 text-xs bg-white border border-slate-300 rounded-lg"
+                  />
+                  <input
+                    value={newEvalConstraints}
+                    onChange={(e) => setNewEvalConstraints(e.target.value)}
+                    placeholder="期望约束ID（可选）"
+                    className="md:col-span-2 h-8 px-2.5 text-xs bg-white border border-slate-300 rounded-lg"
+                  />
+                  <button
+                    type="submit"
+                    disabled={evalSaving}
+                    className="md:col-span-2 h-8 px-3 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                  >
+                    {evalSaving ? '保存中…' : '新增用例'}
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                  <input
+                    value={newEvalMetricFilter}
+                    onChange={(e) => setNewEvalMetricFilter(e.target.value)}
+                    placeholder="指标过滤断言（可选，如 status = 'paid'）"
+                    className="h-8 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-lg"
+                  />
+                  <input
+                    value={newEvalMaskedCol}
+                    onChange={(e) => setNewEvalMaskedCol(e.target.value)}
+                    placeholder="脱敏字段断言（可选，如 mobile）"
+                    className="h-8 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-lg"
+                  />
+                  <input
+                    value={newEvalFormula}
+                    onChange={(e) => setNewEvalFormula(e.target.value)}
+                    placeholder="衍生公式断言（可选，如 SUM(a)/COUNT(b)）"
+                    className="h-8 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-lg"
+                  />
+                </div>
+              </form>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* 7. Custom Synonym Dictionary */}
+      <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <h3 className="text-sm font-semibold text-slate-900">
+              自定义同义词词典
+            </h3>
+            <p className="text-xs text-slate-500">
+              扩展中英文业务同义词组，实时作用于语义检索、术语解析与多源本体对齐（内置词典与自定义词典自动合并）。
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadSynonyms()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer shrink-0"
+          >
+            {synLoaded ? '刷新词典' : '加载词典'}
+          </button>
+        </div>
+
+        {synErr && <p className="text-xs text-red-600">{synErr}</p>}
+        {synMsg && <p className="text-xs text-emerald-700">{synMsg}</p>}
+
+        {synLoaded && (
+          <div className="space-y-3 text-xs">
+            <p className="text-slate-600">
+              已启用内置词组 <strong className="text-slate-900 tabular-nums">{synBuiltinCount}</strong> 组 · 自定义词组 <strong className="text-slate-900 tabular-nums">{synCustom.length}</strong> 组
+            </p>
+            {synCustom.length > 0 && (
+              <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden">
+                {synCustom.map((grp, idx) => (
+                  <div key={idx} className="px-3 py-2 flex items-center justify-between gap-2">
+                    <span className="font-mono text-slate-800">{grp.join(' ↔ ')}</span>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        disabled={synSaving}
+                        onClick={() =>
+                          void handleSaveSynonyms(synCustom.filter((_, i) => i !== idx))
+                        }
+                        className="text-[11px] text-red-600 hover:underline shrink-0 cursor-pointer"
+                      >
+                        删除
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+            {isAdmin && (
+              <form onSubmit={(e) => void handleAddSynGroup(e)} className="flex flex-col sm:flex-row gap-2">
                 <input
-                  value={newEvalQ}
-                  onChange={(e) => setNewEvalQ(e.target.value)}
-                  placeholder="评估问题，如：华东客户本月GMV"
-                  className="md:col-span-5 h-8 px-2.5 text-xs bg-white border border-slate-300 rounded-lg"
-                />
-                <input
-                  value={newEvalTerms}
-                  onChange={(e) => setNewEvalTerms(e.target.value)}
-                  placeholder="期望术语（逗号分隔）"
-                  className="md:col-span-3 h-8 px-2.5 text-xs bg-white border border-slate-300 rounded-lg"
-                />
-                <input
-                  value={newEvalConstraints}
-                  onChange={(e) => setNewEvalConstraints(e.target.value)}
-                  placeholder="期望约束ID（可选）"
-                  className="md:col-span-2 h-8 px-2.5 text-xs bg-white border border-slate-300 rounded-lg"
+                  value={newSynGroup}
+                  onChange={(e) => setNewSynGroup(e.target.value)}
+                  placeholder="输入同义词组（逗号分隔），如：客单价, AOV, avg_order_value"
+                  className="flex-1 h-8 px-2.5 text-xs bg-white border border-slate-300 rounded-lg"
                 />
                 <button
                   type="submit"
-                  disabled={evalSaving}
-                  className="md:col-span-2 h-8 px-3 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                  disabled={synSaving}
+                  className="h-8 px-3.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg whitespace-nowrap cursor-pointer"
                 >
-                  {evalSaving ? '保存中…' : '新增用例'}
+                  {synSaving ? '保存中…' : '添加词组'}
                 </button>
               </form>
             )}

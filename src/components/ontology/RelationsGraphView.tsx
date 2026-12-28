@@ -72,8 +72,11 @@ export function RelationsGraphView({
   const [draftTarget, setDraftTarget] = useState('');
   const [draftRelType, setDraftRelType] = useState('related_to');
   const [draftCondition, setDraftCondition] = useState('');
+  const [draftCardinality, setDraftCardinality] = useState('N:1');
+  const [draftIsDefault, setDraftIsDefault] = useState(false);
   const [draftSeverity, setDraftSeverity] = useState<'warn' | 'block'>('warn');
   const [draftScope, setDraftScope] = useState('sql_generation');
+  const [draftSqlFilter, setDraftSqlFilter] = useState('');
   const [draftKeywords, setDraftKeywords] = useState('');
   const [draftDesc, setDraftDesc] = useState('');
   const [draftReason, setDraftReason] = useState('');
@@ -154,6 +157,8 @@ export function RelationsGraphView({
       setDraftTarget(r.target || '');
       setDraftRelType(r.relation_type || 'related_to');
       setDraftCondition(r.connection_condition || '');
+      setDraftCardinality(r.cardinality || 'N:1');
+      setDraftIsDefault(Boolean(r.is_default));
       setDraftDesc(r.description || '');
       setDraftReason('');
     } else if (selection.kind === 'constraint') {
@@ -163,6 +168,7 @@ export function RelationsGraphView({
       setDraftTarget(c.target || '');
       setDraftSeverity(c.severity === 'block' ? 'block' : 'warn');
       setDraftScope(c.scope || 'sql_generation');
+      setDraftSqlFilter(c.sql_filter || '');
       setDraftKeywords((c.trigger_keywords || []).join(', '));
       setDraftDesc(c.description || '');
       setDraftReason('');
@@ -172,6 +178,8 @@ export function RelationsGraphView({
       setDraftTarget(graphNodes[1]?.id || graphNodes[0]?.id || '');
       setDraftRelType('belongs_to');
       setDraftCondition('');
+      setDraftCardinality('N:1');
+      setDraftIsDefault(false);
       setDraftDesc('');
       setDraftReason('');
     } else if (selection.kind === 'new_constraint') {
@@ -179,6 +187,7 @@ export function RelationsGraphView({
       setDraftTarget(selection.presetTarget || '');
       setDraftSeverity('warn');
       setDraftScope('sql_generation');
+      setDraftSqlFilter('');
       setDraftKeywords('');
       setDraftDesc('');
       setDraftReason('');
@@ -256,6 +265,8 @@ export function RelationsGraphView({
           relation_type: draftRelType.trim() || 'related_to',
           target: draftTarget.trim(),
           connection_condition: draftCondition.trim(),
+          cardinality: draftCardinality || undefined,
+          is_default: draftIsDefault || undefined,
           description: draftDesc.trim(),
           lifecycle: { state: 'active' },
         },
@@ -291,6 +302,7 @@ export function RelationsGraphView({
           constraint_type: draftSeverity === 'block' ? 'security' : 'semantic',
           severity: draftSeverity,
           scope: draftScope.trim() || 'sql_generation',
+          sql_filter: draftSqlFilter.trim() || undefined,
           trigger_keywords: draftKeywords
             .split(/[,，/]/)
             .map((k) => k.trim())
@@ -971,6 +983,31 @@ export function RelationsGraphView({
                   />
                 </label>
 
+                <div className="grid grid-cols-2 gap-2.5 items-center">
+                  <label className="block space-y-1">
+                    <span className="text-slate-600 font-medium">关系基数</span>
+                    <select
+                      value={draftCardinality}
+                      onChange={(e) => setDraftCardinality(e.target.value)}
+                      className="w-full h-9 px-2 font-mono bg-white border border-slate-300 rounded-lg"
+                    >
+                      <option value="1:1">1:1</option>
+                      <option value="1:N">1:N</option>
+                      <option value="N:1">N:1</option>
+                      <option value="N:M">N:M</option>
+                    </select>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 pt-5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={draftIsDefault}
+                      onChange={(e) => setDraftIsDefault(e.target.checked)}
+                      className="rounded border-slate-300"
+                    />
+                    默认推荐路径
+                  </label>
+                </div>
+
                 <label className="block space-y-1">
                   <span className="text-slate-600 font-medium">说明</span>
                   <textarea
@@ -1087,6 +1124,16 @@ export function RelationsGraphView({
                     onChange={(e) => setDraftKeywords(e.target.value)}
                     placeholder="薪资, 手机号, 已取消"
                     className="w-full h-9 px-2.5 bg-white border border-slate-300 rounded-lg"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-slate-600 font-medium">强制 SQL 过滤条件（可选）</span>
+                  <input
+                    value={draftSqlFilter}
+                    onChange={(e) => setDraftSqlFilter(e.target.value)}
+                    placeholder="status = 'paid'"
+                    className="w-full h-9 px-2.5 font-mono bg-white border border-slate-300 rounded-lg"
                   />
                 </label>
 

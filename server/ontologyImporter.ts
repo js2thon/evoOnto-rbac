@@ -471,13 +471,36 @@ function parseDbtYaml(content: string, warnings: string[]): ParsedOntologyBundle
     return tid;
   };
 
-  for (const rawLine of content.split(/\r?\n/)) {
+  const rawLines = content.split(/\r?\n/);
+  // Pre-collect simple inline YAML anchors (&name value) for alias (*name) substitution
+  const anchors = new Map<string, string>();
+  for (const rl of rawLines) {
+    const am = rl.match(/:\s*&([A-Za-z0-9_-]+)\s+(.+)$/);
+    if (am) {
+      anchors.set(am[1], am[2].trim());
+    }
+  }
+  const expandAnchor = (rawVal: string): string => {
+    const trimmed = rawVal.trim();
+    const aliasMatch = trimmed.match(/^\*([A-Za-z0-9_-]+)$/);
+    if (aliasMatch && anchors.has(aliasMatch[1])) {
+      return anchors.get(aliasMatch[1])!;
+    }
+    return trimmed.replace(/^&[A-Za-z0-9_-]+\s+/, '');
+  };
+
+  let curSubSection = '';
+  let i = 0;
+  while (i < rawLines.length) {
+    const rawLine = rawLines[i];
+    i++;
     if (!rawLine.trim() || rawLine.trim().startsWith('#')) continue;
     const indent = rawLine.match(/^\s*/)?.[0].length ?? 0;
     const trim = rawLine.trim();
 
     if (/^(models|semantic_models|metrics):\s*$/.test(trim) && indent === 0) {
-      section = trim.replace(':', '') as typeof section;
+      section = trim.replace(':', '');
+      curSubSection = '';
       curModel = '';
       curCol = '';
       curMetric = null;
@@ -487,7 +510,7 @@ function parseDbtYaml(content: string, warnings: string[]): ParsedOntologyBundle
     if (section === 'metrics') {
       const mStart = trim.match(/^-\s+name:\s*(.+)$/);
       if (mStart) {
-        const name = String(parseSimpleYamlScalar(mStart[1]));
+        const name = String(parseSimpleYamlScalar(expandAnchor(mStart[1])));
         curMetric = {
           id: `metric_dbt_${asciiSlug(name)}`,
           name,
@@ -501,27 +524,48 @@ function parseDbtYaml(content: string, warnings: string[]): ParsedOntologyBundle
         terms.push(curMetric);
         continue;
       }
-      const kv = trim.match(/^([A-Za-z0-9_]+):\s*(.+)$/);
+      const kv = trim.match(/^([A-Za-z0-9_]+):\s*(.*)$/);
       if (kv && curMetric) {
-        const val = String(parseSimpleYamlScalar(kv[2]));
-        if (kv[1] === 'description' || kv[1] === 'label') {
-          if (kv[1] === 'label') curMetric.name = val;
-          else curMetric.definition = val;
-        } else if (kv[1] === 'expr' || kv[1] === 'calculation_method') {
-          curMetric.formula = val;
+        const key = kv[1];
+        let val = expandAnchor(kv[2]);
+        if (val === '|' || val === '>' || val === '|-' || val === '>-') {
+          const folded: string[] = [];
+          while (i < rawLines.length) {
+            const nxt = rawLines[i];
+            if (!nxt.trim()) {
+              i++;
+              continue;
+            }
+            const ni = nxt.match(/^\s*/)?.[0].length ?? 0;
+            if (ni <= indent) break;
+            folded.push(nxt.trim());
+            i++;
+          }
+          val = folded.join(' ');
+        } else {
+          val = String(parseSimpleYamlScalar(val));
         }
+        if (key === 'label') curMetric.name = val;
+        else if (key === 'description') curMetric.definition = val;
+        else if (key === 'expr' || key === 'calculation_method') curMetric.formula = val;
       }
       continue;
     }
 
     if (section === 'models' || section === 'semantic_models') {
+      if (section === 'semantic_models' && /^(entities|measures|dimensions|columns):\s*$/.test(trim)) {
+        curSubSection = trim.replace(':', '');
+        colIndent = -1;
+        continue;
+      }
       const nameMatch = trim.match(/^-\s+name:\s*(.+)$/);
       if (nameMatch) {
-        const nm = String(parseSimpleYamlScalar(nameMatch[1]));
+        const nm = String(parseSimpleYamlScalar(expandAnchor(nameMatch[1])));
         if (!curModel || indent <= modelIndent) {
           curModel = nm;
           modelIndent = indent;
           curCol = '';
+          curSubSection = '';
           colIndent = -1;
           ensureModelEntity(nm);
         } else if (colIndent === -1 || indent >= colIndent) {
@@ -529,12 +573,20 @@ function parseDbtYaml(content: string, warnings: string[]): ParsedOntologyBundle
           colIndent = indent;
           const modelTid = ensureModelEntity(curModel);
           const tid = `term_dbt_${asciiSlug(curModel)}_${asciiSlug(nm)}`;
+          const termType =
+            curSubSection === 'measures'
+              ? 'metric'
+              : curSubSection === 'dimensions'
+                ? 'dimension'
+                : curSubSection === 'entities'
+                  ? 'entity'
+                  : 'attribute';
           if (!terms.some((t) => t.id === tid)) {
             terms.push({
               id: tid,
               name: `${curModel}.${nm}`,
-              type: 'attribute',
-              definition: `dbt 字段 ${curModel}.${nm}`,
+              type: termType,
+              definition: `dbt ${curSubSection || '字段'} ${curModel}.${nm}`,
               scope: 'dbt',
               aliases: [nm, `${curModel}.${nm}`],
               evidence_refs: [evId],
@@ -550,10 +602,10 @@ function parseDbtYaml(content: string, warnings: string[]): ParsedOntologyBundle
             relations.push({
               id: `rel_dbt_${asciiSlug(curModel)}_${asciiSlug(nm)}`,
               source: modelTid,
-              relation_type: 'has_property',
+              relation_type: curSubSection === 'entities' ? 'identifies' : 'has_property',
               target: tid,
               cardinality: '1:1',
-              description: `${curModel} 包含属性 ${nm}`,
+              description: `${curModel} 包含 ${nm}`,
             });
             if (PII_COL_RE.test(nm)) {
               constraints.push({
@@ -570,14 +622,44 @@ function parseDbtYaml(content: string, warnings: string[]): ParsedOntologyBundle
         continue;
       }
 
-      const descMatch = trim.match(/^description:\s*(.+)$/);
+      const descMatch = trim.match(/^description:\s*(.*)$/);
       if (descMatch && curModel) {
-        const desc = String(parseSimpleYamlScalar(descMatch[1]));
+        let desc = expandAnchor(descMatch[1]);
+        if (desc === '|' || desc === '>' || desc === '|-' || desc === '>-') {
+          const folded: string[] = [];
+          while (i < rawLines.length) {
+            const nxt = rawLines[i];
+            if (!nxt.trim()) {
+              i++;
+              continue;
+            }
+            const ni = nxt.match(/^\s*/)?.[0].length ?? 0;
+            if (ni <= indent) break;
+            folded.push(nxt.trim());
+            i++;
+          }
+          desc = folded.join(' ');
+        } else {
+          desc = String(parseSimpleYamlScalar(desc));
+        }
         const targetId = curCol
           ? `term_dbt_${asciiSlug(curModel)}_${asciiSlug(curCol)}`
           : `obj_dbt_${asciiSlug(curModel)}`;
         const t = terms.find((x) => x.id === targetId);
         if (t && desc) t.definition = desc;
+        continue;
+      }
+
+      const exprMatch = trim.match(/^(expr|agg):\s*(.+)$/);
+      if (exprMatch && curModel && curCol) {
+        const targetId = `term_dbt_${asciiSlug(curModel)}_${asciiSlug(curCol)}`;
+        const val = String(parseSimpleYamlScalar(expandAnchor(exprMatch[2])));
+        const mapObj = mappings.find((m) => m.term_id === targetId);
+        if (mapObj && exprMatch[1] === 'agg') {
+          mapObj.aggregation_semantics = `${val.toUpperCase()}(${curCol})`;
+        } else if (mapObj && exprMatch[1] === 'expr') {
+          mapObj.derived_formula = val;
+        }
       }
     }
   }

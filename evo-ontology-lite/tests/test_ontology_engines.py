@@ -343,6 +343,91 @@ class TestOntologyEngines(unittest.TestCase):
         self.assertGreaterEqual(_similarity("GMV", "销售额"), 0.5)
         self.assertGreaterEqual(_similarity("客户", "customer"), 0.5)
 
+    def test_python_parity_impact_eval_importer_synonyms_and_metrics(self):
+        from gateway.ontology_impact import analyze_ontology_impact
+        from gateway.eval_suite import add_eval_case, run_eval_regression
+        from gateway.ontology_importer import parse_external_ontology
+
+        recs = _base_records()
+        recs["terms"].append(
+            {
+                "id": "t_rev_per_order",
+                "name": "单均收入",
+                "type": "metric",
+                "scope": "sales",
+                "formula": "SUM(t_order) / COUNT(t_customer)",
+                "time_column": "order_date",
+            }
+        )
+        recs["relations"][0]["is_default"] = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = GuardedEvoOntology(tmp)
+            adapter.commit_bundle(recs, admin_uid="admin")
+
+            ev = add_eval_case(
+                Path(tmp),
+                {
+                    "question": "查询客户订单",
+                    "expectedTerms": ["客户", "订单"],
+                    "expectedConstraints": ["c_order_valid"],
+                    "expectDerivedFormula": "SUM(t_order)",
+                },
+            )
+            impact = analyze_ontology_impact(recs, "terms", "t_order", eval_cases=[ev])
+            self.assertTrue(any(d["id"] == "t_rev_per_order" for d in impact["affectedDerivedMetrics"]))
+            self.assertTrue(any(c["id"] == ev["id"] for c in impact["affectedEvalCases"]))
+            rel_impact = analyze_ontology_impact(recs, "relations", "r_cust_ord", eval_cases=[ev])
+            self.assertTrue(any(p["id"] == "r_cust_ord" for p in rel_impact["affectedDefaultPaths"]))
+
+            # Eval regression report and publish gate
+            reg = run_eval_regression(Path(tmp), "v1", recs)
+            self.assertEqual(reg["target"]["passedCases"], 1)
+            self.assertEqual(reg["target"]["passRate"], 100.0)
+            self.assertTrue(reg["target"]["cases"][0]["formulaOk"])
+
+            admin_caller = CallerContext(
+                user_id="u_admin", role="admin", account_type="personal", delegation_uid="admin"
+            )
+            policy_file = Path(tmp) / "policy.json"
+            policy_file.write_text('{"users":[{"id":"u_admin","delegationUid":"admin","role":"admin","policies":{}}]}', encoding="utf-8")
+            admin_policy = GovernancePolicyStore(policy_file).resolve_policy(admin_caller)
+
+            # Custom synonym updates and affects browse/resolve dynamically
+            syn_res = adapter.update_synonyms([["订单单据", "my_order_syn"]])
+            self.assertEqual(len(syn_res["custom"]), 1)
+            got_syn = adapter.get_synonyms()
+            self.assertEqual(len(got_syn["custom"]), 1)
+            self.assertGreaterEqual(len(got_syn["builtin"]), 5)
+
+            browse = adapter.browse_semantics("customer", admin_policy)
+            self.assertTrue(any(item["id"] == "t_customer" for item in browse["items"]))
+
+            metrics = adapter.list_metrics(admin_policy)
+            self.assertGreaterEqual(len(metrics["metrics"]), 1)
+
+            # Importer parity
+            csv_res = parse_external_ontology(
+                "table,column,term_name,aliases,definition,aggregation,sensitive\n"
+                "sales.orders,amount,GMV,销售额,成交总额,SUM(amount),false\n"
+                "crm.customer,mobile,手机号,phone,联系电话,,true",
+                "auto",
+            )
+            self.assertEqual(csv_res["detected_format"], "csv_dict")
+            self.assertEqual(len(csv_res["terms"]), 2)
+            self.assertTrue(any(c.get("constraint_type") == "privacy" for c in csv_res["constraints"]))
+
+            # enforce_eval_gate blocks a consistent rename that regresses Golden Eval
+            bad_prop = adapter.stage_evolution_proposal(
+                caller=admin_caller,
+                family="terms",
+                operation="upsert",
+                record={"id": "t_order", "name": "无关实体XYZ", "type": "entity", "scope": "sales"},
+                reason="test eval gate",
+            )
+            with self.assertRaises(ValueError):
+                adapter.publish_proposal(bad_prop["id"], admin_uid="admin", enforce_eval_gate=True)
+
 
 if __name__ == "__main__":
     unittest.main()

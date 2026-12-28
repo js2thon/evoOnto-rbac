@@ -423,10 +423,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  publishEvoProposal: (proposalId: string) =>
+  publishEvoProposal: (proposalId: string, opts?: { enforceEvalGate?: boolean }) =>
     requestJson<{ data: EvoProposal }>(
       `/api/evo/evolution/publish/${encodeURIComponent(proposalId)}`,
-      { method: 'POST' }
+      {
+        method: 'POST',
+        body: opts ? JSON.stringify({ enforceEvalGate: Boolean(opts.enforceEvalGate) }) : undefined,
+      }
     ),
   rejectEvoProposal: (proposalId: string) =>
     requestJson<{ data: EvoProposal }>(
@@ -596,6 +599,9 @@ export const api = {
     expectedConstraints?: string[];
     pathSource?: string;
     pathTarget?: string;
+    expectMetricFilter?: string;
+    expectMaskedColumn?: string;
+    expectDerivedFormula?: string;
   }) =>
     requestJson<{ case: EvoEvalCase }>('/api/evo/eval/cases', {
       method: 'POST',
@@ -609,6 +615,13 @@ export const api = {
     requestJson<EvoEvalRegressionReport>('/api/evo/eval/run', {
       method: 'POST',
       body: JSON.stringify(payload || {}),
+    }),
+  getOntologySynonyms: () =>
+    requestJson<{ builtin: string[][]; custom: string[][] }>('/api/evo/synonyms'),
+  saveOntologySynonyms: (custom: string[][]) =>
+    requestJson<{ builtin: string[][]; custom: string[][] }>('/api/evo/synonyms', {
+      method: 'PUT',
+      body: JSON.stringify({ custom }),
     }),
   askOntologyAssistant: (payload: {
     mode: 'auto' | 'build' | 'optimize';
@@ -1017,6 +1030,9 @@ export interface EvoTerm {
   type?: string;
   definition?: string;
   scope?: string;
+  formula?: string;
+  derived_formula?: string;
+  time_column?: string;
   aliases?: string[];
   evidence_refs?: string[];
   lifecycle?: { state?: string };
@@ -1030,6 +1046,8 @@ export interface EvoMapping {
   column?: string;
   aggregation_semantics?: string;
   grain?: string;
+  time_column?: string;
+  derived_formula?: string;
   sample_values?: string[];
   masked_for_user?: boolean;
   validation?: { confidence?: string; evidence?: string[] };
@@ -1042,6 +1060,8 @@ export interface EvoRelation {
   relation_type?: string;
   target?: string;
   connection_condition?: string;
+  cardinality?: string;
+  is_default?: boolean;
   description?: string;
   evidence_refs?: string[];
 }
@@ -1053,6 +1073,7 @@ export interface EvoConstraint {
   trigger_keywords?: string[];
   severity?: string;
   scope?: string;
+  sql_filter?: string;
   description?: string;
   evidence_refs?: string[];
 }
@@ -1160,6 +1181,9 @@ export interface EvoImpactReport {
   affectedRelations: { id: string; source: string; target: string; relation_type: string }[];
   affectedConstraints: { id: string; target: string; constraint_type: string; severity: string }[];
   affectedMetrics: { id: string; name: string }[];
+  affectedDerivedMetrics?: { id: string; name: string; reason: string }[];
+  affectedDefaultPaths?: { id: string; source: string; target: string; relation_type: string }[];
+  affectedEvalCases?: { id: string; question: string; reason: string }[];
   affectedTables: string[];
   affectedUsersCount: number;
   summary: string;
@@ -1172,6 +1196,9 @@ export interface EvoEvalCase {
   expectedConstraints: string[];
   pathSource?: string;
   pathTarget?: string;
+  expectMetricFilter?: string;
+  expectMaskedColumn?: string;
+  expectDerivedFormula?: string;
   createdAt: string;
 }
 
@@ -1191,6 +1218,9 @@ export interface EvoEvalVersionReport {
     termRecall: number;
     constraintRecall: number;
     pathOk: boolean;
+    metricFilterOk?: boolean;
+    maskingOk?: boolean;
+    formulaOk?: boolean;
     missingTerms: string[];
     missingConstraints: string[];
   }[];

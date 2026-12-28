@@ -44,6 +44,14 @@ import {
   type EvalRegressionReport,
   type GoldenEvalCase,
 } from './evalSuite.ts';
+import {
+  expandSynonyms,
+  getEffectiveSynonymGroups,
+  hybridSimilarity,
+  loadCustomSynonyms,
+  registerRuntimeCustomSynonyms,
+  saveCustomSynonyms,
+} from './ontologyRag.ts';
 
 export type EvoFamily = 'terms' | 'mappings' | 'relations' | 'constraints' | 'evidence';
 
@@ -513,23 +521,39 @@ export function browseLocalSemantics(
       ? [`${kind}s` as Exclude<EvoFamily, 'evidence'>]
       : ['terms', 'mappings', 'relations', 'constraints'];
 
+  const wsDir = resolveWorkspaceDir();
+  registerRuntimeCustomSynonyms(loadCustomSynonyms(wsDir));
+  const expandedQTokens = expandSynonyms(query);
+
   const scored: { score: number; kind: string; item: Record<string, unknown> }[] = [];
   for (const fam of families) {
     for (const item of snap[fam]) {
-      const hay = JSON.stringify(item).toLowerCase();
+      const hayParts = [
+        String(item.id || ''),
+        String(item.name || ''),
+        String(item.definition || ''),
+        String(item.description || ''),
+        String(item.table || ''),
+        String(item.column || ''),
+        ...(Array.isArray(item.aliases) ? item.aliases.map(String) : []),
+      ];
+      const hay = hayParts.join(' ').toLowerCase();
       const iTokens = tokenize(hay);
       let score = 0;
-      if (qTokens.size === 0) {
+      if (!queryLow) {
         score = 1;
       } else {
-        for (const t of qTokens) {
-          if (iTokens.has(t)) score += 1;
+        const sim = hybridSimilarity(queryLow, hayParts.join(' '));
+        const nameSim = hybridSimilarity(queryLow, String(item.name || item.id || ''));
+        for (const t of expandedQTokens) {
+          if (iTokens.has(t)) score += 0.6;
         }
-        if (queryLow && hay.includes(queryLow)) {
-          score += 2;
+        if (hay.includes(queryLow)) score += 2;
+        if (sim >= 0.35 || nameSim >= 0.35) {
+          score += Math.max(sim, nameSim) * 4;
         }
       }
-      if (qTokens.size === 0 || score > 0 || (queryLow && hay.includes(queryLow))) {
+      if (!queryLow || score >= 0.6 || (queryLow && hay.includes(queryLow))) {
         scored.push({ score, kind: fam.slice(0, -1), item });
       }
     }
@@ -607,10 +631,14 @@ export function resolveLocalSemantics(
   const contextLow = String(params.context || '').trim().toLowerCase();
   const contextTokens = tokenize(contextLow);
 
+  const wsDir = resolveWorkspaceDir();
+  registerRuntimeCustomSynonyms(loadCustomSynonyms(wsDir));
+
   const resolved = mentions.slice(0, 8).flatMap((mention) => {
     const mLow = String(mention || '').trim().toLowerCase();
     if (!mLow) return [];
     const mTokens = tokenize(mLow);
+    const expandedMTokens = expandSynonyms(mLow);
 
     let matchedTerms = snap.terms.filter((t) => {
       const name = String(t.name || '').toLowerCase();
@@ -622,32 +650,42 @@ export function resolveLocalSemantics(
         aliases.some((a) => String(a).toLowerCase().includes(mLow))
       );
     });
-    let matchMode: 'exact_substring' | 'bigram_overlap' = 'exact_substring';
+    let matchMode: 'exact_substring' | 'hybrid_synonym' | 'bigram_overlap' = 'exact_substring';
 
-    // Fallback to CJK bigram / token overlap when exact substring misses
-    if (matchedTerms.length === 0 && mTokens.size > 0) {
-      matchMode = 'bigram_overlap';
+    // Hybrid bilingual synonym + n-gram vector fallback when exact substring misses
+    if (matchedTerms.length === 0) {
       const ranked = snap.terms
         .map((t) => {
-          const hay = [
+          const hayParts = [
             t.name,
             t.id,
             t.definition,
             ...(Array.isArray(t.aliases) ? t.aliases : []),
           ]
             .filter(Boolean)
-            .join(' ')
-            .toLowerCase();
-          const tTokens = tokenize(hay);
+            .map(String);
+          const hay = hayParts.join(' ');
+          const sim = Math.max(
+            hybridSimilarity(mLow, String(t.name || '')),
+            hybridSimilarity(mLow, hay),
+            ...(Array.isArray(t.aliases)
+              ? t.aliases.map((a) => hybridSimilarity(mLow, String(a)))
+              : [])
+          );
+          const tTokens = tokenize(hay.toLowerCase());
           let overlap = 0;
-          for (const tok of mTokens) {
+          for (const tok of expandedMTokens) {
             if (tTokens.has(tok)) overlap += 1;
           }
-          return { term: t, overlap };
+          const score = sim * 2 + overlap * 0.4;
+          return { term: t, sim, overlap, score };
         })
-        .filter((x) => x.overlap > 0)
-        .sort((a, b) => b.overlap - a.overlap);
-      matchedTerms = ranked.slice(0, 5).map((x) => x.term);
+        .filter((x) => x.sim >= 0.35 || x.overlap > 0)
+        .sort((a, b) => b.score - a.score);
+      if (ranked.length > 0) {
+        matchMode = ranked[0].sim >= 0.35 ? 'hybrid_synonym' : 'bigram_overlap';
+        matchedTerms = ranked.slice(0, 5).map((x) => x.term);
+      }
     }
 
     const termIds = new Set(matchedTerms.map((t) => String(t.id || '')));
@@ -746,7 +784,11 @@ export function stageLocalProposal(
   return proposal;
 }
 
-export function publishLocalProposal(proposalId: string, adminUid: string): EvoProposal {
+export function publishLocalProposal(
+  proposalId: string,
+  adminUid: string,
+  opts?: { enforceEvalGate?: boolean }
+): EvoProposal {
   if (!SAFE_VERSION_RE.test(proposalId)) {
     throw new Error('非法的 proposalId');
   }
@@ -765,6 +807,13 @@ export function publishLocalProposal(proposalId: string, adminUid: string): EvoP
   }
 
   const { version: curVer, records } = loadRawRecords(wsDir);
+  const baseRecordsSnapshot = {
+    terms: [...records.terms],
+    mappings: [...records.mappings],
+    relations: [...records.relations],
+    constraints: [...records.constraints],
+    evidence: [...records.evidence],
+  };
   const gate = validateEvolutionCandidate(
     {
       family: proposal.family,
@@ -787,6 +836,21 @@ export function publishLocalProposal(proposalId: string, adminUid: string): EvoP
     list.push(proposal.record);
   }
   records[proposal.family] = list;
+
+  // Optional Golden Eval regression gate before bumping active version
+  if (opts?.enforceEvalGate) {
+    const evalCases = loadGoldenEvalCases(wsDir);
+    if (evalCases.length > 0) {
+      const reg = runEvalRegression(wsDir, 'candidate', records, curVer, baseRecordsSnapshot);
+      if (reg.regressions.length > 0 || (reg.deltaPassRate !== null && reg.deltaPassRate < 0)) {
+        const err = new Error(
+          `黄金回归评估门禁拦截：存在退化用例 ${reg.regressions.join('、') || '通过率下降'}（${reg.base?.passRate ?? 0}% → ${reg.target.passRate}%）`
+        ) as Error & { status?: number };
+        err.status = 409;
+        throw err;
+      }
+    }
+  }
 
   const nextVer = bumpVersion(curVer);
   const nextDir = path.join(wsDir, 'versions', nextVer);
@@ -960,7 +1024,17 @@ export function analyzeLocalImpact(
       ? loaded.records
       : filterRecordsForUser(loaded.records, user, options).filtered;
   const users = user.role === 'admin' ? loadState().users : [];
-  return analyzeOntologyImpact(view, family, id, users);
+  const evalCases = loadGoldenEvalCases(wsDir);
+  return analyzeOntologyImpact(view, family, id, users, evalCases);
+}
+
+export function getLocalSynonyms(): { builtin: string[][]; custom: string[][] } {
+  return getEffectiveSynonymGroups(resolveWorkspaceDir());
+}
+
+export function updateLocalSynonyms(groups: string[][]): { builtin: string[][]; custom: string[][] } {
+  const custom = saveCustomSynonyms(resolveWorkspaceDir(), groups);
+  return { ...getEffectiveSynonymGroups(), custom };
 }
 
 export function listLocalEvalCases(): GoldenEvalCase[] {
@@ -973,6 +1047,9 @@ export function createLocalEvalCase(input: {
   expectedConstraints?: string[];
   pathSource?: string;
   pathTarget?: string;
+  expectMetricFilter?: string;
+  expectMaskedColumn?: string;
+  expectDerivedFormula?: string;
 }): GoldenEvalCase {
   return addGoldenEvalCase(resolveWorkspaceDir(), input);
 }
