@@ -106,6 +106,16 @@ class TestEvoOntologyRbacFiltering(unittest.TestCase):
         self.assertEqual(published["published_version"], "v1")
         self.assertEqual(self.evo.active_version(), "v1")
 
+    def test_chinese_bigram_recall_and_graph_closure(self) -> None:
+        # Query without spaces should still match via CJK bigrams and attach closure
+        res = self.evo.browse_semantics("客户手机", self.viewer_policy, limit=2)
+        self.assertIn("closure", res)
+        closure_map_ids = {m["id"] for m in res["closure"]["mappings"]}
+        self.assertIn("map_customer_mobile", closure_map_ids)
+        # Unauthorized tables/columns must still be excluded from closure
+        self.assertNotIn("map_employee_salary", closure_map_ids)
+        self.assertNotIn("map_net_margin", closure_map_ids)
+
 
 class TestPolicyStoreAndSqliteExecutor(unittest.TestCase):
     def setUp(self) -> None:

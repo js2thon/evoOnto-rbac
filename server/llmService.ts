@@ -539,9 +539,12 @@ export async function summarizeQueryAnswer(params: {
   rows: Record<string, unknown>[];
   maskedColumns: string[];
   appliedFilters: string[];
+  truncated?: boolean;
+  ontologyVersion?: string;
 }): Promise<string> {
   const cfg = requireEffectiveConfig();
   const sampleRows = params.rows.slice(0, 30);
+  const sampleTruncated = Boolean(params.truncated || params.rows.length > sampleRows.length);
 
   const res = await callChatCompletions({
     ...cfg,
@@ -553,16 +556,18 @@ export async function summarizeQueryAnswer(params: {
           '你是企业级本体智能问答助手。',
           '请根据提供的只读查询结果（已完成权限过滤与脱敏）用简洁、准确的中文直接回答用户问题。',
           '如果某些字段已脱敏（如 *** 或 138****8000）或存在行级过滤，请自然提醒用户；不要编造不存在的数字。',
+          '若结果标记为已截断或仅展示前 30 行样本，请明确说明统计基于返回样本，不要当作全量总数。',
         ].join('\n'),
       },
       {
         role: 'user',
         content: [
           `用户问题：${params.question}`,
+          params.ontologyVersion ? `本体版本：${params.ontologyVersion}` : '',
           `执行 SQL：${params.sql}`,
           params.maskedColumns.length ? `已脱敏字段：${params.maskedColumns.join(', ')}` : '',
           params.appliedFilters.length ? `行级过滤：${params.appliedFilters.join('；')}` : '',
-          `返回行数：${params.rows.length}`,
+          `返回行数：${params.rows.length}${sampleTruncated ? '（注意：结果已截断，以下仅含部分样本）' : ''}`,
           `数据样本（最多 30 行）：${JSON.stringify(sampleRows)}`,
         ]
           .filter(Boolean)

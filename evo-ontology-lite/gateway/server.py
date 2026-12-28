@@ -124,7 +124,7 @@ def _execute_guarded_sql(sql: str, caller: CallerContext, question: str = "") ->
 class BrowseBody(BaseModel):
     query: str = ""
     kind: str = "all"
-    limit: int = Field(default=6, ge=1, le=12)
+    limit: int = Field(default=12, ge=1, le=24)
     version: str | None = None
 
 
@@ -337,27 +337,45 @@ def api_pg_introspect(request: Request, body: PgIntrospectBody) -> dict[str, Any
 
 # --- Streamable JSON-RPC 2.0 HTTP MCP Endpoint ---
 
+MCP_QA_INSTRUCTIONS = "\n".join(
+    [
+        "你已接入 EvoOntology RBAC 本体语义与受控查询服务。为保证与 Web 管控台口径一致，请严格遵循以下流程：",
+        "1. 先调用 browse_semantics 或 resolve_semantics 检索授权术语、物理映射（mappings）、关联关系（relations）与口径/隐私约束（constraints）。",
+        "2. 构造只读 SELECT SQL（禁止 SELECT *），严格遵循返回的所有 constraint 与 relation 连接条件；聚合统计优先下推到 SQL 执行。",
+        "3. 调用 execute_sql 时务必同时传入用户的自然语言原问题（question 参数），以便审计与口径追溯。",
+        "4. 总结答案时，请明确引用返回的 provenance 中的本体版本、脱敏字段（masked_columns）与行数，不要编造未返回的数据。",
+    ]
+)
+
+MCP_PROMPTS = [
+    {
+        "name": "ontology_grounded_qa",
+        "description": "Standard grounded Q&A SOP: resolve ontology semantics first, respect constraints/RLS/masking, pass question to execute_sql, and cite provenance.",
+        "arguments": [{"name": "question", "description": "User business question", "required": True}],
+    }
+]
+
 MCP_TOOLS = [
     {
         "name": "browse_semantics",
-        "description": "Search the permission-filtered EvoOntology layer for relevant terms, mappings, relations, and constraints.",
+        "description": "Search the permission-filtered EvoOntology layer (with CJK bigram recall and automatic graph closure returning connected mappings, relations, and constraints).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string"},
                 "kind": {"type": "string", "enum": ["term", "mapping", "relation", "constraint", "all"]},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 12},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 24},
             },
             "required": ["query"],
         },
     },
     {
         "name": "resolve_semantics",
-        "description": "Resolve business concept mentions to authorized table/column mappings and constraints.",
+        "description": "Resolve business concept mentions to authorized table/column mappings, join relations, and keyword-triggered constraints.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mentions": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
+                "mentions": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
                 "context": {"type": "string"},
             },
             "required": ["mentions"],
@@ -365,7 +383,7 @@ MCP_TOOLS = [
     },
     {
         "name": "execute_sql",
-        "description": "Execute a validated read-only SQL query via Dataphin JDBC Delegation (enforces column visibility, masking, and RLS).",
+        "description": "Execute a validated read-only SQL query via Dataphin JDBC Delegation (enforces column visibility, masking, and RLS). Always pass `question` and cite `provenance`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -397,14 +415,40 @@ async def mcp_endpoint(request: Request) -> dict[str, Any]:
             "id": rpc_id,
             "result": {
                 "protocolVersion": params.get("protocolVersion", "2025-06-18"),
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "evoontology-rbac-gateway", "version": "1.0.0"},
+                "capabilities": {"tools": {}, "prompts": {}},
+                "serverInfo": {"name": "evoontology-rbac-gateway", "version": "1.1.0"},
+                "instructions": MCP_QA_INSTRUCTIONS,
             },
         }
     if method == "ping":
         return {"jsonrpc": "2.0", "id": rpc_id, "result": {}}
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": MCP_TOOLS}}
+    if method == "prompts/list":
+        return {"jsonrpc": "2.0", "id": rpc_id, "result": {"prompts": MCP_PROMPTS}}
+    if method == "prompts/get":
+        prompt_name = str(params.get("name") or "")
+        if prompt_name != "ontology_grounded_qa":
+            return {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "error": {"code": -32602, "message": f"Unknown prompt: {prompt_name}"},
+            }
+        prompt_args = params.get("arguments") or {}
+        q = str(prompt_args.get("question") or "").strip() or "<用户问题>"
+        return {
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": {
+                "description": MCP_PROMPTS[0]["description"],
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {"type": "text", "text": f"{MCP_QA_INSTRUCTIONS}\n\n当前用户问题：{q}"},
+                    }
+                ],
+            },
+        }
 
     if method == "tools/call":
         import json
@@ -420,7 +464,7 @@ async def mcp_endpoint(request: Request) -> dict[str, Any]:
                     str(args.get("query") or ""),
                     policy,
                     kind=str(args.get("kind") or "all"),
-                    limit=int(args.get("limit") or 6),
+                    limit=int(args.get("limit") or 12),
                     hide_denied_columns=opts["hide_denied_columns"],
                     disable_sensitive_samples=opts["disable_sensitive_samples"],
                 )
@@ -433,11 +477,19 @@ async def mcp_endpoint(request: Request) -> dict[str, Any]:
                     disable_sensitive_samples=opts["disable_sensitive_samples"],
                 )
             elif name == "execute_sql":
-                result = _execute_guarded_sql(
+                exec_res = _execute_guarded_sql(
                     str(args.get("sql") or ""),
                     caller,
                     question=str(args.get("question") or ""),
                 )
+                exec_res["provenance"] = {
+                    "ontology_version": ontology.active_version(),
+                    "execution_backend": EXECUTION_BACKEND,
+                    "row_count": exec_res.get("row_count", 0),
+                    "truncated": bool(exec_res.get("truncated", False)),
+                    "masked_columns": exec_res.get("masked_columns", []),
+                }
+                result = exec_res
             elif name == "get_my_permissions":
                 result = {
                     "user_id": caller.user_id,

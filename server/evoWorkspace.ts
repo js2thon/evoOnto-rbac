@@ -104,14 +104,51 @@ function tokenize(text: string): Set<string> {
   for (const raw of norm.match(/[\p{L}\p{N}]+/gu) || []) {
     if (raw.length <= 1) continue;
     let tok = raw;
-    if (tok.length > 4 && tok.endsWith('ies')) {
-      tok = tok.slice(0, -3) + 'y';
-    } else if (tok.length > 3 && tok.endsWith('s') && !/(ss|us|is)$/.test(tok)) {
-      tok = tok.slice(0, -1);
+    if (/^[a-z0-9]+$/.test(tok)) {
+      if (tok.length > 4 && tok.endsWith('ies')) {
+        tok = tok.slice(0, -3) + 'y';
+      } else if (tok.length > 3 && tok.endsWith('s') && !/(ss|us|is)$/.test(tok)) {
+        tok = tok.slice(0, -1);
+      }
+      tokens.add(tok);
+    } else {
+      // Split CJK runs into bigrams + original run for accurate Chinese recall
+      tokens.add(tok);
+      const cjkRuns = tok.match(/[\u4e00-\u9fff]+/g) || [];
+      for (const run of cjkRuns) {
+        if (run.length <= 2) {
+          tokens.add(run);
+        } else {
+          for (let i = 0; i < run.length - 1; i += 1) {
+            tokens.add(run.slice(i, i + 2));
+          }
+        }
+      }
+      for (const ascii of tok.match(/[a-z0-9]{2,}/g) || []) {
+        tokens.add(ascii);
+      }
     }
-    tokens.add(tok);
   }
   return tokens;
+}
+
+function matchesTriggerKeywords(
+  constraint: Record<string, unknown>,
+  queryLow: string,
+  qTokens: Set<string>
+): boolean {
+  const keywords = Array.isArray(constraint.trigger_keywords)
+    ? constraint.trigger_keywords
+    : [];
+  for (const kw of keywords) {
+    const kwLow = String(kw || '').trim().toLowerCase();
+    if (!kwLow) continue;
+    if (queryLow.includes(kwLow)) return true;
+    for (const t of tokenize(kwLow)) {
+      if (qTokens.has(t)) return true;
+    }
+  }
+  return false;
 }
 
 function readJsonArray(filePath: string): Record<string, unknown>[] {
@@ -434,8 +471,9 @@ export function browseLocalSemantics(
   params: { kind?: string; limit?: number; version?: string } = {}
 ) {
   const snap = getLocalWorkspaceSnapshot(user, options, params.version);
+  const queryLow = String(query || '').trim().toLowerCase();
   const qTokens = tokenize(query);
-  const maxItems = Math.max(1, Math.min(Number(params.limit || 6), 24));
+  const maxItems = Math.max(1, Math.min(Number(params.limit || 12), 24));
   const kind = params.kind || 'all';
   const families: Exclude<EvoFamily, 'evidence'>[] =
     kind === 'term' || kind === 'mapping' || kind === 'relation' || kind === 'constraint'
@@ -454,8 +492,11 @@ export function browseLocalSemantics(
         for (const t of qTokens) {
           if (iTokens.has(t)) score += 1;
         }
+        if (queryLow && hay.includes(queryLow)) {
+          score += 2;
+        }
       }
-      if (qTokens.size === 0 || score > 0 || hay.includes(query.toLowerCase())) {
+      if (qTokens.size === 0 || score > 0 || (queryLow && hay.includes(queryLow))) {
         scored.push({ score, kind: fam.slice(0, -1), item });
       }
     }
@@ -463,10 +504,61 @@ export function browseLocalSemantics(
   scored.sort(
     (a, b) => b.score - a.score || String(a.item.id || '').localeCompare(String(b.item.id || ''))
   );
+  const topItems = scored.slice(0, maxItems);
+
+  // Graph closure: automatically attach mappings, relations, and constraints
+  // connected to any matched term/mapping, plus keyword-triggered constraints.
+  const seedTermIds = new Set<string>();
+  for (const entry of topItems) {
+    if (entry.kind === 'term') {
+      const tid = String(entry.item.id || '').trim();
+      if (tid) seedTermIds.add(tid);
+    } else if (entry.kind === 'mapping') {
+      const tid = String(entry.item.term_id || entry.item.target_term || '').trim();
+      if (tid) seedTermIds.add(tid);
+    } else if (entry.kind === 'relation') {
+      const src = String(entry.item.source || '').trim();
+      const dst = String(entry.item.target || '').trim();
+      if (src) seedTermIds.add(src);
+      if (dst) seedTermIds.add(dst);
+    } else if (entry.kind === 'constraint') {
+      const target = String(entry.item.target || '').trim();
+      if (target) seedTermIds.add(target);
+    }
+  }
+
+  const closureTerms = snap.terms.filter((t) => seedTermIds.has(String(t.id || '').trim()));
+  const closureMappings = snap.mappings.filter((m) =>
+    seedTermIds.has(String(m.term_id || m.target_term || '').trim())
+  );
+  const closureRelations = snap.relations.filter(
+    (r) =>
+      seedTermIds.has(String(r.source || '').trim()) ||
+      seedTermIds.has(String(r.target || '').trim())
+  );
+  const closureConstraints = snap.constraints.filter((c) => {
+    const target = String(c.target || '').trim();
+    const isGlobal =
+      !target &&
+      (String(c.scope || '').trim().toLowerCase() === 'global' ||
+        String(c.constraint_type || '').trim().toLowerCase() === 'security');
+    return (
+      (target && seedTermIds.has(target)) ||
+      isGlobal ||
+      (queryLow.length > 0 && matchesTriggerKeywords(c, queryLow, qTokens))
+    );
+  });
+
   return {
     version: snap.version,
     query,
-    items: scored.slice(0, maxItems).map((s) => ({ kind: s.kind, ...s.item })),
+    items: topItems.map((s) => ({ kind: s.kind, ...s.item })),
+    closure: {
+      terms: closureTerms,
+      mappings: closureMappings,
+      relations: closureRelations,
+      constraints: closureConstraints,
+    },
     hidden_items_for_caller: snap.hidden_items_for_caller,
     source: 'local_workspace',
   };
@@ -479,10 +571,15 @@ export function resolveLocalSemantics(
   params: { context?: string; version?: string } = {}
 ) {
   const snap = getLocalWorkspaceSnapshot(user, options, params.version);
-  const resolved = mentions.slice(0, 5).flatMap((mention) => {
+  const contextLow = String(params.context || '').trim().toLowerCase();
+  const contextTokens = tokenize(contextLow);
+
+  const resolved = mentions.slice(0, 8).flatMap((mention) => {
     const mLow = String(mention || '').trim().toLowerCase();
     if (!mLow) return [];
-    const matchedTerms = snap.terms.filter((t) => {
+    const mTokens = tokenize(mLow);
+
+    let matchedTerms = snap.terms.filter((t) => {
       const name = String(t.name || '').toLowerCase();
       const id = String(t.id || '').toLowerCase();
       const aliases = Array.isArray(t.aliases) ? t.aliases : [];
@@ -492,16 +589,61 @@ export function resolveLocalSemantics(
         aliases.some((a) => String(a).toLowerCase().includes(mLow))
       );
     });
+    let matchMode: 'exact_substring' | 'bigram_overlap' = 'exact_substring';
+
+    // Fallback to CJK bigram / token overlap when exact substring misses
+    if (matchedTerms.length === 0 && mTokens.size > 0) {
+      matchMode = 'bigram_overlap';
+      const ranked = snap.terms
+        .map((t) => {
+          const hay = [
+            t.name,
+            t.id,
+            t.definition,
+            ...(Array.isArray(t.aliases) ? t.aliases : []),
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase();
+          const tTokens = tokenize(hay);
+          let overlap = 0;
+          for (const tok of mTokens) {
+            if (tTokens.has(tok)) overlap += 1;
+          }
+          return { term: t, overlap };
+        })
+        .filter((x) => x.overlap > 0)
+        .sort((a, b) => b.overlap - a.overlap);
+      matchedTerms = ranked.slice(0, 5).map((x) => x.term);
+    }
+
     const termIds = new Set(matchedTerms.map((t) => String(t.id || '')));
+    const combinedLow = contextLow ? `${mLow} ${contextLow}` : mLow;
+    const combinedTokens = new Set([...mTokens, ...contextTokens]);
+
     return [
       {
         mention,
+        match_mode: matchMode,
         terms: matchedTerms,
-        mappings: snap.mappings.filter((m) => termIds.has(String(m.term_id || ''))),
+        mappings: snap.mappings.filter((m) =>
+          termIds.has(String(m.term_id || m.target_term || ''))
+        ),
         relations: snap.relations.filter(
           (r) => termIds.has(String(r.source || '')) || termIds.has(String(r.target || ''))
         ),
-        constraints: snap.constraints.filter((c) => termIds.has(String(c.target || ''))),
+        constraints: snap.constraints.filter((c) => {
+          const target = String(c.target || '').trim();
+          const isGlobal =
+            !target &&
+            (String(c.scope || '').trim().toLowerCase() === 'global' ||
+              String(c.constraint_type || '').trim().toLowerCase() === 'security');
+          return (
+            (target && termIds.has(target)) ||
+            isGlobal ||
+            matchesTriggerKeywords(c, combinedLow, combinedTokens)
+          );
+        }),
       },
     ];
   });

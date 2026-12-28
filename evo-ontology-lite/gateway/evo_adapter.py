@@ -32,15 +32,39 @@ _SAFE_VERSION_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 def _tokenize(text: str) -> set[str]:
     normalized = str(text or "").lower().replace("_", " ")
     tokens: set[str] = set()
-    for tok in re.findall(r"\w+", normalized, flags=re.UNICODE):
-        if len(tok) <= 1:
+    for raw in re.findall(r"\w+", normalized, flags=re.UNICODE):
+        if len(raw) <= 1:
             continue
-        if len(tok) > 4 and tok.endswith("ies"):
-            tok = tok[:-3] + "y"
-        elif len(tok) > 3 and tok.endswith("s") and not tok.endswith(("ss", "us", "is")):
-            tok = tok[:-1]
-        tokens.add(tok)
+        if re.fullmatch(r"[a-z0-9]+", raw):
+            tok = raw
+            if len(tok) > 4 and tok.endswith("ies"):
+                tok = tok[:-3] + "y"
+            elif len(tok) > 3 and tok.endswith("s") and not tok.endswith(("ss", "us", "is")):
+                tok = tok[:-1]
+            tokens.add(tok)
+        else:
+            tokens.add(raw)
+            for run in re.findall(r"[\u4e00-\u9fff]+", raw):
+                if len(run) <= 2:
+                    tokens.add(run)
+                else:
+                    for i in range(len(run) - 1):
+                        tokens.add(run[i : i + 2])
+            for ascii_tok in re.findall(r"[a-z0-9]{2,}", raw):
+                tokens.add(ascii_tok)
     return tokens
+
+
+def _matches_trigger_keywords(constraint: dict[str, Any], query_low: str, q_tokens: set[str]) -> bool:
+    for kw in constraint.get("trigger_keywords") or []:
+        kw_low = str(kw or "").strip().lower()
+        if not kw_low:
+            continue
+        if kw_low in query_low:
+            return True
+        if _tokenize(kw_low) & q_tokens:
+            return True
+    return False
 
 
 class GuardedEvoOntology:
@@ -319,7 +343,7 @@ class GuardedEvoOntology:
         policy: UserDataPolicy,
         *,
         kind: str = "all",
-        limit: int = 6,
+        limit: int = 12,
         version: str | None = None,
         hide_denied_columns: bool = True,
         disable_sensitive_samples: bool = True,
@@ -331,8 +355,9 @@ class GuardedEvoOntology:
             hide_denied_columns=hide_denied_columns,
             disable_sensitive_samples=disable_sensitive_samples,
         )
+        query_low = str(query or "").strip().lower()
         q_tokens = _tokenize(query)
-        max_items = max(1, min(int(limit), 12))
+        max_items = max(1, min(int(limit), 24))
         families = (
             [f"{kind}s"] if kind in ("term", "mapping", "relation", "constraint") else ["terms", "mappings", "relations", "constraints"]
         )
@@ -342,16 +367,76 @@ class GuardedEvoOntology:
             for item in filtered.get(fam, []):
                 haystack = json.dumps(item, ensure_ascii=False).lower()
                 i_tokens = _tokenize(haystack)
-                score = len(q_tokens & i_tokens) if q_tokens else 1
-                if not q_tokens or score > 0 or (query.lower() in haystack):
+                if q_tokens:
+                    score = len(q_tokens & i_tokens)
+                    if query_low and query_low in haystack:
+                        score += 2
+                else:
+                    score = 1
+                if not q_tokens or score > 0 or (query_low and query_low in haystack):
                     scored.append((score, fam[:-1], item))
 
         scored.sort(key=lambda pair: (-pair[0], str(pair[2].get("id", ""))))
-        results = [{"kind": k, **item} for _, k, item in scored[:max_items]]
+        top_pairs = scored[:max_items]
+        results = [{"kind": k, **item} for _, k, item in top_pairs]
+
+        # Graph closure: pull connected mappings, relations, and constraints
+        seed_term_ids: set[str] = set()
+        for _, kind_name, item in top_pairs:
+            if kind_name == "term":
+                tid = str(item.get("id") or "").strip()
+                if tid:
+                    seed_term_ids.add(tid)
+            elif kind_name == "mapping":
+                tid = str(item.get("term_id") or item.get("target_term") or "").strip()
+                if tid:
+                    seed_term_ids.add(tid)
+            elif kind_name == "relation":
+                src = str(item.get("source") or "").strip()
+                dst = str(item.get("target") or "").strip()
+                if src:
+                    seed_term_ids.add(src)
+                if dst:
+                    seed_term_ids.add(dst)
+            elif kind_name == "constraint":
+                tgt = str(item.get("target") or "").strip()
+                if tgt:
+                    seed_term_ids.add(tgt)
+
+        closure = {
+            "terms": [t for t in filtered["terms"] if str(t.get("id") or "").strip() in seed_term_ids],
+            "mappings": [
+                m
+                for m in filtered["mappings"]
+                if str(m.get("term_id") or m.get("target_term") or "").strip() in seed_term_ids
+            ],
+            "relations": [
+                r
+                for r in filtered["relations"]
+                if str(r.get("source") or "").strip() in seed_term_ids
+                or str(r.get("target") or "").strip() in seed_term_ids
+            ],
+            "constraints": [
+                c
+                for c in filtered["constraints"]
+                if (
+                    (str(c.get("target") or "").strip() in seed_term_ids and bool(c.get("target")))
+                    or (
+                        not c.get("target")
+                        and (
+                            str(c.get("scope") or "").strip().lower() == "global"
+                            or str(c.get("constraint_type") or "").strip().lower() == "security"
+                        )
+                    )
+                    or (bool(query_low) and _matches_trigger_keywords(c, query_low, q_tokens))
+                )
+            ],
+        }
         return {
             "version": ver,
             "query": query,
             "items": results,
+            "closure": closure,
             "hidden_items_for_caller": hidden,
         }
 
@@ -372,11 +457,14 @@ class GuardedEvoOntology:
             hide_denied_columns=hide_denied_columns,
             disable_sensitive_samples=disable_sensitive_samples,
         )
+        ctx_low = str(context or "").strip().lower()
+        ctx_tokens = _tokenize(ctx_low)
         resolved: list[dict[str, Any]] = []
-        for mention in mentions[:5]:
+        for mention in mentions[:8]:
             m_low = str(mention).strip().lower()
             if not m_low:
                 continue
+            m_tokens = _tokenize(m_low)
             matched_terms = [
                 t
                 for t in filtered["terms"]
@@ -384,17 +472,57 @@ class GuardedEvoOntology:
                 or m_low in str(t.get("id", "")).lower()
                 or any(m_low in str(a).lower() for a in t.get("aliases") or [])
             ]
+            match_mode = "exact_substring"
+            if not matched_terms and m_tokens:
+                match_mode = "bigram_overlap"
+                ranked: list[tuple[int, dict[str, Any]]] = []
+                for t in filtered["terms"]:
+                    hay = " ".join(
+                        [
+                            str(t.get("name") or ""),
+                            str(t.get("id") or ""),
+                            str(t.get("definition") or ""),
+                            *[str(a) for a in t.get("aliases") or []],
+                        ]
+                    ).lower()
+                    overlap = len(m_tokens & _tokenize(hay))
+                    if overlap > 0:
+                        ranked.append((overlap, t))
+                ranked.sort(key=lambda pair: -pair[0])
+                matched_terms = [item for _, item in ranked[:5]]
+
             term_ids = {str(t.get("id")) for t in matched_terms}
-            mappings = [m for m in filtered["mappings"] if str(m.get("term_id")) in term_ids]
+            combined_low = f"{m_low} {ctx_low}".strip()
+            combined_tokens = m_tokens | ctx_tokens
+            mappings = [
+                m
+                for m in filtered["mappings"]
+                if str(m.get("term_id") or m.get("target_term") or "") in term_ids
+            ]
             relations = [
                 r
                 for r in filtered["relations"]
                 if str(r.get("source")) in term_ids or str(r.get("target")) in term_ids
             ]
-            constraints = [c for c in filtered["constraints"] if str(c.get("target")) in term_ids]
+            constraints = [
+                c
+                for c in filtered["constraints"]
+                if (
+                    (bool(c.get("target")) and str(c.get("target")) in term_ids)
+                    or (
+                        not c.get("target")
+                        and (
+                            str(c.get("scope") or "").strip().lower() == "global"
+                            or str(c.get("constraint_type") or "").strip().lower() == "security"
+                        )
+                    )
+                    or _matches_trigger_keywords(c, combined_low, combined_tokens)
+                )
+            ]
             resolved.append(
                 {
                     "mention": mention,
+                    "match_mode": match_mode,
                     "terms": matched_terms,
                     "mappings": mappings,
                     "relations": relations,

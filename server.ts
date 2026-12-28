@@ -2112,6 +2112,7 @@ async function startServer(): Promise<void> {
       let executedSql = sql;
       let decision: 'allow' | 'filtered' | 'deny' = 'allow';
       let httpStatus: 200 | 403 = 200;
+      let truncated = false;
 
       // 3. Execute against real PostgreSQL (if configured and targeting non-demo table) or local policy engine
       if (isPgEnvConfigured() && !isBaselineTableQuery) {
@@ -2127,6 +2128,7 @@ async function startServer(): Promise<void> {
           rows = pgRes.rows;
           maskedColumns = pgRes.masked_columns;
           appliedFilters = pgRes.applied_row_filters;
+          truncated = Boolean(pgRes.truncated);
           decision = maskedColumns.length > 0 || appliedFilters.length > 0 ? 'filtered' : 'allow';
         } catch (pgErr) {
           const errStatus = (pgErr as Error & { status?: number }).status || 502;
@@ -2246,6 +2248,8 @@ async function startServer(): Promise<void> {
               rows,
               maskedColumns,
               appliedFilters,
+              truncated,
+              ontologyVersion: snap.version,
             });
 
       state.auditLogs = [
@@ -2297,8 +2301,18 @@ async function startServer(): Promise<void> {
         appliedFilters,
         decision,
         httpStatus,
+        truncated,
         ontologyVersion: snap.version,
         hiddenItemsForCaller: snap.hidden_items_for_caller,
+        provenance: {
+          ontology_version: snap.version,
+          execution_backend: executionMode,
+          row_count: rows.length,
+          truncated,
+          masked_columns: maskedColumns,
+          applied_row_filters: appliedFilters,
+          referenced_tables: targetTables,
+        },
       };
       setAiAskCache(cacheKey, responsePayload);
       res.json(responsePayload);

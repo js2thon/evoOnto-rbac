@@ -19,6 +19,8 @@ import { introspectPostgresSchema, isPgEnvConfigured } from './pgIntrospector.ts
 import { executeGuardedPostgresQuery } from './pgQueryExecutor.ts';
 import { loadState, saveState, type ServerUserRecord } from './store.ts';
 import { resolveTableDomain } from './semanticPolicy.ts';
+import { ONTOLOGY_TABLES } from '../src/data/seed.ts';
+import { evaluateMcpRequest } from '../src/engine/policyEngine.ts';
 import type { AuditLogEntry, AuthMethod, DecisionStatus } from '../src/types/governance.ts';
 
 interface JsonRpcRequest {
@@ -34,11 +36,34 @@ interface McpToolDef {
   inputSchema: Record<string, unknown>;
 }
 
+const USER_MCP_INSTRUCTIONS = [
+  '你已接入 EvoOntology RBAC 本体语义与受控查询服务。为保证与 Web 管控台口径一致，请严格遵循以下流程：',
+  '1. 先调用 browse_semantics 或 resolve_semantics 检索授权术语、物理映射（mappings）、关联关系（relations）与口径/隐私约束（constraints）。',
+  '2. 构造只读 SELECT SQL（禁止 SELECT *），严格遵循返回的所有 constraint 与 relation 连接条件；聚合统计（SUM/COUNT/AVG/GROUP BY）优先下推到 SQL 执行。',
+  '3. 调用 execute_sql 时务必同时传入用户的自然语言原问题（question 参数），以便审计与口径追溯。',
+  '4. 总结答案时，请明确引用返回的 provenance 字段中的本体版本、行级过滤（applied_row_filters）、脱敏字段（masked_columns）及是否截断（truncated），不要编造未返回的数据。',
+].join('\n');
+
+export const USER_MCP_PROMPTS = [
+  {
+    name: 'ontology_grounded_qa',
+    description:
+      'Standard grounded Q&A SOP: resolve ontology semantics first, respect constraints/RLS/masking, pass question to execute_sql, and cite provenance.',
+    arguments: [
+      {
+        name: 'question',
+        description: 'User business question in natural language',
+        required: true,
+      },
+    ],
+  },
+];
+
 export const USER_MCP_TOOLS: McpToolDef[] = [
   {
     name: 'browse_semantics',
     description:
-      'Search the permission-filtered ontology for relevant terms, mappings, relations, and constraints.',
+      'Search the permission-filtered ontology (with CJK bigram recall and automatic graph closure returning connected mappings, relations, and constraints).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -55,14 +80,14 @@ export const USER_MCP_TOOLS: McpToolDef[] = [
   {
     name: 'resolve_semantics',
     description:
-      'Resolve business concept mentions to authorized physical table/column mappings and constraints.',
+      'Resolve business concept mentions to authorized physical table/column mappings, join relations, and keyword-triggered constraints.',
     inputSchema: {
       type: 'object',
       properties: {
         mentions: {
           type: 'array',
           items: { type: 'string' },
-          maxItems: 5,
+          maxItems: 8,
         },
         context: { type: 'string' },
       },
@@ -72,7 +97,7 @@ export const USER_MCP_TOOLS: McpToolDef[] = [
   {
     name: 'execute_sql',
     description:
-      'Execute a validated read-only SELECT SQL query enforcing table/column ACL, masking, and row-level filtering.',
+      'Execute a validated read-only SELECT SQL query enforcing table/column ACL, masking, and row-level filtering. Always pass `question` and cite returned `provenance`.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -304,8 +329,9 @@ export async function handleUserMcpRpc(
       id: rpcId ?? null,
       result: {
         protocolVersion: String(params.protocolVersion || '2025-06-18'),
-        capabilities: { tools: {} },
-        serverInfo: { name: 'evoontology-qa-mcp', version: '1.0.0' },
+        capabilities: { tools: {}, prompts: {} },
+        serverInfo: { name: 'evoontology-qa-mcp', version: '1.1.0' },
+        instructions: USER_MCP_INSTRUCTIONS,
       },
     };
   }
@@ -314,6 +340,36 @@ export async function handleUserMcpRpc(
   }
   if (method === 'tools/list') {
     return { jsonrpc: '2.0', id: rpcId ?? null, result: { tools: USER_MCP_TOOLS } };
+  }
+  if (method === 'prompts/list') {
+    return { jsonrpc: '2.0', id: rpcId ?? null, result: { prompts: USER_MCP_PROMPTS } };
+  }
+  if (method === 'prompts/get') {
+    const promptName = String(params.name || '');
+    const promptArgs =
+      params.arguments && typeof params.arguments === 'object'
+        ? (params.arguments as Record<string, unknown>)
+        : {};
+    if (promptName !== 'ontology_grounded_qa') {
+      return makeRpcError(rpcId, -32602, `Unknown prompt: ${promptName}`);
+    }
+    const q = String(promptArgs.question || '').trim() || '<用户问题>';
+    return {
+      jsonrpc: '2.0',
+      id: rpcId ?? null,
+      result: {
+        description: USER_MCP_PROMPTS[0].description,
+        messages: [
+          {
+            role: 'user',
+            content: {
+              type: 'text',
+              text: `${USER_MCP_INSTRUCTIONS}\n\n当前用户问题：${q}`,
+            },
+          },
+        ],
+      },
+    };
   }
   if (method !== 'tools/call') {
     return makeRpcError(rpcId, -32601, `Method not found: ${method}`);
@@ -329,7 +385,7 @@ export async function handleUserMcpRpc(
     if (name === 'browse_semantics') {
       const result = browseLocalSemantics(String(args.query || ''), caller, options, {
         kind: typeof args.kind === 'string' ? args.kind : 'all',
-        limit: Number(args.limit || 6),
+        limit: Number(args.limit || 12),
       });
       return wrapToolResult(rpcId, result);
     }
@@ -348,6 +404,90 @@ export async function handleUserMcpRpc(
       if (!sql) {
         return wrapToolResult(rpcId, { error: 'sql 参数不能为空' }, true);
       }
+
+      const ontologyVersion = (() => {
+        try {
+          return getLocalManifest(caller, options).version;
+        } catch {
+          return 'unknown';
+        }
+      })();
+      const sqlLow = sql.toLowerCase();
+      const isBaselineTableQuery = ONTOLOGY_TABLES.some(
+        (t) =>
+          sqlLow.includes(t.tableName.toLowerCase()) ||
+          sqlLow.includes(t.fullName.toLowerCase())
+      );
+
+      // Align with web console `/api/ai/ask`: evaluate built-in demo tables locally
+      if (isBaselineTableQuery) {
+        const state = loadState();
+        const trace = evaluateMcpRequest({
+          user: caller,
+          authMethod,
+          question,
+          sql,
+          tables: ONTOLOGY_TABLES,
+          options: {
+            ...state.simulatorOptions,
+            enableMetadataPrefilter: options.hideDeniedColumns,
+            disableSensitiveSamples: options.disableSensitiveSamples,
+            blockSelectStar: options.blockSelectStar,
+            enableJdbcDelegation: delegationEnabled,
+          },
+        });
+        appendMcpAuditLog({
+          caller,
+          authMethod,
+          question,
+          sql: trace.effectiveSql || sql,
+          targetTables: trace.referencedTables,
+          delegationEnabled: trace.delegationEnabled,
+          decision: trace.decision,
+          httpStatus: trace.httpStatus,
+          returnedRows: trace.resultRows.length,
+          summary: `MCP execute_sql (local_policy_engine) · ${trace.decisionReason}`,
+        });
+        if (trace.decision === 'deny') {
+          return wrapToolResult(
+            rpcId,
+            {
+              error: trace.decisionReason,
+              status_code: 403,
+              provenance: {
+                ontology_version: ontologyVersion,
+                execution_backend: 'local_policy_engine',
+                row_count: 0,
+                truncated: false,
+                masked_columns: trace.maskedColumns,
+                applied_row_filters: trace.appliedRowFilters,
+                referenced_tables: trace.referencedTables,
+              },
+            },
+            true
+          );
+        }
+        return wrapToolResult(rpcId, {
+          executed_sql: trace.effectiveSql,
+          columns: trace.resultColumns,
+          rows: trace.resultRows,
+          row_count: trace.resultRows.length,
+          masked_columns: trace.maskedColumns,
+          applied_row_filters: trace.appliedRowFilters,
+          referenced_tables: trace.referencedTables,
+          truncated: false,
+          provenance: {
+            ontology_version: ontologyVersion,
+            execution_backend: 'local_policy_engine',
+            row_count: trace.resultRows.length,
+            truncated: false,
+            masked_columns: trace.maskedColumns,
+            applied_row_filters: trace.appliedRowFilters,
+            referenced_tables: trace.referencedTables,
+          },
+        });
+      }
+
       if (!isPgEnvConfigured()) {
         const errMsg =
           '当前未配置 PG_ONTOLOGY_URL 或 EVO_GATEWAY_URL（Dataphin 网关），暂时无法执行物理库 SQL。';
@@ -386,6 +526,9 @@ export async function handleUserMcpRpc(
         if (pgRes.applied_row_filters.length > 0) {
           details.push(`行级过滤: ${pgRes.applied_row_filters.join('; ')}`);
         }
+        if (pgRes.truncated) {
+          details.push('结果已截断');
+        }
         appendMcpAuditLog({
           caller,
           authMethod,
@@ -398,7 +541,18 @@ export async function handleUserMcpRpc(
           returnedRows: pgRes.row_count,
           summary: details.join(' · '),
         });
-        return wrapToolResult(rpcId, pgRes);
+        return wrapToolResult(rpcId, {
+          ...pgRes,
+          provenance: {
+            ontology_version: ontologyVersion,
+            execution_backend: 'postgres_live',
+            row_count: pgRes.row_count,
+            truncated: pgRes.truncated,
+            masked_columns: pgRes.masked_columns,
+            applied_row_filters: pgRes.applied_row_filters,
+            referenced_tables: pgRes.referenced_tables,
+          },
+        });
       } catch (pgErr) {
         const statusCode = (pgErr as Error & { status?: number }).status || 500;
         const errMsg = (pgErr as Error).message || '工具执行失败';
