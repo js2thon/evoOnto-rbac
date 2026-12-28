@@ -97,7 +97,22 @@ def introspect_postgres_schema(params: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"Invalid schema name: {schema}")
     raw_filter = str(params.get("tableFilter") or "").strip()
     table_like = f"%{raw_filter}%" if raw_filter else None
-    max_tables = max(1, min(int(params.get("maxTables") or 30), 80))
+    raw_selected = params.get("selectedTables")
+    selected_tables: list[str] = []
+    if isinstance(raw_selected, list):
+        seen: set[str] = set()
+        prefix = f"{schema}."
+        for item in raw_selected:
+            name = str(item or "").strip()
+            if name.startswith(prefix):
+                name = name[len(prefix) :].strip()
+            if name and len(name) <= 128 and name not in seen:
+                seen.add(name)
+                selected_tables.append(name)
+            if len(selected_tables) >= 80:
+                break
+    has_selected = len(selected_tables) > 0
+    max_tables = max(1, min(max(int(params.get("maxTables") or 30), len(selected_tables)), 80))
 
     conn = _connect(params)
     try:
@@ -106,6 +121,7 @@ def introspect_postgres_schema(params: dict[str, Any]) -> dict[str, Any]:
         cur.execute("BEGIN READ ONLY")
         cur.execute("SET LOCAL statement_timeout = 8000")
 
+        eff_like = None if has_selected else table_like
         cur.execute(
             """
             SELECT c.relname, obj_description(c.oid, 'pg_class')
@@ -113,11 +129,12 @@ def introspect_postgres_schema(params: dict[str, Any]) -> dict[str, Any]:
             JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = %s
               AND c.relkind IN ('r', 'v', 'm', 'p')
-              AND (%s IS NULL OR c.relname ILIKE %s)
+              AND (%s::text IS NULL OR c.relname ILIKE %s::text)
+              AND (%s::text[] IS NULL OR c.relname = ANY(%s::text[]))
             ORDER BY c.relname
             LIMIT %s
             """,
-            (schema, table_like, table_like, max_tables),
+            (schema, eff_like, eff_like, selected_tables if has_selected else None, selected_tables if has_selected else None, max_tables),
         )
         tables = cur.fetchall()
         table_names = [row[0] for row in tables]

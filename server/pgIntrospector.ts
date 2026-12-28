@@ -65,6 +65,7 @@ export interface PgIntrospectInput {
   ssl?: boolean;
   schema?: string;
   tableFilter?: string;
+  selectedTables?: string[];
   maxTables?: number;
 }
 
@@ -202,7 +203,28 @@ export async function introspectPostgresSchema(
   const schema = validateSchema(input.schema);
   const rawFilter = String(input.tableFilter || '').trim();
   const tableLike = rawFilter ? `%${rawFilter}%` : null;
-  const maxTables = Math.max(1, Math.min(Number(input.maxTables || 30), 80));
+  const selectedTables = Array.isArray(input.selectedTables)
+    ? Array.from(
+        new Set(
+          input.selectedTables
+            .map((t) => {
+              const trimmed = String(t || '').trim();
+              if (!trimmed) return '';
+              const dotIdx = trimmed.indexOf('.');
+              if (dotIdx > 0 && trimmed.slice(0, dotIdx) === schema) {
+                return trimmed.slice(dotIdx + 1).trim();
+              }
+              return trimmed;
+            })
+            .filter((t) => t.length > 0 && t.length <= 128)
+        )
+      ).slice(0, 80)
+    : [];
+  const hasSelectedTables = selectedTables.length > 0;
+  const maxTables = Math.max(
+    1,
+    Math.min(Math.max(Number(input.maxTables || 30), selectedTables.length), 80)
+  );
 
   const client = new Client(buildClientConfig(input));
   await client.connect();
@@ -225,10 +247,11 @@ export async function introspectPostgresSchema(
       WHERE n.nspname = $1
         AND c.relkind IN ('r', 'v', 'm', 'p')
         AND ($2::text IS NULL OR c.relname ILIKE $2)
+        AND ($4::text[] IS NULL OR c.relname = ANY($4::text[]))
       ORDER BY c.relname
       LIMIT $3
       `,
-      [schema, tableLike, maxTables]
+      [schema, hasSelectedTables ? null : tableLike, maxTables, hasSelectedTables ? selectedTables : null]
     );
 
     const tableNames = tablesRes.rows.map((r) => r.table_name);

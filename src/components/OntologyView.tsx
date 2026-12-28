@@ -118,6 +118,8 @@ export function OntologyView({
   const [pgBusy, setPgBusy] = useState(false);
   const [pgError, setPgError] = useState<string | null>(null);
   const [pgPreview, setPgPreview] = useState<PgIntrospectBundle | null>(null);
+  const [pgSelectedTables, setPgSelectedTables] = useState<string[]>([]);
+  const [pgPreviewSearch, setPgPreviewSearch] = useState('');
 
   // External ontology import state (admin only)
   const [importOpen, setImportOpen] = useState(false);
@@ -227,6 +229,10 @@ export function OntologyView({
   }, [isAdmin, loadProposals, loadWorkspace]);
 
   const handlePgIntrospect = async (commit: boolean) => {
+    if (commit && pgSelectedTables.length === 0) {
+      setPgError('请至少勾选一张要导入的表。');
+      return;
+    }
     setPgBusy(true);
     setPgError(null);
     setActionMessage(null);
@@ -241,14 +247,19 @@ export function OntologyView({
         ssl: pgUseEnv ? undefined : pgSsl,
         schema: pgSchema.trim() || 'public',
         tableFilter: pgTableFilter.trim(),
+        selectedTables: commit ? pgSelectedTables : undefined,
         commit,
         enrichWithAi: commit ? pgEnrichAi : false,
       });
-      setPgPreview(res.bundle);
+      if (!commit) {
+        setPgPreview(res.bundle);
+        setPgSelectedTables(res.bundle.summary_tables.map((t) => t.table));
+        setPgPreviewSearch('');
+      }
       if (commit && res.committed) {
         setPgPassword('');
         setActionMessage(
-          `已从 PostgreSQL 导入 ${res.bundle.tables_scanned} 张表、${res.bundle.columns_scanned} 个字段和 ${res.bundle.foreign_keys_found} 条外键关系${
+          `已从 PostgreSQL 导入所选 ${res.bundle.tables_scanned} 张表、${res.bundle.columns_scanned} 个字段和 ${res.bundle.foreign_keys_found} 条外键关系${
             res.aiEnriched ? '（已完成 AI 语义补全）' : ''
           }，并发布新版本 ${res.committed.published_version}。${
             res.aiWarning ? ` 提示：${res.aiWarning}` : ''
@@ -266,6 +277,35 @@ export function OntologyView({
       setPgBusy(false);
     }
   };
+
+  const togglePgTableSelection = (tableName: string) => {
+    setPgSelectedTables((prev) =>
+      prev.includes(tableName)
+        ? prev.filter((name) => name !== tableName)
+        : [...prev, tableName]
+    );
+  };
+
+  const pgSelectedSet = useMemo(() => new Set(pgSelectedTables), [pgSelectedTables]);
+
+  const filteredPgSummaryTables = useMemo(() => {
+    const list = pgPreview?.summary_tables || [];
+    const kw = pgPreviewSearch.trim().toLowerCase();
+    if (!kw) return list;
+    return list.filter(
+      (t) =>
+        t.table.toLowerCase().includes(kw) ||
+        `${t.schema}.${t.table}`.toLowerCase().includes(kw) ||
+        (t.comment || '').toLowerCase().includes(kw)
+    );
+  }, [pgPreview, pgPreviewSearch]);
+
+  const pgSelectedColumnsCount = useMemo(() => {
+    const list = pgPreview?.summary_tables || [];
+    return list
+      .filter((t) => pgSelectedSet.has(t.table))
+      .reduce((sum, t) => sum + t.column_count, 0);
+  }, [pgPreview, pgSelectedSet]);
 
   const handleImportFile = async (file: File | undefined) => {
     if (!file) return;
@@ -859,11 +899,18 @@ export function OntologyView({
               </button>
               <button
                 type="button"
-                disabled={pgBusy || !pgPreview || pgPreview.tables_scanned === 0}
+                disabled={
+                  pgBusy ||
+                  !pgPreview ||
+                  pgPreview.tables_scanned === 0 ||
+                  pgSelectedTables.length === 0
+                }
                 onClick={() => void handlePgIntrospect(true)}
                 className="h-9 px-4 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-50 whitespace-nowrap cursor-pointer"
               >
-                导入并发布新版本
+                {pgPreview && pgPreview.tables_scanned > 0
+                  ? `导入所选 (${pgSelectedTables.length}) 张表并发布`
+                  : '导入并发布新版本'}
               </button>
             </div>
           </div>
@@ -884,42 +931,125 @@ export function OntologyView({
 
           {pgPreview && pgPreview.tables_scanned > 0 && (
             <div className="pt-4 border-t border-slate-200 space-y-3">
-              <p className="text-xs text-slate-600">
-                已扫描 schema <span className="font-mono text-slate-900">{pgPreview.schema}</span>
-                <span className="mx-1.5">·</span>
-                <span className="font-mono tabular-nums text-slate-900">{pgPreview.tables_scanned}</span> 张表
-                <span className="mx-1.5">·</span>
-                <span className="font-mono tabular-nums text-slate-900">{pgPreview.columns_scanned}</span> 个字段
-                <span className="mx-1.5">·</span>
-                <span className="font-mono tabular-nums text-slate-900">{pgPreview.foreign_keys_found}</span> 条外键关系
-                <span className="mx-1.5">·</span>
-                <span className="font-mono tabular-nums text-slate-900">{pgPreview.constraints.length}</span> 条敏感字段提示
-              </p>
-              <div className="max-h-56 overflow-y-auto border border-slate-200 rounded-lg divide-y divide-slate-100">
-                {pgPreview.summary_tables.map((t) => (
-                  <div
-                    key={`${t.schema}.${t.table}`}
-                    className="px-4 py-2.5 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-1"
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <p className="text-xs text-slate-600">
+                  已扫描 schema <span className="font-mono text-slate-900">{pgPreview.schema}</span>
+                  <span className="mx-1.5">·</span>
+                  共 <span className="font-mono tabular-nums text-slate-900">{pgPreview.tables_scanned}</span> 张表
+                  <span className="mx-1.5">·</span>
+                  已选{' '}
+                  <span className="font-mono tabular-nums font-semibold text-slate-900">
+                    {pgSelectedTables.length}
+                  </span>{' '}
+                  张表（{pgSelectedColumnsCount} 列）
+                  <span className="mx-1.5">·</span>
+                  <span className="font-mono tabular-nums text-slate-900">{pgPreview.foreign_keys_found}</span> 条外键关系
+                  <span className="mx-1.5">·</span>
+                  <span className="font-mono tabular-nums text-slate-900">{pgPreview.constraints.length}</span> 条敏感字段提示
+                </p>
+                <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  <input
+                    type="text"
+                    value={pgPreviewSearch}
+                    onChange={(e) => setPgPreviewSearch(e.target.value)}
+                    placeholder="筛选表名或注释…"
+                    className="h-8 px-2.5 text-xs bg-white border border-slate-300 rounded-md w-40 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const visibleNames = filteredPgSummaryTables.map((t) => t.table);
+                      setPgSelectedTables((prev) =>
+                        Array.from(new Set([...prev, ...visibleNames]))
+                      );
+                    }}
+                    className="h-8 px-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md cursor-pointer whitespace-nowrap"
                   >
-                    <div className="min-w-0">
-                      <span className="font-mono font-medium text-slate-900">
-                        {t.schema}.{t.table}
-                      </span>
-                      {t.comment && (
-                        <span className="ml-2 text-slate-500">{t.comment}</span>
-                      )}
-                    </div>
-                    <span className="text-slate-500 whitespace-nowrap shrink-0">
-                      {t.column_count} 列
-                      {t.pii_columns.length > 0 && (
-                        <span className="ml-2 text-amber-700">
-                          敏感字段：{t.pii_columns.join(', ')}
-                        </span>
-                      )}
-                    </span>
-                  </div>
-                ))}
+                    全选
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const visibleSet = new Set(filteredPgSummaryTables.map((t) => t.table));
+                      setPgSelectedTables((prev) => {
+                        const next = new Set(prev);
+                        for (const name of visibleSet) {
+                          if (next.has(name)) next.delete(name);
+                          else next.add(name);
+                        }
+                        return Array.from(next);
+                      });
+                    }}
+                    className="h-8 px-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md cursor-pointer whitespace-nowrap"
+                  >
+                    反选
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!pgPreviewSearch.trim()) {
+                        setPgSelectedTables([]);
+                      } else {
+                        const visibleSet = new Set(filteredPgSummaryTables.map((t) => t.table));
+                        setPgSelectedTables((prev) => prev.filter((name) => !visibleSet.has(name)));
+                      }
+                    }}
+                    className="h-8 px-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md cursor-pointer whitespace-nowrap"
+                  >
+                    清空
+                  </button>
+                </div>
               </div>
+
+              <div className="max-h-64 overflow-y-auto border border-slate-200 rounded-lg divide-y divide-slate-100">
+                {filteredPgSummaryTables.length === 0 ? (
+                  <p className="px-4 py-6 text-xs text-slate-500 text-center">
+                    没有匹配“{pgPreviewSearch}”的表
+                  </p>
+                ) : (
+                  filteredPgSummaryTables.map((t) => {
+                    const checked = pgSelectedSet.has(t.table);
+                    return (
+                      <label
+                        key={`${t.schema}.${t.table}`}
+                        className={`px-4 py-2.5 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 cursor-pointer transition-colors ${
+                          checked ? 'bg-slate-50/80 hover:bg-slate-100/70' : 'hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => togglePgTableSelection(t.table)}
+                            className="rounded border-slate-300 shrink-0"
+                          />
+                          <div className="min-w-0 truncate">
+                            <span className="font-mono font-medium text-slate-900">
+                              {t.schema}.{t.table}
+                            </span>
+                            {t.comment && (
+                              <span className="ml-2 text-slate-500">{t.comment}</span>
+                            )}
+                          </div>
+                        </div>
+                        <span className="text-slate-500 whitespace-nowrap shrink-0 pl-6 sm:pl-0">
+                          {t.column_count} 列
+                          {t.pii_columns.length > 0 && (
+                            <span className="ml-2 text-amber-700">
+                              敏感字段：{t.pii_columns.join(', ')}
+                            </span>
+                          )}
+                        </span>
+                      </label>
+                    );
+                  })
+                )}
+              </div>
+              {pgSelectedTables.length === 0 && (
+                <p className="text-xs text-amber-700">
+                  请至少勾选 1 张表后再点击“导入并发布新版本”。
+                </p>
+              )}
             </div>
           )}
         </section>

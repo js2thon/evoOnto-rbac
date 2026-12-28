@@ -638,6 +638,7 @@ export interface PgIntrospectRequest {
   ssl?: boolean;
   schema?: string;
   tableFilter?: string;
+  selectedTables?: string[];
   maxTables?: number;
   commit?: boolean;
   enrichWithAi?: boolean;
