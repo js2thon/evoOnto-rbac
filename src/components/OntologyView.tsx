@@ -7,6 +7,7 @@ import {
   PlugZap,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Sparkles,
   Upload,
@@ -27,6 +28,7 @@ import { DomainsManageView } from './ontology/DomainsManageView';
 import { TermsVisualView } from './ontology/TermsVisualView';
 import { MappingsVisualView } from './ontology/MappingsVisualView';
 import { RelationsGraphView } from './ontology/RelationsGraphView';
+import { ReasoningPanel } from './ontology/ReasoningPanel';
 import {
   McpConfigPanel,
   buildMcpServersConfig,
@@ -40,7 +42,15 @@ interface OntologyViewProps {
   onOntologyUpdated?: () => void;
 }
 
-type OntologyTab = 'domains' | 'terms' | 'mappings' | 'relations' | 'evidence' | 'evolution' | 'proposals';
+type OntologyTab =
+  | 'domains'
+  | 'terms'
+  | 'mappings'
+  | 'relations'
+  | 'evidence'
+  | 'reasoning'
+  | 'evolution'
+  | 'proposals';
 type ProposalFamily = 'terms' | 'mappings' | 'relations' | 'constraints';
 
 const FAMILY_LABELS: Record<ProposalFamily, string> = {
@@ -65,6 +75,8 @@ export function OntologyView({
 
   const [snapshot, setSnapshot] = useState<EvoWorkspaceSnapshot | null>(null);
   const [selectedVersion, setSelectedVersion] = useState<string>('');
+  const [activeVersion, setActiveVersion] = useState<string>('');
+  const [activatingVersion, setActivatingVersion] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -158,6 +170,7 @@ export function OntologyView({
         setSnapshot(snap);
         if (!version) {
           setSelectedVersion(snap.version);
+          setActiveVersion(snap.version);
         }
         void loadDomainMeta();
       } catch (err) {
@@ -521,6 +534,26 @@ export function OntologyView({
     }
   };
 
+  const handleActivateVersion = async (targetVer: string) => {
+    if (!targetVer || targetVer === activeVersion) return;
+    setActivatingVersion(true);
+    setActionMessage(null);
+    try {
+      const res = await api.activateOntologyVersion(targetVer);
+      setActiveVersion(res.active_version);
+      setSelectedVersion(res.active_version);
+      setActionMessage(
+        `已切换/回滚生效本体版本：${res.previous_version} → ${res.active_version}（已记入审计日志）。`
+      );
+      await loadWorkspace(res.active_version);
+      onOntologyUpdated?.();
+    } catch (err) {
+      setActionMessage((err as Error).message || '切换本体版本失败。');
+    } finally {
+      setActivatingVersion(false);
+    }
+  };
+
   const handleSaveVisualChange = async (input: SaveOntologyChangeInput) => {
     setActionMessage(null);
     try {
@@ -619,6 +652,20 @@ export function OntologyView({
                 </select>
               </label>
             )}
+            {isAdmin &&
+              selectedVersion &&
+              activeVersion &&
+              selectedVersion !== activeVersion && (
+                <button
+                  type="button"
+                  disabled={activatingVersion}
+                  onClick={() => void handleActivateVersion(selectedVersion)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-300 hover:bg-amber-100 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  {activatingVersion ? '切换中…' : '切换/回滚到此版本'}
+                </button>
+              )}
             <button
               type="button"
               onClick={() => {
@@ -1561,6 +1608,7 @@ export function OntologyView({
                   })`,
                 ],
                 ['evidence', `验证证据 (${snapshot?.counts.evidence ?? 0})`],
+                ['reasoning', '推理与校验'],
                 ['evolution', '轨迹自进化'],
                 [
                   'proposals',
@@ -1583,7 +1631,10 @@ export function OntologyView({
             ))}
           </div>
 
-          {activeTab !== 'domains' && activeTab !== 'proposals' && activeTab !== 'evolution' && (
+          {activeTab !== 'domains' &&
+            activeTab !== 'proposals' &&
+            activeTab !== 'evolution' &&
+            activeTab !== 'reasoning' && (
             <div className="relative w-full md:w-72">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
@@ -1717,6 +1768,22 @@ export function OntologyView({
               </div>
             )}
           </div>
+        )}
+
+        {/* Reasoning & Validation Tab */}
+        {activeTab === 'reasoning' && (
+          <ReasoningPanel
+            isAdmin={isAdmin}
+            version={selectedVersion || snapshot?.version}
+            terms={snapshot?.terms || []}
+            onProposalsCreated={() => {
+              void loadProposals();
+            }}
+            onGoToProposals={() => {
+              void loadProposals();
+              setActiveTab('proposals');
+            }}
+          />
         )}
 
         {/* Offline Trajectory Self-Evolution Tab */}

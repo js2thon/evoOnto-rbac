@@ -11,11 +11,21 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from .construction_engine import build_ontology_from_schema
+from .evolution_rules import (
+    propose_from_trajectories,
+    validate_candidate_against_ontology,
+)
 from .ontology_guard import (
     CallerContext,
     UserDataPolicy,
     _table_key_matches,
     is_sensitive_column_name,
+)
+from .reasoning_engine import (
+    check_consistency as run_consistency_check,
+    find_paths as run_find_paths,
+    reason_over_ontology as run_reasoning,
 )
 
 VERSION_FILES = (
@@ -341,7 +351,15 @@ class GuardedEvoOntology:
             "available_versions": self.list_versions(),
             "counts": {k: len(v) for k, v in filtered.items()},
             "hidden_items_for_caller": hidden,
-            "tools": ["browse_semantics", "resolve_semantics", "execute_sql", "get_my_permissions"],
+            "tools": [
+                "browse_semantics",
+                "resolve_semantics",
+                "reason_over_ontology",
+                "check_consistency",
+                "find_ontology_paths",
+                "execute_sql",
+                "get_my_permissions",
+            ],
             "source": "evo_gateway",
         }
 
@@ -544,6 +562,111 @@ class GuardedEvoOntology:
             "hidden_items_for_caller": hidden,
         }
 
+    # --- Permission-aware Reasoning Engine ---
+
+    def consistency_check(
+        self,
+        policy: UserDataPolicy,
+        *,
+        version: str | None = None,
+        hide_denied_columns: bool = True,
+        disable_sensitive_samples: bool = True,
+    ) -> dict[str, Any]:
+        ver, raw = self.load_records(version)
+        filtered, hidden = self._filter_records(
+            raw,
+            policy,
+            hide_denied_columns=hide_denied_columns,
+            disable_sensitive_samples=disable_sensitive_samples,
+        )
+        res = run_consistency_check(filtered)
+        res["version"] = ver
+        res["hidden_items_for_caller"] = hidden
+        return res
+
+    def find_paths(
+        self,
+        source: str,
+        target: str,
+        policy: UserDataPolicy,
+        *,
+        max_hops: int = 4,
+        version: str | None = None,
+        hide_denied_columns: bool = True,
+        disable_sensitive_samples: bool = True,
+    ) -> dict[str, Any]:
+        ver, raw = self.load_records(version)
+        filtered, hidden = self._filter_records(
+            raw,
+            policy,
+            hide_denied_columns=hide_denied_columns,
+            disable_sensitive_samples=disable_sensitive_samples,
+        )
+        res = run_find_paths(filtered, source, target, max_hops=max_hops)
+        res["version"] = ver
+        res["hidden_items_for_caller"] = hidden
+        return res
+
+    def reason_over_ontology(
+        self,
+        query: str,
+        policy: UserDataPolicy,
+        *,
+        source: str = "",
+        target: str = "",
+        facts: list[str] | dict[str, Any] | None = None,
+        include_consistency: bool = True,
+        max_hops: int = 4,
+        version: str | None = None,
+        hide_denied_columns: bool = True,
+        disable_sensitive_samples: bool = True,
+    ) -> dict[str, Any]:
+        ver, raw = self.load_records(version)
+        filtered, hidden = self._filter_records(
+            raw,
+            policy,
+            hide_denied_columns=hide_denied_columns,
+            disable_sensitive_samples=disable_sensitive_samples,
+        )
+        res = run_reasoning(
+            filtered,
+            ontology_version=ver,
+            query=query,
+            source=source,
+            target=target,
+            facts=facts,
+            include_consistency=include_consistency,
+            max_hops=max_hops,
+        )
+        res["hidden_items_for_caller"] = hidden
+        return res
+
+    def switch_active_version(self, version: str, *, admin_uid: str) -> dict[str, Any]:
+        """Admin-only gate: switch/rollback active.json to an existing version snapshot."""
+        safe_ver = self._safe_version(version)
+        if safe_ver not in self.list_versions():
+            raise FileNotFoundError(f"Ontology version {safe_ver} does not exist")
+        with self._lock:
+            prev_ver = self.active_version()
+            (self.workspace / "active.json").write_text(
+                json.dumps(
+                    {
+                        "active_version": safe_ver,
+                        "previous_version": prev_ver,
+                        "switched_by": admin_uid,
+                        "switched_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            return {
+                "previous_version": prev_ver,
+                "active_version": safe_ver,
+                "switched_by": admin_uid,
+            }
+
     # --- Safe self-evolution isolation (never mutates active version automatically) ---
 
     def record_sanitized_trajectory(
@@ -551,20 +674,126 @@ class GuardedEvoOntology:
         caller: CallerContext,
         tool_name: str,
         summary: str,
+        *,
+        question: str = "",
+        sql: str = "",
+        decision: str = "allow",
+        failure_reason: str = "",
+        missed_mentions: list[str] | None = None,
     ) -> None:
-        """Record minimal tool-call metadata (no raw result rows or denied secrets)."""
+        """Record enriched sanitized tool-call metadata (no raw result rows or denied secrets)."""
         self.trajectories_dir.mkdir(parents=True, exist_ok=True)
         path = self.trajectories_dir / "trajectories.jsonl"
-        entry = {
+        entry: dict[str, Any] = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "role": caller.role,
             "tool": tool_name,
-            "summary": summary[:200],
+            "decision": decision,
+            "summary": summary[:240],
             "ontology_version": self.active_version(),
         }
+        if question:
+            entry["question"] = question[:300]
+        if sql:
+            entry["sql"] = sql[:800]
+        if failure_reason:
+            entry["failure_reason"] = failure_reason[:200]
+        if missed_mentions:
+            entry["missed_mentions"] = [str(m)[:60] for m in missed_mentions[:10]]
         with self._lock:
             with path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def list_sanitized_trajectories(self, limit: int = 200) -> list[dict[str, Any]]:
+        path = self.trajectories_dir / "trajectories.jsonl"
+        if not path.is_file():
+            return []
+        lines = path.read_text(encoding="utf-8").splitlines()
+        out: list[dict[str, Any]] = []
+        for line in reversed(lines[-max(1, min(limit, 1000)) :]):
+            if not line.strip():
+                continue
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+        return out
+
+    def propose_evolution_from_trajectories(
+        self,
+        *,
+        caller: CallerContext,
+        min_occurrences: int = 2,
+        stage: bool = True,
+    ) -> dict[str, Any]:
+        """Mine deterministic rule-based candidates from sanitized trajectories and optionally stage them."""
+        trajectories = self.list_sanitized_trajectories(limit=500)
+        _, raw = self.load_records()
+        mined = propose_from_trajectories(trajectories, raw, min_occurrences=min_occurrences)
+        staged_ids: list[str] = []
+        if stage:
+            for cand in mined["candidates"]:
+                if not cand["gate"]["passed"]:
+                    continue
+                prop = self.stage_evolution_proposal(
+                    caller=caller,
+                    family=cand["family"],
+                    operation=cand["operation"],
+                    record=cand["record"],
+                    reason=f"[规则挖掘 · 评分 {cand['gate']['score']}] {cand['reason']}",
+                )
+                staged_ids.append(prop["id"])
+        mined["staged_proposal_ids"] = staged_ids
+        return mined
+
+    def build_from_schema(
+        self,
+        schema_bundle: dict[str, Any],
+        *,
+        caller: CallerContext,
+        mode: str = "propose",
+        min_confidence: float = 0.5,
+        source_name: str = "schema_introspection",
+    ) -> dict[str, Any]:
+        """Construct an EvoOntology candidate bundle from schema metadata (propose by default; commit admin-only)."""
+        _, raw = self.load_records()
+        built = build_ontology_from_schema(
+            schema_bundle,
+            existing_records=raw,
+            source_name=source_name,
+            min_confidence=min_confidence,
+        )
+        committed = None
+        staged_ids: list[str] = []
+        if mode == "commit":
+            if caller.role.lower() != "admin":
+                raise PermissionError("Only admin can commit constructed ontology directly")
+            if built["stats"]["terms"] > 0:
+                committed = self.commit_bundle(built, admin_uid=caller.delegation_uid)
+        elif mode == "propose":
+            for fam in ("terms", "mappings", "relations", "constraints"):
+                for rec in built[fam][:40]:
+                    if not rec.get("id"):
+                        continue
+                    prop = self.stage_evolution_proposal(
+                        caller=caller,
+                        family=fam,
+                        operation="upsert",
+                        record=rec,
+                        reason=f"[自动构建 · 置信度 {rec.get('confidence', 0.7)}] 来源 {source_name}",
+                    )
+                    staged_ids.append(prop["id"])
+        self.record_sanitized_trajectory(
+            caller,
+            "build_from_schema",
+            f"mode={mode} terms={built['stats']['terms']} relations={built['stats']['relations']}",
+        )
+        return {
+            "bundle": built,
+            "mode": mode,
+            "committed": committed,
+            "staged_proposal_ids": staged_ids,
+        }
 
     def stage_evolution_proposal(
         self,
@@ -625,6 +854,11 @@ class GuardedEvoOntology:
                 raise ValueError(f"Proposal already {proposal.get('status')}")
 
             cur_ver, records = self.load_records()
+            gate = validate_candidate_against_ontology(proposal, records)
+            if not gate["gate"]["passed"]:
+                raise ValueError(
+                    f"Consistency validation gate failed: {'; '.join(gate['gate']['blockers'])}"
+                )
             fam = proposal["family"]
             rec_id = str(proposal["record"]["id"])
             items = [item for item in records[fam] if str(item.get("id")) != rec_id]

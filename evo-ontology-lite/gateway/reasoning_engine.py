@@ -1,0 +1,486 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Lightweight permission-aware reasoning engine for EvoOntology.
+
+Zero external dependencies: operates strictly over already RBAC-filtered records so
+reasoning results can never leak denied terms, mappings, relations, or constraints.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from typing import Any
+
+
+def _tokenize(text: str) -> set[str]:
+    import re
+
+    norm = str(text or "").lower().replace("_", " ")
+    out: set[str] = set()
+    for tok in re.findall(r"\w+", norm, flags=re.UNICODE):
+        if len(tok) <= 1:
+            continue
+        out.add(tok)
+        for run in re.findall(r"[\u4e00-\u9fff]+", tok):
+            if len(run) <= 2:
+                out.add(run)
+            else:
+                for i in range(len(run) - 1):
+                    out.add(run[i : i + 2])
+    return out
+
+
+def check_consistency(records: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    """Validate structural integrity and logical consistency of an ontology record set."""
+    terms = records.get("terms") or []
+    mappings = records.get("mappings") or []
+    relations = records.get("relations") or []
+    constraints = records.get("constraints") or []
+
+    term_ids = {str(t.get("id") or "").strip() for t in terms if t.get("id")}
+    term_types = {str(t.get("id") or "").strip(): str(t.get("type") or "").strip().lower() for t in terms if t.get("id")}
+    issues: list[dict[str, Any]] = []
+
+    # 1) Duplicate term IDs
+    seen_terms: set[str] = set()
+    for t in terms:
+        tid = str(t.get("id") or "").strip()
+        if not tid:
+            issues.append({"code": "TERM_MISSING_ID", "severity": "error", "message": "存在缺少 id 的术语记录"})
+            continue
+        if tid in seen_terms:
+            issues.append({"code": "DUPLICATE_TERM_ID", "severity": "error", "target": tid, "message": f"术语 ID 重复: {tid}"})
+        seen_terms.add(tid)
+
+    # 2) Duplicate physical mappings & dangling term references
+    mapping_by_col: dict[str, list[str]] = {}
+    for m in mappings:
+        mid = str(m.get("id") or "").strip()
+        tid = str(m.get("term_id") or m.get("target_term") or "").strip()
+        tbl = str(m.get("table") or "").strip().lower()
+        col = str(m.get("column") or "").strip().lower()
+        if tid and tid not in term_ids:
+            issues.append({
+                "code": "DANGLING_MAPPING_TERM",
+                "severity": "error",
+                "target": mid or f"{tbl}.{col}",
+                "message": f"映射 {mid} 指向不存在的术语 {tid}",
+            })
+        if tbl and col:
+            key = f"{tbl}.{col}"
+            mapping_by_col.setdefault(key, []).append(tid or mid)
+    for col_key, owners in mapping_by_col.items():
+        if len(set(owners)) > 1:
+            issues.append({
+                "code": "DUPLICATE_MAPPING",
+                "severity": "warning",
+                "target": col_key,
+                "message": f"物理列 {col_key} 被多个术语映射: {', '.join(sorted(set(owners)))}",
+            })
+
+    # 3) Dangling relations, self-loops, domain/range check, and cycle detection
+    adj: dict[str, list[tuple[str, str, str]]] = {}
+    hierarchical_types = {"subclass_of", "is_a", "inherits", "parent_of", "part_of"}
+    for r in relations:
+        rid = str(r.get("id") or "").strip()
+        src = str(r.get("source") or r.get("from_term") or "").strip()
+        dst = str(r.get("target") or r.get("to_term") or "").strip()
+        rtype = str(r.get("relation_type") or "related_to").strip().lower()
+        if not src or src not in term_ids:
+            issues.append({
+                "code": "DANGLING_RELATION_SOURCE",
+                "severity": "error",
+                "target": rid,
+                "message": f"关系 {rid} 的源术语 {src or '<empty>'} 不存在",
+            })
+        if not dst or dst not in term_ids:
+            issues.append({
+                "code": "DANGLING_RELATION_TARGET",
+                "severity": "error",
+                "target": rid,
+                "message": f"关系 {rid} 的目标术语 {dst or '<empty>'} 不存在",
+            })
+        if src and dst and src == dst:
+            issues.append({
+                "code": "SELF_LOOP_RELATION",
+                "severity": "warning",
+                "target": rid,
+                "message": f"关系 {rid} 存在自环: {src} -> {dst}",
+            })
+        if src in term_ids and dst in term_ids:
+            adj.setdefault(src, []).append((dst, rid, rtype))
+            # Lightweight domain/range sanity check when explicitly declared
+            dom = str(r.get("domain") or "").strip().lower()
+            rng = str(r.get("range") or "").strip().lower()
+            if dom and term_types.get(src) and term_types[src] != dom:
+                issues.append({
+                    "code": "DOMAIN_MISMATCH",
+                    "severity": "warning",
+                    "target": rid,
+                    "message": f"关系 {rid} 源术语 {src} 类型为 {term_types[src]}，与声明 domain={dom} 不一致",
+                })
+            if rng and term_types.get(dst) and term_types[dst] != rng:
+                issues.append({
+                    "code": "RANGE_MISMATCH",
+                    "severity": "warning",
+                    "target": rid,
+                    "message": f"关系 {rid} 目标术语 {dst} 类型为 {term_types[dst]}，与声明 range={rng} 不一致",
+                })
+
+    # Detect cycles in hierarchical/inheritance relations (and report general directed cycles as info/warn)
+    def _find_cycle(only_hierarchical: bool) -> list[list[str]]:
+        cycles: list[list[str]] = []
+        color: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
+        stack: list[str] = []
+        seen_sig: set[tuple[str, ...]] = set()
+
+        def dfs(node: str) -> None:
+            color[node] = 1
+            stack.append(node)
+            for nxt, _rid, rtype in adj.get(node, []):
+                if only_hierarchical and rtype not in hierarchical_types:
+                    continue
+                state = color.get(nxt, 0)
+                if state == 1:
+                    idx = stack.index(nxt)
+                    cyc = stack[idx:] + [nxt]
+                    sig = tuple(sorted(set(cyc)))
+                    if sig not in seen_sig:
+                        seen_sig.add(sig)
+                        cycles.append(cyc)
+                elif state == 0:
+                    dfs(nxt)
+            stack.pop()
+            color[node] = 2
+
+        for node in sorted(adj.keys()):
+            if color.get(node, 0) == 0:
+                dfs(node)
+        return cycles
+
+    for cyc in _find_cycle(only_hierarchical=True):
+        issues.append({
+            "code": "INHERITANCE_CYCLE",
+            "severity": "error",
+            "target": cyc[0],
+            "message": f"检测到循环继承: {' -> '.join(cyc)}",
+        })
+
+    # 4) Constraints: dangling target + duplicate contradictory rules
+    constraint_targets: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for c in constraints:
+        cid = str(c.get("id") or "").strip()
+        tgt = str(c.get("target") or "").strip()
+        ctype = str(c.get("constraint_type") or "").strip().lower()
+        if tgt and tgt not in term_ids:
+            issues.append({
+                "code": "DANGLING_CONSTRAINT_TARGET",
+                "severity": "warning",
+                "target": cid,
+                "message": f"约束 {cid} 指向不存在的术语 {tgt}",
+            })
+        if tgt and ctype:
+            constraint_targets.setdefault((tgt, ctype), []).append(c)
+
+    for (tgt, ctype), group in constraint_targets.items():
+        if len(group) < 2:
+            continue
+        descs = {str(g.get("description") or "").strip() for g in group if g.get("description")}
+        effects = {str(g.get("effect") or "").strip().lower() for g in group if g.get("effect")}
+        if len(effects) > 1 and ("allow" in effects and "deny" in effects):
+            issues.append({
+                "code": "CONSTRAINT_CONFLICT",
+                "severity": "error",
+                "target": tgt,
+                "message": f"术语 {tgt} 的 {ctype} 约束存在相互矛盾的 allow/deny 规则",
+            })
+        elif len(descs) > 1:
+            issues.append({
+                "code": "MULTIPLE_CONSTRAINTS",
+                "severity": "info",
+                "target": tgt,
+                "message": f"术语 {tgt} 存在 {len(group)} 条同类型 ({ctype}) 约束，请确认是否冲突",
+            })
+
+    error_count = sum(1 for i in issues if i["severity"] == "error")
+    warn_count = sum(1 for i in issues if i["severity"] == "warning")
+    info_count = sum(1 for i in issues if i["severity"] == "info")
+    return {
+        "consistent": error_count == 0,
+        "summary": {
+            "terms": len(terms),
+            "mappings": len(mappings),
+            "relations": len(relations),
+            "constraints": len(constraints),
+            "errors": error_count,
+            "warnings": warn_count,
+            "info": info_count,
+        },
+        "issues": issues,
+    }
+
+
+def _resolve_term_ids(query: str, terms: list[dict[str, Any]]) -> list[str]:
+    q = str(query or "").strip().lower()
+    if not q:
+        return []
+    exact = [str(t["id"]) for t in terms if str(t.get("id") or "").strip().lower() == q]
+    if exact:
+        return exact
+    partial: list[str] = []
+    for t in terms:
+        tid = str(t.get("id") or "").strip()
+        name = str(t.get("name") or "").strip().lower()
+        aliases = [str(a).strip().lower() for a in (t.get("aliases") or [])]
+        if q == name or q in aliases or q in name or q in tid.lower():
+            partial.append(tid)
+    return partial
+
+
+def find_paths(
+    records: dict[str, list[dict[str, Any]]],
+    source: str,
+    target: str,
+    *,
+    max_hops: int = 4,
+    max_paths: int = 5,
+) -> dict[str, Any]:
+    """Find shortest join/semantic paths between two terms inside filtered records."""
+    terms = records.get("terms") or []
+    mappings = records.get("mappings") or []
+    relations = records.get("relations") or []
+    constraints = records.get("constraints") or []
+
+    term_by_id = {str(t.get("id")): t for t in terms if t.get("id")}
+    maps_by_term: dict[str, list[dict[str, Any]]] = {}
+    for m in mappings:
+        tid = str(m.get("term_id") or m.get("target_term") or "").strip()
+        if tid:
+            maps_by_term.setdefault(tid, []).append(m)
+
+    # Undirected adjacency so join paths work regardless of edge direction
+    adj: dict[str, list[tuple[str, dict[str, Any], str]]] = {}
+    for r in relations:
+        s = str(r.get("source") or r.get("from_term") or "").strip()
+        t = str(r.get("target") or r.get("to_term") or "").strip()
+        if s in term_by_id and t in term_by_id:
+            adj.setdefault(s, []).append((t, r, "outbound"))
+            adj.setdefault(t, []).append((s, r, "inbound"))
+
+    src_ids = _resolve_term_ids(source, terms)
+    dst_ids = set(_resolve_term_ids(target, terms))
+    if not src_ids or not dst_ids:
+        return {
+            "source": source,
+            "target": target,
+            "join_path_found": False,
+            "paths": [],
+            "message": "未在当前授权视图中找到匹配的源术语或目标术语。",
+        }
+
+    hops_limit = max(1, min(int(max_hops), 6))
+    found_paths: list[dict[str, Any]] = []
+    queue: deque[tuple[str, list[str], list[dict[str, Any]]]] = deque()
+    for sid in src_ids:
+        queue.append((sid, [sid], []))
+
+    while queue and len(found_paths) < max_paths:
+        cur, node_seq, edge_seq = queue.popleft()
+        if cur in dst_ids and edge_seq:
+            node_set = set(node_seq)
+            impacted_constraints = [
+                c
+                for c in constraints
+                if str(c.get("target") or "").strip() in node_set
+                or str(c.get("scope") or "").strip().lower() == "global"
+            ]
+            join_conditions = [
+                str(e["relation"].get("connection_condition"))
+                for e in edge_seq
+                if e["relation"].get("connection_condition")
+            ]
+            found_paths.append({
+                "hops": len(edge_seq),
+                "nodes": [
+                    {
+                        "id": nid,
+                        "name": term_by_id[nid].get("name") or nid,
+                        "tables": sorted({str(m.get("table")) for m in maps_by_term.get(nid, []) if m.get("table")}),
+                    }
+                    for nid in node_seq
+                ],
+                "edges": [
+                    {
+                        "id": e["relation"].get("id"),
+                        "relation_type": e["relation"].get("relation_type"),
+                        "direction": e["direction"],
+                        "connection_condition": e["relation"].get("connection_condition"),
+                        "description": e["relation"].get("description"),
+                    }
+                    for e in edge_seq
+                ],
+                "join_conditions": join_conditions,
+                "impacted_constraints": impacted_constraints,
+            })
+            continue
+        if len(edge_seq) >= hops_limit:
+            continue
+        for nxt, rel, direction in adj.get(cur, []):
+            if nxt in node_seq:
+                continue
+            queue.append((nxt, node_seq + [nxt], edge_seq + [{"relation": rel, "direction": direction}]))
+
+    found_paths.sort(key=lambda p: p["hops"])
+    return {
+        "source": source,
+        "target": target,
+        "source_term_ids": src_ids,
+        "target_term_ids": sorted(dst_ids),
+        "paths": found_paths,
+        "join_path_found": len(found_paths) > 0,
+    }
+
+
+def explain_constraints(
+    records: dict[str, list[dict[str, Any]]],
+    query: str,
+    target_term_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    q_low = str(query or "").strip().lower()
+    q_tokens = _tokenize(q_low)
+    matched: list[dict[str, Any]] = []
+    for c in records.get("constraints") or []:
+        reasons: list[str] = []
+        tgt = str(c.get("target") or "").strip()
+        if target_term_ids and tgt and tgt in target_term_ids:
+            reasons.append(f"关联目标术语 {tgt}")
+        for kw in c.get("trigger_keywords") or []:
+            kw_low = str(kw or "").strip().lower()
+            if kw_low and (kw_low in q_low or (_tokenize(kw_low) & q_tokens)):
+                reasons.append(f"命中触发词「{kw}」")
+                break
+        scope = str(c.get("scope") or "").strip().lower()
+        ctype = str(c.get("constraint_type") or "").strip().lower()
+        if not tgt and (scope == "global" or ctype == "security"):
+            reasons.append("全局/安全强制约束")
+        if reasons:
+            matched.append({
+                "id": c.get("id"),
+                "constraint_type": c.get("constraint_type"),
+                "severity": c.get("severity") or "warn",
+                "target": tgt or None,
+                "scope": c.get("scope"),
+                "description": c.get("description"),
+                "reasons": reasons,
+            })
+    return matched
+
+
+def evaluate_if_then_rules(
+    records: dict[str, list[dict[str, Any]]],
+    facts: list[str] | dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Forward-chaining evaluator for lightweight if-then / SWRL-like rules in constraints."""
+    fact_tokens: set[str] = set()
+    if isinstance(facts, dict):
+        for k, v in facts.items():
+            fact_tokens.add(f"{k}={v}".lower())
+            fact_tokens.update(_tokenize(f"{k} {v}"))
+    elif isinstance(facts, list):
+        for f in facts:
+            fact_tokens.add(str(f).strip().lower())
+            fact_tokens.update(_tokenize(str(f)))
+
+    derived: list[dict[str, Any]] = []
+    changed = True
+    fired_ids: set[str] = set()
+    while changed:
+        changed = False
+        for c in records.get("constraints") or []:
+            cid = str(c.get("id") or "")
+            if cid in fired_ids:
+                continue
+            rule = c.get("rule")
+            if not isinstance(rule, dict):
+                continue
+            conds = rule.get("if") or rule.get("conditions") or []
+            then_val = rule.get("then") or rule.get("conclusion")
+            if not isinstance(conds, list) or not conds or not then_val:
+                continue
+            if all(str(cond).strip().lower() in fact_tokens for cond in conds):
+                fired_ids.add(cid)
+                conclusions = then_val if isinstance(then_val, list) else [then_val]
+                for item in conclusions:
+                    fact_tokens.add(str(item).strip().lower())
+                    fact_tokens.update(_tokenize(str(item)))
+                derived.append({
+                    "rule_id": cid,
+                    "conditions": conds,
+                    "conclusions": conclusions,
+                    "explanation": c.get("description") or f"IF {' AND '.join(map(str, conds))} THEN {', '.join(map(str, conclusions))}",
+                })
+                changed = True
+    return derived
+
+
+def reason_over_ontology(
+    records: dict[str, list[dict[str, Any]]],
+    *,
+    ontology_version: str,
+    query: str = "",
+    source: str = "",
+    target: str = "",
+    facts: list[str] | dict[str, Any] | None = None,
+    include_consistency: bool = True,
+    max_hops: int = 4,
+) -> dict[str, Any]:
+    """Unified permission-aware reasoning entry returning full provenance."""
+    terms = records.get("terms") or []
+    q_tokens = _tokenize(query)
+    matched_term_ids: set[str] = set()
+    for t in terms:
+        tid = str(t.get("id") or "").strip()
+        hay = " ".join([
+            tid,
+            str(t.get("name") or ""),
+            str(t.get("definition") or ""),
+            *[str(a) for a in (t.get("aliases") or [])],
+        ]).lower()
+        if query and ((query.lower() in hay) or bool(q_tokens & _tokenize(hay))):
+            matched_term_ids.add(tid)
+
+    path_result = (
+        find_paths(records, source, target, max_hops=max_hops)
+        if source and target
+        else None
+    )
+    if path_result:
+        for p in path_result.get("paths") or []:
+            for n in p.get("nodes") or []:
+                if n.get("id"):
+                    matched_term_ids.add(str(n["id"]))
+
+    triggered_constraints = explain_constraints(records, query, matched_term_ids)
+    rule_inferences = evaluate_if_then_rules(records, facts if facts is not None else list(q_tokens))
+    consistency = check_consistency(records) if include_consistency else None
+
+    used_relations = [
+        e["id"]
+        for p in ((path_result or {}).get("paths") or [])
+        for e in (p.get("edges") or [])
+        if e.get("id")
+    ]
+    return {
+        "query": query,
+        "matched_terms": [t for t in terms if str(t.get("id")) in matched_term_ids],
+        "triggered_constraints": triggered_constraints,
+        "rule_inferences": rule_inferences,
+        "paths": path_result,
+        "consistency": consistency,
+        "provenance": {
+            "ontology_version": ontology_version,
+            "used_terms": sorted(matched_term_ids),
+            "used_relations": sorted(set(used_relations)),
+            "used_constraints": sorted({str(c["id"]) for c in triggered_constraints if c.get("id")}),
+            "permission_filtered": True,
+        },
+    }

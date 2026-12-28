@@ -1,10 +1,15 @@
 import {
   browseLocalSemantics,
+  buildLocalFromSchema,
+  checkLocalConsistency,
   commitLocalBundle,
   exportRawVersion,
+  findLocalOntologyPaths,
   getLocalManifest,
   listLocalProposals,
+  proposeLocalFromTrajectories,
   publishLocalProposal,
+  reasonLocalOntology,
   rejectLocalProposal,
   resolveLocalSemantics,
   stageLocalProposal,
@@ -12,8 +17,10 @@ import {
 import {
   computeTrajectoryStats,
   listEvolutionRuns,
+  loadTrajectories,
   runOfflineEvolutionLoop,
 } from './evolutionEngine.ts';
+import type { RawSchemaBundleInput } from './constructionEngine.ts';
 import { parseExternalOntology, type ExternalOntologyFormat } from './ontologyImporter.ts';
 import { introspectPostgresSchema, isPgEnvConfigured } from './pgIntrospector.ts';
 import { executeGuardedPostgresQuery } from './pgQueryExecutor.ts';
@@ -45,9 +52,10 @@ const USER_MCP_INSTRUCTIONS = [
   '你已接入 EvoOntology RBAC 本体语义与受控查询服务。为保证与 Web 管控台口径一致，请严格遵循以下流程：',
   '1. 若问题是核心指标统计，优先调用 list_metrics + query_metric（由服务端确定性编译 SQL，口径 100% 一致、零幻觉）。',
   '2. 否则先调用 browse_semantics 或 resolve_semantics 检索授权术语、物理映射（mappings）、关联关系（relations）与口径/隐私约束（constraints）。',
-  '3. 构造只读 SELECT SQL（禁止 SELECT *），严格遵循返回的所有 constraint 与 relation 连接条件；聚合统计（SUM/COUNT/AVG/GROUP BY）优先下推到 SQL 执行。',
-  '4. 调用 query_metric 或 execute_sql 时务必同时传入用户的自然语言原问题（question 参数），以便审计与口径追溯。',
-  '5. 总结答案时，请明确引用返回的 provenance 字段中的本体版本、行级过滤（applied_row_filters）、脱敏字段（masked_columns）及是否截断（truncated），不要编造未返回的数据。',
+  '3. 涉及跨表关联或复杂口径/规则判断时，调用 reason_over_ontology 或 find_ontology_paths 获取最短授权连接路径、受影响约束与规则推理结果。',
+  '4. 构造只读 SELECT SQL（禁止 SELECT *），严格遵循返回的所有 constraint 与 relation 连接条件；聚合统计（SUM/COUNT/AVG/GROUP BY）优先下推到 SQL 执行。',
+  '5. 调用 query_metric 或 execute_sql 时务必同时传入用户的自然语言原问题（question 参数），以便审计与口径追溯。',
+  '6. 总结答案时，请明确引用返回的 provenance 字段中的本体版本、行级过滤（applied_row_filters）、脱敏字段（masked_columns）及是否截断（truncated），不要编造未返回的数据。',
 ].join('\n');
 
 export const USER_MCP_PROMPTS = [
@@ -98,6 +106,52 @@ export const USER_MCP_TOOLS: McpToolDef[] = [
         context: { type: 'string' },
       },
       required: ['mentions'],
+    },
+  },
+  {
+    name: 'reason_over_ontology',
+    description:
+      'Run permission-filtered ontology reasoning (matched terms, triggered constraints with reasons, if-then rule inferences, optional BFS join paths, and consistency summary) with provenance.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Business question or phrase to reason over' },
+        source: { type: 'string', description: 'Optional source concept/term for join pathfinding' },
+        target: { type: 'string', description: 'Optional target concept/term for join pathfinding' },
+        facts: {
+          description: 'Optional list of facts or key-value object for if-then rule chaining',
+        },
+        include_consistency: { type: 'boolean', description: 'Include consistency check summary (default true)' },
+        max_hops: { type: 'integer', minimum: 1, maximum: 6 },
+        version: { type: 'string' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'check_consistency',
+    description:
+      'Run consistency validation on the caller permission-filtered ontology view (duplicates, dangling refs, self-loops, domain/range mismatch, inheritance cycles, contradictory constraints).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        version: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'find_ontology_paths',
+    description:
+      'Find shortest authorized join/semantic paths between two business concepts using BFS, returning join conditions and impacted constraints.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source: { type: 'string', description: 'Source term id, name, or alias' },
+        target: { type: 'string', description: 'Target term id, name, or alias' },
+        max_hops: { type: 'integer', minimum: 1, maximum: 6 },
+        version: { type: 'string' },
+      },
+      required: ['source', 'target'],
     },
   },
   {
@@ -291,6 +345,50 @@ export const ADMIN_MCP_TOOLS: McpToolDef[] = [
     description: 'Return trajectory library statistics and historical self-evolution run reports.',
     inputSchema: { type: 'object', properties: {} },
   },
+  {
+    name: 'build_from_schema',
+    description:
+      'Construct a confidence-annotated EvoOntology candidate bundle from raw schema metadata (tables/columns/PK/FK/NOT NULL/enum/samples). Defaults to mode="propose"; only mode="commit" directly creates a new version.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        schema_bundle: {
+          type: 'object',
+          description: 'Schema metadata bundle containing tables[] and optional foreign_keys[]',
+        },
+        mode: {
+          type: 'string',
+          enum: ['dry_run', 'propose', 'commit'],
+          description: 'Default propose (stages proposals for approval)',
+        },
+        source_name: { type: 'string' },
+        min_confidence: { type: 'number', minimum: 0, maximum: 1 },
+      },
+      required: ['schema_bundle'],
+    },
+  },
+  {
+    name: 'propose_evolution_from_trajectories',
+    description:
+      'Deterministically mine candidate terms, relations, and constraints from recorded query trajectories and validate them through the Validation Gate (works without an external LLM).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        min_occurrences: { type: 'integer', minimum: 1, maximum: 20 },
+        stage: { type: 'boolean', description: 'Stage gate-passed candidates as proposals (default true)' },
+      },
+    },
+  },
+  {
+    name: 'check_ontology_consistency',
+    description: 'Run full consistency validation on the active or specified ontology version.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        version: { type: 'string' },
+      },
+    },
+  },
 ];
 
 function wrapToolResult(id: string | number | null | undefined, result: unknown, isError = false) {
@@ -438,6 +536,39 @@ export async function handleUserMcpRpc(
       const result = resolveLocalSemantics(mentions, caller, options, {
         context: typeof args.context === 'string' ? args.context : '',
       });
+      return wrapToolResult(rpcId, result);
+    }
+    if (name === 'reason_over_ontology') {
+      const result = reasonLocalOntology(String(args.query || ''), caller, options, {
+        source: typeof args.source === 'string' ? args.source : undefined,
+        target: typeof args.target === 'string' ? args.target : undefined,
+        facts:
+          Array.isArray(args.facts) || (args.facts && typeof args.facts === 'object')
+            ? (args.facts as string[] | Record<string, unknown>)
+            : undefined,
+        includeConsistency: args.include_consistency !== false,
+        maxHops: args.max_hops !== undefined ? Number(args.max_hops) : 4,
+        version: typeof args.version === 'string' ? args.version : undefined,
+      });
+      return wrapToolResult(rpcId, result);
+    }
+    if (name === 'check_consistency') {
+      const result = checkLocalConsistency(
+        caller,
+        options,
+        typeof args.version === 'string' ? args.version : undefined
+      );
+      return wrapToolResult(rpcId, result);
+    }
+    if (name === 'find_ontology_paths') {
+      const result = findLocalOntologyPaths(
+        String(args.source || ''),
+        String(args.target || ''),
+        caller,
+        options,
+        args.max_hops !== undefined ? Number(args.max_hops) : 4,
+        typeof args.version === 'string' ? args.version : undefined
+      );
       return wrapToolResult(rpcId, result);
     }
     if (name === 'list_metrics') {
@@ -866,6 +997,44 @@ export async function handleAdminMcpRpc(
         trajectory_stats: computeTrajectoryStats(),
         runs: listEvolutionRuns(),
       });
+    }
+
+    if (name === 'build_from_schema') {
+      const schemaBundle =
+        args.schema_bundle && typeof args.schema_bundle === 'object'
+          ? (args.schema_bundle as RawSchemaBundleInput)
+          : null;
+      if (!schemaBundle) {
+        return wrapToolResult(rpcId, { error: 'schema_bundle 不能为空' }, true);
+      }
+      const mode =
+        args.mode === 'commit' || args.mode === 'dry_run' ? args.mode : 'propose';
+      const result = buildLocalFromSchema(schemaBundle, caller, {
+        mode,
+        sourceName: typeof args.source_name === 'string' ? args.source_name : undefined,
+        minConfidence:
+          args.min_confidence !== undefined ? Number(args.min_confidence) : undefined,
+      });
+      return wrapToolResult(rpcId, result);
+    }
+
+    if (name === 'propose_evolution_from_trajectories') {
+      const result = proposeLocalFromTrajectories(
+        caller,
+        loadTrajectories(),
+        args.min_occurrences !== undefined ? Number(args.min_occurrences) : 2,
+        args.stage !== false
+      );
+      return wrapToolResult(rpcId, result);
+    }
+
+    if (name === 'check_ontology_consistency') {
+      const result = checkLocalConsistency(
+        caller,
+        { hideDeniedColumns: false, disableSensitiveSamples: false },
+        typeof args.version === 'string' ? args.version : undefined
+      );
+      return wrapToolResult(rpcId, result);
     }
 
     return wrapToolResult(rpcId, { error: `Unknown admin tool: ${name}` }, true);

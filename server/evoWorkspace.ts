@@ -11,6 +11,25 @@ import {
   resolveEntityDomain,
   resolveTableDomain,
 } from './semanticPolicy.ts';
+import {
+  checkConsistency,
+  findOntologyPaths,
+  reasonOverOntology,
+  type ConsistencyReport,
+  type OntologyPathResult,
+  type ReasoningResult,
+} from './reasoningEngine.ts';
+import {
+  buildOntologyFromSchema,
+  type ConstructedOntologyBundle,
+  type RawSchemaBundleInput,
+} from './constructionEngine.ts';
+import {
+  proposeEvolutionFromTrajectories,
+  validateEvolutionCandidate,
+  type RuleEvolutionCandidate,
+} from './evolutionRules.ts';
+import type { QueryTrajectory } from './evolutionEngine.ts';
 
 export type EvoFamily = 'terms' | 'mappings' | 'relations' | 'constraints' | 'evidence';
 
@@ -732,6 +751,22 @@ export function publishLocalProposal(proposalId: string, adminUid: string): EvoP
   }
 
   const { version: curVer, records } = loadRawRecords(wsDir);
+  const gate = validateEvolutionCandidate(
+    {
+      family: proposal.family,
+      operation: proposal.operation,
+      record: proposal.record,
+    },
+    records
+  );
+  if (!gate.passed) {
+    const err = new Error(
+      `验证门未通过，已阻止发布提案：${gate.blockers.join('；')}`
+    ) as Error & { status?: number };
+    err.status = 400;
+    throw err;
+  }
+
   const recId = String(proposal.record.id || '');
   const list = records[proposal.family].filter((item) => String(item.id || '') !== recId);
   if (proposal.operation === 'upsert') {
@@ -866,6 +901,233 @@ export function exportRawVersion(requestedVersion?: string): {
   return {
     version,
     ...records,
+  };
+}
+
+export function checkLocalConsistency(
+  user: ServerUserRecord,
+  options: { hideDeniedColumns: boolean; disableSensitiveSamples: boolean },
+  version?: string
+): ConsistencyReport {
+  const wsDir = resolveWorkspaceDir();
+  const { version: resolvedVer, records } = loadRawRecords(wsDir, version);
+  const { filtered, hiddenCount } =
+    user.role === 'admin'
+      ? { filtered: records, hiddenCount: 0 }
+      : filterRecordsForUser(records, user, options);
+  return {
+    ...checkConsistency(filtered),
+    version: resolvedVer,
+    hidden_items_for_caller: hiddenCount,
+  };
+}
+
+export function findLocalOntologyPaths(
+  source: string,
+  target: string,
+  user: ServerUserRecord,
+  options: { hideDeniedColumns: boolean; disableSensitiveSamples: boolean },
+  maxHops = 4,
+  version?: string
+): OntologyPathResult {
+  const wsDir = resolveWorkspaceDir();
+  const { version: resolvedVer, records } = loadRawRecords(wsDir, version);
+  const { filtered, hiddenCount } =
+    user.role === 'admin'
+      ? { filtered: records, hiddenCount: 0 }
+      : filterRecordsForUser(records, user, options);
+  return {
+    ...findOntologyPaths(filtered, source, target, maxHops),
+    version: resolvedVer,
+    hidden_items_for_caller: hiddenCount,
+  };
+}
+
+export function reasonLocalOntology(
+  query: string,
+  user: ServerUserRecord,
+  options: { hideDeniedColumns: boolean; disableSensitiveSamples: boolean },
+  params: {
+    source?: string;
+    target?: string;
+    facts?: string[] | Record<string, unknown>;
+    includeConsistency?: boolean;
+    maxHops?: number;
+    version?: string;
+  } = {}
+): ReasoningResult {
+  const wsDir = resolveWorkspaceDir();
+  const { version: resolvedVer, records } = loadRawRecords(wsDir, params.version);
+  const { filtered, hiddenCount } =
+    user.role === 'admin'
+      ? { filtered: records, hiddenCount: 0 }
+      : filterRecordsForUser(records, user, options);
+  return {
+    ...reasonOverOntology(filtered, {
+      ontologyVersion: resolvedVer,
+      query,
+      source: params.source,
+      target: params.target,
+      facts: params.facts,
+      includeConsistency: params.includeConsistency,
+      maxHops: params.maxHops,
+    }),
+    hidden_items_for_caller: hiddenCount,
+  };
+}
+
+export function switchLocalActiveVersion(
+  targetVersion: string,
+  adminUid: string
+): {
+  previous_version: string;
+  active_version: string;
+  switched_by: string;
+  switched_at: string;
+} {
+  const ver = safeVersion(targetVersion);
+  if (!ver || ver === 'uninitialized') {
+    const err = new Error('目标版本号不能为空或 uninitialized') as Error & { status?: number };
+    err.status = 400;
+    throw err;
+  }
+  const wsDir = resolveWorkspaceDir();
+  const available = listAvailableVersions(wsDir);
+  if (!available.includes(ver)) {
+    const err = new Error(`本体版本 ${ver} 不存在`) as Error & { status?: number };
+    err.status = 404;
+    throw err;
+  }
+  const previous = getActiveVersion(wsDir);
+  const switchedAt = new Date().toISOString();
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(wsDir, 'active.json'),
+    JSON.stringify(
+      {
+        active_version: ver,
+        previous_version: previous,
+        switched_by: adminUid,
+        switched_at: switchedAt,
+      },
+      null,
+      2
+    ),
+    'utf-8'
+  );
+  return {
+    previous_version: previous,
+    active_version: ver,
+    switched_by: adminUid,
+    switched_at: switchedAt,
+  };
+}
+
+export function buildLocalFromSchema(
+  schemaBundle: RawSchemaBundleInput,
+  user: ServerUserRecord,
+  opts: {
+    mode?: 'dry_run' | 'propose' | 'commit';
+    sourceName?: string;
+    minConfidence?: number;
+  } = {}
+): {
+  mode: 'dry_run' | 'propose' | 'commit';
+  bundle: ConstructedOntologyBundle;
+  staged_proposals: EvoProposal[];
+  committed: ReturnType<typeof commitLocalBundle> | null;
+} {
+  const mode = opts.mode || 'propose';
+  if (mode === 'commit' && user.role !== 'admin') {
+    const err = new Error('仅管理员允许直接 commit 本体构建结果（v0）') as Error & {
+      status?: number;
+    };
+    err.status = 403;
+    throw err;
+  }
+  const wsDir = resolveWorkspaceDir();
+  const { records } = loadRawRecords(wsDir);
+  const bundle = buildOntologyFromSchema(schemaBundle, {
+    existingTerms: records.terms,
+    sourceName: opts.sourceName,
+    minConfidence: opts.minConfidence,
+  });
+
+  const stagedProposals: EvoProposal[] = [];
+  let committed: ReturnType<typeof commitLocalBundle> | null = null;
+  if (mode === 'commit') {
+    committed = commitLocalBundle(
+      {
+        terms: bundle.terms,
+        mappings: bundle.mappings,
+        relations: bundle.relations,
+        constraints: bundle.constraints,
+        evidence: bundle.evidence,
+      },
+      user.delegationUid
+    );
+  } else if (mode === 'propose') {
+    const fams: Exclude<EvoFamily, 'evidence'>[] = [
+      'terms',
+      'mappings',
+      'relations',
+      'constraints',
+    ];
+    for (const fam of fams) {
+      for (const rec of bundle[fam]) {
+        if (stagedProposals.length >= 20) break;
+        if (!String(rec.id || '').trim()) continue;
+        stagedProposals.push(
+          stageLocalProposal(user, {
+            family: fam,
+            operation: 'upsert',
+            record: rec,
+            reason: `Schema 自动构建候选（confidence=${rec.confidence ?? 'n/a'}）`,
+          })
+        );
+      }
+      if (stagedProposals.length >= 20) break;
+    }
+  }
+  return {
+    mode,
+    bundle,
+    staged_proposals: stagedProposals,
+    committed,
+  };
+}
+
+export function proposeLocalFromTrajectories(
+  user: ServerUserRecord,
+  trajectories: QueryTrajectory[],
+  minOccurrences = 2,
+  stage = true
+): {
+  trajectories_analyzed: number;
+  candidates: RuleEvolutionCandidate[];
+  recommended_count: number;
+  staged_proposals: EvoProposal[];
+} {
+  const wsDir = resolveWorkspaceDir();
+  const { records } = loadRawRecords(wsDir);
+  const mined = proposeEvolutionFromTrajectories(trajectories, records, minOccurrences);
+  const stagedProposals: EvoProposal[] = [];
+  if (stage) {
+    for (const cand of mined.candidates) {
+      if (!cand.gate.passed) continue;
+      stagedProposals.push(
+        stageLocalProposal(user, {
+          family: cand.family,
+          operation: cand.operation,
+          record: cand.record,
+          reason: `${cand.reason} [gate_score=${cand.gate.score}]`,
+        })
+      );
+    }
+  }
+  return {
+    ...mined,
+    staged_proposals: stagedProposals,
   };
 }
 

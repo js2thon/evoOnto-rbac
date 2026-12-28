@@ -191,6 +191,35 @@ class PgIntrospectBody(BaseModel):
     commit: bool = False
 
 
+class ReasonBody(BaseModel):
+    query: str = ""
+    source: str = ""
+    target: str = ""
+    facts: list[str] | dict[str, Any] | None = None
+    include_consistency: bool = True
+    max_hops: int = Field(default=4, ge=1, le=6)
+    version: str | None = None
+
+
+class PathsBody(BaseModel):
+    source: str
+    target: str
+    max_hops: int = Field(default=4, ge=1, le=6)
+    version: str | None = None
+
+
+class ConstructBody(BaseModel):
+    schema_bundle: dict[str, Any]
+    mode: str = "propose"
+    min_confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    source_name: str = "schema_introspection"
+
+
+class ProposeFromTrajectoriesBody(BaseModel):
+    min_occurrences: int = Field(default=2, ge=1, le=50)
+    stage: bool = True
+
+
 @app.get("/health")
 def health() -> dict[str, Any]:
     exec_health: dict[str, Any] = {}
@@ -419,15 +448,113 @@ async def api_pg_introspect(request: Request, body: PgIntrospectBody) -> dict[st
     return {"bundle": bundle, "committed": committed}
 
 
+@app.post("/api/evo/consistency")
+async def check_consistency_endpoint(request: Request, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    caller = await _authenticate(request)
+    policy = policy_store.resolve_policy(caller)
+    opts = policy_store.get_options()
+    ver = (body or {}).get("version")
+    return ontology.consistency_check(
+        policy,
+        version=str(ver) if ver else None,
+        hide_denied_columns=opts["hide_denied_columns"],
+        disable_sensitive_samples=opts["disable_sensitive_samples"],
+    )
+
+
+@app.post("/api/evo/paths")
+async def find_paths_endpoint(body: PathsBody, request: Request) -> dict[str, Any]:
+    caller = await _authenticate(request)
+    policy = policy_store.resolve_policy(caller)
+    opts = policy_store.get_options()
+    return ontology.find_paths(
+        body.source,
+        body.target,
+        policy,
+        max_hops=body.max_hops,
+        version=body.version,
+        hide_denied_columns=opts["hide_denied_columns"],
+        disable_sensitive_samples=opts["disable_sensitive_samples"],
+    )
+
+
+@app.post("/api/evo/reason")
+async def reason_endpoint(body: ReasonBody, request: Request) -> dict[str, Any]:
+    caller = await _authenticate(request)
+    policy = policy_store.resolve_policy(caller)
+    opts = policy_store.get_options()
+    res = ontology.reason_over_ontology(
+        body.query,
+        policy,
+        source=body.source,
+        target=body.target,
+        facts=body.facts,
+        include_consistency=body.include_consistency,
+        max_hops=body.max_hops,
+        version=body.version,
+        hide_denied_columns=opts["hide_denied_columns"],
+        disable_sensitive_samples=opts["disable_sensitive_samples"],
+    )
+    ontology.record_sanitized_trajectory(caller, "reason_over_ontology", f"q={body.query[:80]}", question=body.query)
+    return res
+
+
+@app.post("/api/evo/construct")
+async def construct_endpoint(body: ConstructBody, request: Request) -> dict[str, Any]:
+    caller = await _authenticate(request)
+    mode = body.mode if body.mode in ("dry_run", "propose", "commit") else "propose"
+    if mode == "commit":
+        _require_admin(caller)
+    return ontology.build_from_schema(
+        body.schema_bundle,
+        caller=caller,
+        mode=mode,
+        min_confidence=body.min_confidence,
+        source_name=body.source_name,
+    )
+
+
+@app.post("/api/evo/evolution/propose-from-trajectories")
+async def propose_from_trajectories_endpoint(
+    body: ProposeFromTrajectoriesBody, request: Request
+) -> dict[str, Any]:
+    caller = await _authenticate(request)
+    _require_admin(caller)
+    return ontology.propose_evolution_from_trajectories(
+        caller=caller,
+        min_occurrences=body.min_occurrences,
+        stage=body.stage,
+    )
+
+
+@app.post("/api/evo/versions/{version}/activate")
+async def activate_version_endpoint(version: str, request: Request) -> dict[str, Any]:
+    caller = await _authenticate(request)
+    _require_admin(caller)
+    try:
+        switched = ontology.switch_active_version(version, admin_uid=caller.delegation_uid)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    policy_store.record_audit(
+        caller=caller,
+        action="switch_ontology_version",
+        decision="allow",
+        reason_code="VERSION_ROLLBACK",
+        detail=f"{switched['previous_version']} -> {switched['active_version']}",
+    )
+    return switched
+
+
 # --- Streamable JSON-RPC 2.0 HTTP MCP Endpoint ---
 
 MCP_QA_INSTRUCTIONS = "\n".join(
     [
         "你已接入 EvoOntology RBAC 本体语义与受控查询服务。为保证与 Web 管控台口径一致，请严格遵循以下流程：",
         "1. 先调用 browse_semantics 或 resolve_semantics 检索授权术语、物理映射（mappings）、关联关系（relations）与口径/隐私约束（constraints）。",
-        "2. 构造只读 SELECT SQL（禁止 SELECT *），严格遵循返回的所有 constraint 与 relation 连接条件；聚合统计优先下推到 SQL 执行。",
-        "3. 调用 execute_sql 时务必同时传入用户的自然语言原问题（question 参数），以便审计与口径追溯。",
-        "4. 总结答案时，请明确引用返回的 provenance 中的本体版本、策略版本、脱敏字段（masked_columns）与行数，不要编造未返回的数据。",
+        "2. 涉及跨表关联、约束解释或规则推断时，先调用 reason_over_ontology / find_ontology_paths 验证最短 JOIN 路径与适用约束。",
+        "3. 构造只读 SELECT SQL（禁止 SELECT *），严格遵循返回的所有 constraint 与 relation 连接条件；聚合统计优先下推到 SQL 执行。",
+        "4. 调用 execute_sql 时务必同时传入用户的自然语言原问题（question 参数），以便审计与口径追溯。",
+        "5. 总结答案时，请明确引用返回的 provenance 中的本体版本、策略版本、脱敏字段（masked_columns）与行数，不要编造未返回的数据。",
     ]
 )
 
@@ -481,6 +608,38 @@ MCP_TOOLS = [
         "name": "get_my_permissions",
         "description": "Return the signed-in caller's effective table, column, masking, and RLS permissions.",
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "reason_over_ontology",
+        "description": "Permission-aware reasoning over the filtered ontology: triggers constraints with explanations, evaluates if-then rules, finds join paths, and returns provenance.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "source": {"type": "string"},
+                "target": {"type": "string"},
+                "max_hops": {"type": "integer", "minimum": 1, "maximum": 6},
+                "include_consistency": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "check_consistency",
+        "description": "Run structural & logical consistency checks on the caller's authorized ontology view.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "find_ontology_paths",
+        "description": "Find shortest authorized semantic/JOIN paths between two ontology terms and list impacted constraints.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string"},
+                "target": {"type": "string"},
+                "max_hops": {"type": "integer", "minimum": 1, "maximum": 6},
+            },
+            "required": ["source", "target"],
+        },
     },
 ]
 
@@ -584,6 +743,32 @@ async def mcp_endpoint(request: Request) -> dict[str, Any]:
                     "column_access": dict(policy.column_access),
                     "is_admin_bypass": policy.is_admin_bypass,
                 }
+            elif name == "reason_over_ontology":
+                result = ontology.reason_over_ontology(
+                    str(args.get("query") or ""),
+                    policy,
+                    source=str(args.get("source") or ""),
+                    target=str(args.get("target") or ""),
+                    max_hops=int(args.get("max_hops") or 4),
+                    include_consistency=bool(args.get("include_consistency", True)),
+                    hide_denied_columns=opts["hide_denied_columns"],
+                    disable_sensitive_samples=opts["disable_sensitive_samples"],
+                )
+            elif name == "check_consistency":
+                result = ontology.consistency_check(
+                    policy,
+                    hide_denied_columns=opts["hide_denied_columns"],
+                    disable_sensitive_samples=opts["disable_sensitive_samples"],
+                )
+            elif name == "find_ontology_paths":
+                result = ontology.find_paths(
+                    str(args.get("source") or ""),
+                    str(args.get("target") or ""),
+                    policy,
+                    max_hops=int(args.get("max_hops") or 4),
+                    hide_denied_columns=opts["hide_denied_columns"],
+                    disable_sensitive_samples=opts["disable_sensitive_samples"],
+                )
             else:
                 result = {"error": f"Unknown tool: {name}"}
                 is_error = True

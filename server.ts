@@ -35,18 +35,25 @@ import {
 } from './server/store.ts';
 import {
   browseLocalSemantics,
+  buildLocalFromSchema,
+  checkLocalConsistency,
   commitLocalBundle,
   exportRawVersion,
+  findLocalOntologyPaths,
   getLocalManifest,
   getLocalWorkspaceSnapshot,
   getPolicyOntologyMeta,
   listDynamicOntologyTables,
   listLocalProposals,
+  proposeLocalFromTrajectories,
   publishLocalProposal,
+  reasonLocalOntology,
   rejectLocalProposal,
   resolveLocalSemantics,
   stageLocalProposal,
+  switchLocalActiveVersion,
 } from './server/evoWorkspace.ts';
+import type { RawSchemaBundleInput } from './server/constructionEngine.ts';
 import {
   introspectPostgresSchema,
   isPgEnvConfigured,
@@ -80,6 +87,7 @@ import {
   computeTrajectoryStats,
   importExternalTrajectories,
   listEvolutionRuns,
+  loadTrajectories,
   recordQueryTrajectory,
   runOfflineEvolutionLoop,
   syncTrajectoriesFromAuditLogs,
@@ -2103,6 +2111,143 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.post('/api/evo/consistency', requireAuth, requireTokenScope('semantics:read'), (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
+    try {
+      const body = (req.body || {}) as { version?: string };
+      res.json(
+        checkLocalConsistency(
+          req.caller!.user,
+          getEvoOptions(),
+          typeof body.version === 'string' && body.version.trim()
+            ? body.version.trim()
+            : undefined
+        )
+      );
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/evo/paths', requireAuth, requireTokenScope('semantics:read'), (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
+    try {
+      const body = (req.body || {}) as {
+        source?: string;
+        target?: string;
+        max_hops?: number;
+        maxHops?: number;
+        version?: string;
+      };
+      const source = String(body.source || '').trim();
+      const target = String(body.target || '').trim();
+      if (!source || !target) {
+        res.status(400).json({ error: 'source 与 target 参数不能为空' });
+        return;
+      }
+      const maxHops = Number(body.maxHops ?? body.max_hops ?? 4);
+      res.json(
+        findLocalOntologyPaths(
+          source,
+          target,
+          req.caller!.user,
+          getEvoOptions(),
+          maxHops,
+          typeof body.version === 'string' && body.version.trim()
+            ? body.version.trim()
+            : undefined
+        )
+      );
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/evo/reason', requireAuth, requireTokenScope('semantics:read'), (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
+    try {
+      const body = (req.body || {}) as {
+        query?: string;
+        source?: string;
+        target?: string;
+        facts?: string[] | Record<string, unknown>;
+        includeConsistency?: boolean;
+        include_consistency?: boolean;
+        maxHops?: number;
+        max_hops?: number;
+        version?: string;
+      };
+      res.json(
+        reasonLocalOntology(String(body.query || ''), req.caller!.user, getEvoOptions(), {
+          source: typeof body.source === 'string' && body.source.trim() ? body.source.trim() : undefined,
+          target: typeof body.target === 'string' && body.target.trim() ? body.target.trim() : undefined,
+          facts:
+            Array.isArray(body.facts) || (body.facts && typeof body.facts === 'object')
+              ? body.facts
+              : undefined,
+          includeConsistency:
+            body.includeConsistency !== undefined
+              ? body.includeConsistency
+              : body.include_consistency !== false,
+          maxHops: Number(body.maxHops ?? body.max_hops ?? 4),
+          version:
+            typeof body.version === 'string' && body.version.trim()
+              ? body.version.trim()
+              : undefined,
+        })
+      );
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/evo/construct', requireAuth, (req, res) => {
+    const body = (req.body || {}) as {
+      schema_bundle?: RawSchemaBundleInput;
+      mode?: 'dry_run' | 'propose' | 'commit';
+      source_name?: string;
+      min_confidence?: number;
+    };
+    const mode = body.mode === 'commit' || body.mode === 'dry_run' ? body.mode : 'propose';
+    if (mode === 'commit' && (req.caller!.user.role !== 'admin' || req.caller!.isApiToken)) {
+      res.status(403).json({ error: '仅管理员登录会话允许直接 commit 本体构建结果（v0）。' });
+      return;
+    }
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
+    if (!body.schema_bundle || typeof body.schema_bundle !== 'object') {
+      res.status(400).json({ error: 'schema_bundle 参数不能为空' });
+      return;
+    }
+    try {
+      res.json(
+        buildLocalFromSchema(body.schema_bundle, req.caller!.user, {
+          mode,
+          sourceName:
+            typeof body.source_name === 'string' && body.source_name.trim()
+              ? body.source_name.trim()
+              : undefined,
+          minConfidence:
+            body.min_confidence !== undefined ? Number(body.min_confidence) : undefined,
+        })
+      );
+    } catch (err) {
+      const status = (err as Error & { status?: number }).status || 400;
+      res.status(status).json({ error: (err as Error).message });
+    }
+  });
+
   app.get('/api/evo/metrics', requireAuth, requireTokenScope('metrics:read'), (req, res) => {
     try {
       res.json(listAuthorizedMetrics(req.caller!.user, getEvoOptions()));
@@ -2271,6 +2416,82 @@ async function startServer(): Promise<void> {
       res.status(status).json({ error: (err as Error).message || '离线自进化执行失败。' });
     }
   });
+
+  app.post(
+    '/api/evo/evolution/propose-from-trajectories',
+    requireAuth,
+    requireRole('admin'),
+    (req, res) => {
+      if (EVO_GATEWAY_URL) {
+        void forwardToEvo(req, res, req.originalUrl);
+        return;
+      }
+      try {
+        const body = (req.body || {}) as {
+          minOccurrences?: number;
+          min_occurrences?: number;
+          stage?: boolean;
+        };
+        const minOcc = Number(body.minOccurrences ?? body.min_occurrences ?? 2);
+        const result = proposeLocalFromTrajectories(
+          req.caller!.user,
+          loadTrajectories(),
+          minOcc,
+          body.stage !== false
+        );
+        res.json(result);
+      } catch (err) {
+        const status = (err as Error & { status?: number }).status || 400;
+        res.status(status).json({ error: (err as Error).message || '轨迹规则挖掘失败。' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/evo/versions/:version/activate',
+    requireAuth,
+    requireRole('admin'),
+    (req, res) => {
+      if (EVO_GATEWAY_URL) {
+        void forwardToEvo(req, res, req.originalUrl);
+        return;
+      }
+      try {
+        const result = switchLocalActiveVersion(
+          req.params.version,
+          req.caller!.user.delegationUid
+        );
+        try {
+          const state = loadState();
+          const auditEntry: AuditLogEntry = {
+            id: `aud_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+            userName: req.caller!.user.name,
+            delegationUid: req.caller!.user.delegationUid,
+            role: req.caller!.user.role,
+            authMethod: req.caller!.authMethod,
+            targetTables: [],
+            question: `切换/回滚本体版本：${result.previous_version} → ${result.active_version}`,
+            sql: '',
+            delegationEnabled: state.simulatorOptions.enableJdbcDelegation,
+            decision: 'allow',
+            httpStatus: 200,
+            returnedRows: 0,
+            summary: `VERSION_ROLLBACK ${result.previous_version} -> ${result.active_version}`,
+            isBaseline: false,
+          };
+          state.auditLogs = [auditEntry, ...state.auditLogs].slice(0, 200);
+          saveState(state);
+        } catch {
+          // keep version switch result if audit append fails
+        }
+        res.json(result);
+      } catch (err) {
+        const status = (err as Error & { status?: number }).status || 400;
+        res.status(status).json({ error: (err as Error).message || '切换本体版本失败。' });
+      }
+    }
+  );
 
   app.get('/api/evo/introspect/postgres/status', requireAuth, requireRole('admin'), (_req, res) => {
     res.json({

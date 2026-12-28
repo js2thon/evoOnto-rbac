@@ -509,7 +509,163 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  checkConsistency: (version?: string) =>
+    requestJson<EvoConsistencyReport>('/api/evo/consistency', {
+      method: 'POST',
+      body: JSON.stringify({ version }),
+    }),
+  findOntologyPaths: (payload: {
+    source: string;
+    target: string;
+    maxHops?: number;
+    version?: string;
+  }) =>
+    requestJson<EvoPathResult>('/api/evo/paths', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  reasonOverOntology: (payload: {
+    query: string;
+    source?: string;
+    target?: string;
+    facts?: string[] | Record<string, unknown>;
+    maxHops?: number;
+    includeConsistency?: boolean;
+    version?: string;
+  }) =>
+    requestJson<EvoReasoningResult>('/api/evo/reason', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  constructFromSchema: (payload: {
+    schema_bundle: Record<string, unknown>;
+    mode: 'dry_run' | 'propose' | 'commit';
+    min_confidence?: number;
+    source_name?: string;
+  }) =>
+    requestJson<Record<string, unknown>>('/api/evo/construct', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  proposeEvolutionFromTrajectories: (payload?: {
+    minOccurrences?: number;
+    stage?: boolean;
+  }) =>
+    requestJson<EvoTrajectoryRuleMiningResponse>(
+      '/api/evo/evolution/propose-from-trajectories',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    ),
+  activateOntologyVersion: (version: string) =>
+    requestJson<{
+      previous_version: string;
+      active_version: string;
+      switched_by: string;
+      switched_at: string;
+    }>(`/api/evo/versions/${encodeURIComponent(version)}/activate`, {
+      method: 'POST',
+    }),
 };
+
+export interface EvoConsistencyIssue {
+  code: string;
+  severity: 'error' | 'warning' | 'info';
+  target?: string;
+  message: string;
+}
+
+export interface EvoConsistencyReport {
+  version?: string;
+  consistent: boolean;
+  summary: {
+    terms: number;
+    mappings: number;
+    relations: number;
+    constraints: number;
+    errors: number;
+    warnings: number;
+    info: number;
+  };
+  issues: EvoConsistencyIssue[];
+  hidden_items_for_caller?: number;
+}
+
+export interface EvoPathResult {
+  version?: string;
+  source: string;
+  target: string;
+  join_path_found: boolean;
+  message?: string;
+  paths: {
+    hops: number;
+    nodes: { id: string; name: string; tables: string[] }[];
+    edges: {
+      id: string;
+      relation_type: string;
+      direction: 'outbound' | 'inbound';
+      connection_condition?: string;
+      description?: string;
+    }[];
+    join_conditions: string[];
+    impacted_constraints: Record<string, unknown>[];
+  }[];
+  hidden_items_for_caller?: number;
+}
+
+export interface EvoReasoningResult {
+  query: string;
+  matched_terms: EvoTerm[];
+  triggered_constraints: {
+    id: string;
+    constraint_type?: string;
+    severity: string;
+    target: string | null;
+    scope?: string;
+    description?: string;
+    reasons: string[];
+  }[];
+  rule_inferences: {
+    rule_id: string;
+    conditions: string[];
+    conclusions: string[];
+    explanation: string;
+  }[];
+  paths: EvoPathResult | null;
+  consistency: EvoConsistencyReport | null;
+  provenance: {
+    ontology_version: string;
+    used_terms: string[];
+    used_relations: string[];
+    used_constraints: string[];
+    permission_filtered: boolean;
+  };
+  hidden_items_for_caller?: number;
+}
+
+export interface EvoTrajectoryRuleCandidate {
+  family: 'terms' | 'mappings' | 'relations' | 'constraints';
+  operation: 'upsert' | 'delete';
+  record: Record<string, unknown>;
+  confidence: number;
+  reason: string;
+  gate: {
+    passed: boolean;
+    score: number;
+    new_errors: number;
+    new_warnings: number;
+    blockers: string[];
+    warnings: string[];
+  };
+}
+
+export interface EvoTrajectoryRuleMiningResponse {
+  trajectories_analyzed: number;
+  candidates: EvoTrajectoryRuleCandidate[];
+  recommended_count: number;
+  staged_proposals: EvoProposal[];
+}
 
 export interface QueryTrajectory {
   id: string;
