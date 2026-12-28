@@ -1992,6 +1992,34 @@ async function startServer(): Promise<void> {
           // Refresh LRU order
           aiAskCache.delete(cacheKey);
           aiAskCache.set(cacheKey, cachedEntry);
+          const cachedPayload = cachedEntry.payload as {
+            sql?: string;
+            executionMode?: string;
+            decision?: 'allow' | 'filtered' | 'deny';
+            httpStatus?: 200 | 403;
+            rows?: unknown[];
+          };
+          state.auditLogs = [
+            {
+              id: `aud_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+              timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+              userName: caller.name,
+              delegationUid: caller.delegationUid,
+              role: caller.role,
+              authMethod: req.caller!.authMethod,
+              targetTables: [],
+              question,
+              sql: String(cachedPayload.sql || ''),
+              delegationEnabled: state.simulatorOptions.enableJdbcDelegation,
+              decision: cachedPayload.decision || 'allow',
+              httpStatus: cachedPayload.httpStatus || 200,
+              returnedRows: Array.isArray(cachedPayload.rows) ? cachedPayload.rows.length : 0,
+              summary: `AI 智能问答 (${cachedPayload.executionMode || 'cache'} · 缓存命中) · 返回 ${Array.isArray(cachedPayload.rows) ? cachedPayload.rows.length : 0} 行`,
+              isBaseline: false,
+            },
+            ...state.auditLogs,
+          ].slice(0, 200);
+          saveState(state);
           res.json({ ...cachedEntry.payload, cached: true });
           return;
         }
@@ -2012,6 +2040,29 @@ async function startServer(): Promise<void> {
       });
 
       if (plan.needs_clarification || !plan.sql.trim()) {
+        const clarSummary =
+          plan.clarification_question || plan.reasoning || '授权本体不足以生成 SQL';
+        state.auditLogs = [
+          {
+            id: `aud_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+            userName: caller.name,
+            delegationUid: caller.delegationUid,
+            role: caller.role,
+            authMethod: req.caller!.authMethod,
+            targetTables: [],
+            question,
+            sql: '',
+            delegationEnabled: state.simulatorOptions.enableJdbcDelegation,
+            decision: 'filtered' as const,
+            httpStatus: 200 as const,
+            returnedRows: 0,
+            summary: `AI 智能问答 (clarification) · ${clarSummary}`,
+            isBaseline: false,
+          },
+          ...state.auditLogs,
+        ].slice(0, 200);
+        saveState(state);
         recordQueryTrajectory({
           origin: 'ai_ask',
           role: caller.role,
@@ -2022,10 +2073,12 @@ async function startServer(): Promise<void> {
           decision: 'clarification',
           httpStatus: 200,
           returnedRows: 0,
-          summary: plan.clarification_question || plan.reasoning || '授权本体不足以生成 SQL',
+          summary: clarSummary,
         });
         const clarificationPayload = {
-          answer: plan.clarification_question || '当前授权本体范围不足以回答该问题，请补充信息或联系管理员授权。',
+          answer:
+            plan.clarification_question ||
+            '当前授权本体范围不足以回答该问题，请补充信息或联系管理员授权。',
           sql: '',
           executionMode: 'clarification',
           usedTerms: plan.used_terms || [],
@@ -2034,6 +2087,8 @@ async function startServer(): Promise<void> {
           rows: [],
           maskedColumns: [],
           appliedFilters: [],
+          decision: 'filtered' as const,
+          httpStatus: 200 as const,
           ontologyVersion: snap.version,
           hiddenItemsForCaller: snap.hidden_items_for_caller,
         };
@@ -2052,6 +2107,7 @@ async function startServer(): Promise<void> {
       let rows: Record<string, unknown>[] = [];
       let maskedColumns: string[] = [];
       let appliedFilters: string[] = [];
+      let targetTables: string[] = [];
       let executionMode: 'postgres_live' | 'local_policy_engine' | 'sql_only' = 'sql_only';
       let executedSql = sql;
       let decision: 'allow' | 'filtered' | 'deny' = 'allow';
@@ -2066,6 +2122,7 @@ async function startServer(): Promise<void> {
           });
           executionMode = 'postgres_live';
           executedSql = pgRes.executed_sql;
+          targetTables = pgRes.referenced_tables;
           columns = pgRes.columns;
           rows = pgRes.rows;
           maskedColumns = pgRes.masked_columns;
@@ -2118,6 +2175,7 @@ async function startServer(): Promise<void> {
         });
         executionMode = 'local_policy_engine';
         executedSql = trace.effectiveSql;
+        targetTables = trace.referencedTables;
         columns = trace.resultColumns;
         rows = trace.resultRows;
         maskedColumns = trace.maskedColumns;
@@ -2190,23 +2248,26 @@ async function startServer(): Promise<void> {
               appliedFilters,
             });
 
-      state.auditLogs.unshift({
-        id: `aud_${Date.now().toString(36)}`,
-        timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
-        userName: caller.name,
-        delegationUid: caller.delegationUid,
-        role: caller.role,
-        authMethod: req.caller!.authMethod,
-        targetTables: [],
-        question,
-        sql: executedSql,
-        delegationEnabled: state.simulatorOptions.enableJdbcDelegation,
-        decision,
-        httpStatus,
-        returnedRows: rows.length,
-        summary: `AI 智能问答 (${executionMode}) · 返回 ${rows.length} 行`,
-        isBaseline: false,
-      });
+      state.auditLogs = [
+        {
+          id: `aud_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+          userName: caller.name,
+          delegationUid: caller.delegationUid,
+          role: caller.role,
+          authMethod: req.caller!.authMethod,
+          targetTables,
+          question,
+          sql: executedSql,
+          delegationEnabled: state.simulatorOptions.enableJdbcDelegation,
+          decision,
+          httpStatus,
+          returnedRows: rows.length,
+          summary: `AI 智能问答 (${executionMode}) · 返回 ${rows.length} 行`,
+          isBaseline: false,
+        },
+        ...state.auditLogs,
+      ].slice(0, 200);
       saveState(state);
 
       recordQueryTrajectory({
@@ -2243,7 +2304,29 @@ async function startServer(): Promise<void> {
       res.json(responsePayload);
     } catch (err) {
       const status = (err as Error & { status?: number }).status || 500;
-      res.status(status).json({ error: (err as Error).message || '智能问答执行失败。' });
+      const errMsg = (err as Error).message || '智能问答执行失败。';
+      state.auditLogs = [
+        {
+          id: `aud_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+          userName: caller.name,
+          delegationUid: caller.delegationUid,
+          role: caller.role,
+          authMethod: req.caller!.authMethod,
+          targetTables: [],
+          question,
+          sql: '',
+          delegationEnabled: state.simulatorOptions.enableJdbcDelegation,
+          decision: (status === 403 ? 'deny' : 'filtered') as AuditLogEntry['decision'],
+          httpStatus: (status === 403 ? 403 : 200) as AuditLogEntry['httpStatus'],
+          returnedRows: 0,
+          summary: `AI 智能问答异常 (${status}) · ${errMsg}`,
+          isBaseline: false,
+        },
+        ...state.auditLogs,
+      ].slice(0, 200);
+      saveState(state);
+      res.status(status).json({ error: errMsg });
     }
   });
 

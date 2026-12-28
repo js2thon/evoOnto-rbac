@@ -6,16 +6,18 @@ import {
   CheckCircle2,
   AlertTriangle,
   XCircle,
+  RefreshCw,
 } from 'lucide-react';
 import { AuditLogEntry, DecisionStatus } from '../types/governance';
 import { AUTH_METHOD_LABELS, ROLE_LABELS } from '../data/seed';
 
 interface AuditViewProps {
   logs: AuditLogEntry[];
+  onRefresh?: () => void;
   onClearLogs: () => void;
 }
 
-export function AuditView({ logs, onClearLogs }: AuditViewProps) {
+export function AuditView({ logs, onRefresh, onClearLogs }: AuditViewProps) {
   const [search, setSearch] = useState('');
   const [decisionFilter, setDecisionFilter] = useState<'all' | DecisionStatus>('all');
   const [selectedLogId, setSelectedLogId] = useState<string | null>(logs[0]?.id ?? null);
@@ -100,6 +102,16 @@ export function AuditView({ logs, onClearLogs }: AuditViewProps) {
         </div>
 
         <div className="flex items-center gap-2.5 shrink-0">
+          {onRefresh && (
+            <button
+              type="button"
+              onClick={onRefresh}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <RefreshCw className="w-4 h-4" />
+              刷新
+            </button>
+          )}
           <button
             type="button"
             disabled={filteredLogs.length === 0}

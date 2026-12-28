@@ -83,7 +83,6 @@ export function AskView({ onAuditUpdated, onNavigateOntology, onNavigateLlm }: A
         prev.map((t) => (t.id === turnId ? { ...t, response: res } : t))
       );
       setExpandedMap((prev) => ({ ...prev, [turnId]: true }));
-      onAuditUpdated();
     } catch (err) {
       setTurns((prev) =>
         prev.map((t) =>
@@ -93,6 +92,7 @@ export function AskView({ onAuditUpdated, onNavigateOntology, onNavigateLlm }: A
         )
       );
     } finally {
+      onAuditUpdated();
       setAsking(false);
     }
   };

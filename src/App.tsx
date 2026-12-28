@@ -279,9 +279,19 @@ export default function App() {
     }
   };
 
+  const refreshAuditLogs = useCallback(() => {
+    api
+      .listAudit()
+      .then((r) => setAuditLogs(r.logs))
+      .catch(() => {});
+  }, []);
+
   const handleNavigate = (view: NavView) => {
     setActiveView(view);
     setMobileMenuOpen(false);
+    if (view === 'audit') {
+      refreshAuditLogs();
+    }
   };
 
   if (bootError && !authStatus) {
@@ -572,7 +582,11 @@ export default function App() {
           )}
 
           {activeView === 'audit' && (
-            <AuditView logs={auditLogs} onClearLogs={handleClearLogs} />
+            <AuditView
+              logs={auditLogs}
+              onRefresh={refreshAuditLogs}
+              onClearLogs={handleClearLogs}
+            />
           )}
         </main>
       </div>
