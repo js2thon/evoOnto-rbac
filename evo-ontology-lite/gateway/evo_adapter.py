@@ -903,10 +903,24 @@ class GuardedEvoOntology:
             pfile.write_text(json.dumps(proposal, ensure_ascii=False, indent=2), encoding="utf-8")
             return proposal
 
-    def commit_bundle(self, bundle: dict[str, list[dict[str, Any]]], *, admin_uid: str) -> dict[str, Any]:
-        """Admin-only gate: atomically merge an introspected ontology bundle into vN+1."""
+    def diff_versions(self, base_version: str, target_version: str) -> dict[str, Any]:
+        from .ontology_diff import diff_ontology_versions
+
+        b_ver, b_rec = self.load_records(base_version)
+        t_ver, t_rec = self.load_records(target_version)
+        return diff_ontology_versions(b_ver, b_rec, t_ver, t_rec)
+
+    def commit_bundle(
+        self,
+        bundle: dict[str, list[dict[str, Any]]],
+        *,
+        admin_uid: str,
+        skip_validation: bool = False,
+    ) -> dict[str, Any]:
+        """Admin-only gate: atomically validate and merge an ontology bundle into vN+1."""
         with self._lock:
             cur_ver, records = self.load_records()
+            before_errors = run_consistency_check(records)["summary"]["errors"]
             merged_counts: dict[str, int] = {}
             for fname in VERSION_FILES:
                 fam = fname[:-5]
@@ -921,6 +935,15 @@ class GuardedEvoOntology:
                     count += 1
                 records[fam] = list(by_id.values())
                 merged_counts[fam] = count
+
+            if not skip_validation:
+                after_rep = run_consistency_check(records)
+                new_errors = after_rep["summary"]["errors"] - before_errors
+                if new_errors > 0:
+                    msgs = "；".join(
+                        i["message"] for i in after_rep["issues"] if i["severity"] == "error"
+                    )[:300]
+                    raise ValueError(f"统一写入门禁拦截：引入 {new_errors} 个新的一致性错误（{msgs}）")
 
             next_ver = _bump_version(cur_ver)
             next_dir = self.workspace / "versions" / next_ver

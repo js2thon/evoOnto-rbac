@@ -277,6 +277,73 @@ class TestOntologyEngines(unittest.TestCase):
             self.assertEqual(sw["active_version"], "v1")
             self.assertEqual(adapter.active_version(), "v1")
 
+            # Version diff parity
+            diff = adapter.diff_versions("v1", "v2")
+            self.assertEqual(diff["summary"]["added"], 1)
+            self.assertEqual(diff["consistencyDelta"]["errorDelta"], 0)
+
+            # commit_bundle validation gate must block dangling relations
+            with self.assertRaises(ValueError):
+                adapter.commit_bundle(
+                    {
+                        "terms": [],
+                        "mappings": [],
+                        "relations": [
+                            {
+                                "id": "r_bad_commit",
+                                "source": "t_customer",
+                                "target": "t_ghost_entity",
+                                "relation_type": "broken",
+                            }
+                        ],
+                        "constraints": [],
+                        "evidence": [],
+                    },
+                    admin_uid="admin",
+                )
+
+    def test_golden_fixture_and_hybrid_similarity(self):
+        import json
+        from gateway.construction_engine import _similarity
+
+        golden_path = ROOT.parent / "tests" / "fixtures" / "ontology_golden.json"
+        golden = json.loads(golden_path.read_text(encoding="utf-8"))
+        rep = check_consistency(golden["records"])
+        self.assertEqual(rep["consistent"], golden["expectations"]["consistent"])
+        self.assertEqual(rep["summary"]["errors"], golden["expectations"]["errors"])
+
+        paths = find_paths(
+            golden["records"],
+            golden["expectations"]["path_source"],
+            golden["expectations"]["path_target"],
+            max_hops=3,
+        )
+        self.assertTrue(paths["join_path_found"])
+        self.assertGreaterEqual(len(paths["paths"]), golden["expectations"]["min_paths"])
+        self.assertEqual(
+            paths["paths"][0]["edges"][0]["id"],
+            golden["expectations"]["default_first_edge_id"],
+        )
+        self.assertTrue(paths["paths"][0]["edges"][0].get("is_default"))
+        self.assertEqual(paths["paths"][0]["edges"][0].get("cardinality"), "1:N")
+        self.assertIsNone(paths.get("ambiguity_warning"))
+
+        import copy
+        amb = copy.deepcopy(golden["records"])
+        for rel in amb["relations"]:
+            rel["is_default"] = False
+        amb_paths = find_paths(
+            amb,
+            golden["expectations"]["path_source"],
+            golden["expectations"]["path_target"],
+            max_hops=3,
+        )
+        self.assertTrue(bool(amb_paths.get("ambiguity_warning")))
+
+        self.assertGreaterEqual(_similarity("GMV", "销售额"), 0.5)
+        self.assertGreaterEqual(_similarity("客户", "customer"), 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()
+

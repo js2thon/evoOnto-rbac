@@ -30,6 +30,20 @@ import {
   type RuleEvolutionCandidate,
 } from './evolutionRules.ts';
 import type { QueryTrajectory } from './evolutionEngine.ts';
+import { diffOntologyVersions, type OntologyVersionDiff } from './ontologyDiff.ts';
+import {
+  analyzeOntologyImpact,
+  type ImpactFamily,
+  type OntologyImpactReport,
+} from './ontologyImpact.ts';
+import {
+  addGoldenEvalCase,
+  deleteGoldenEvalCase,
+  loadGoldenEvalCases,
+  runEvalRegression,
+  type EvalRegressionReport,
+  type GoldenEvalCase,
+} from './evalSuite.ts';
 
 export type EvoFamily = 'terms' | 'mappings' | 'relations' | 'constraints' | 'evidence';
 
@@ -830,7 +844,8 @@ export function commitLocalBundle(
     constraints: Record<string, unknown>[];
     evidence: Record<string, unknown>[];
   },
-  adminUid: string
+  adminUid: string,
+  opts?: { skipValidation?: boolean }
 ): {
   base_version: string;
   published_version: string;
@@ -839,6 +854,7 @@ export function commitLocalBundle(
 } {
   const wsDir = resolveWorkspaceDir();
   const { version: curVer, records } = loadRawRecords(wsDir);
+  const beforeSummary = checkConsistency(records).summary;
   const families: EvoFamily[] = ['terms', 'mappings', 'relations', 'constraints', 'evidence'];
   const mergedCounts: Record<EvoFamily, number> = {
     terms: 0,
@@ -864,6 +880,23 @@ export function commitLocalBundle(
     records[fam] = Array.from(byId.values());
   }
 
+  if (!opts?.skipValidation) {
+    const afterReport = checkConsistency(records);
+    const newErrors = afterReport.summary.errors - beforeSummary.errors;
+    if (newErrors > 0) {
+      const errMsgs = afterReport.issues
+        .filter((i) => i.severity === 'error')
+        .slice(0, 5)
+        .map((i) => i.message)
+        .join('；');
+      const err = new Error(
+        `统一写入门禁拦截：批量提交将引入 ${newErrors} 个新的一致性错误（${errMsgs}）`
+      ) as Error & { status?: number };
+      err.status = 400;
+      throw err;
+    }
+  }
+
   const nextVer = bumpVersion(curVer);
   const nextDir = path.join(wsDir, 'versions', nextVer);
   fs.mkdirSync(nextDir, { recursive: true });
@@ -886,6 +919,95 @@ export function commitLocalBundle(
     published_by: adminUid,
     merged_counts: mergedCounts,
   };
+}
+
+export function diffLocalVersions(
+  baseVersion: string,
+  targetVersion: string,
+  user: ServerUserRecord,
+  options: { hideDeniedColumns: boolean; disableSensitiveSamples: boolean }
+): OntologyVersionDiff {
+  const wsDir = resolveWorkspaceDir();
+  const baseLoaded = loadRawRecords(wsDir, baseVersion);
+  const targetLoaded = loadRawRecords(wsDir, targetVersion);
+  const baseView =
+    user.role === 'admin'
+      ? baseLoaded.records
+      : filterRecordsForUser(baseLoaded.records, user, options).filtered;
+  const targetView =
+    user.role === 'admin'
+      ? targetLoaded.records
+      : filterRecordsForUser(targetLoaded.records, user, options).filtered;
+  return diffOntologyVersions(
+    baseLoaded.version,
+    baseView,
+    targetLoaded.version,
+    targetView
+  );
+}
+
+export function analyzeLocalImpact(
+  family: ImpactFamily,
+  id: string,
+  user: ServerUserRecord,
+  options: { hideDeniedColumns: boolean; disableSensitiveSamples: boolean },
+  version?: string
+): OntologyImpactReport {
+  const wsDir = resolveWorkspaceDir();
+  const loaded = loadRawRecords(wsDir, version);
+  const view =
+    user.role === 'admin'
+      ? loaded.records
+      : filterRecordsForUser(loaded.records, user, options).filtered;
+  const users = user.role === 'admin' ? loadState().users : [];
+  return analyzeOntologyImpact(view, family, id, users);
+}
+
+export function listLocalEvalCases(): GoldenEvalCase[] {
+  return loadGoldenEvalCases(resolveWorkspaceDir());
+}
+
+export function createLocalEvalCase(input: {
+  question: string;
+  expectedTerms: string[];
+  expectedConstraints?: string[];
+  pathSource?: string;
+  pathTarget?: string;
+}): GoldenEvalCase {
+  return addGoldenEvalCase(resolveWorkspaceDir(), input);
+}
+
+export function removeLocalEvalCase(id: string): boolean {
+  return deleteGoldenEvalCase(resolveWorkspaceDir(), id);
+}
+
+export function runLocalEvalRegression(
+  user: ServerUserRecord,
+  options: { hideDeniedColumns: boolean; disableSensitiveSamples: boolean },
+  targetVersion?: string,
+  baseVersion?: string
+): EvalRegressionReport {
+  const wsDir = resolveWorkspaceDir();
+  const targetLoaded = loadRawRecords(wsDir, targetVersion);
+  const targetView =
+    user.role === 'admin'
+      ? targetLoaded.records
+      : filterRecordsForUser(targetLoaded.records, user, options).filtered;
+  if (!baseVersion) {
+    return runEvalRegression(wsDir, targetLoaded.version, targetView);
+  }
+  const baseLoaded = loadRawRecords(wsDir, baseVersion);
+  const baseView =
+    user.role === 'admin'
+      ? baseLoaded.records
+      : filterRecordsForUser(baseLoaded.records, user, options).filtered;
+  return runEvalRegression(
+    wsDir,
+    targetLoaded.version,
+    targetView,
+    baseLoaded.version,
+    baseView
+  );
 }
 
 export function exportRawVersion(requestedVersion?: string): {

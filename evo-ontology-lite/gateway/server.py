@@ -545,6 +545,21 @@ async def activate_version_endpoint(version: str, request: Request) -> dict[str,
     return switched
 
 
+@app.get("/api/evo/versions/diff")
+async def diff_versions_endpoint(
+    base: str,
+    target: str,
+    request: Request,
+) -> dict[str, Any]:
+    await _authenticate(request)
+    if not base.strip() or not target.strip():
+        raise HTTPException(status_code=400, detail="base and target versions are required")
+    try:
+        return ontology.diff_versions(base.strip(), target.strip())
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 # --- Streamable JSON-RPC 2.0 HTTP MCP Endpoint ---
 
 MCP_QA_INSTRUCTIONS = "\n".join(

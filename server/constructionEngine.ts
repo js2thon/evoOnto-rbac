@@ -1,3 +1,5 @@
+import { hybridSimilarity } from './ontologyRag.ts';
+
 export interface RawSchemaColumn {
   name: string;
   type?: string;
@@ -110,14 +112,7 @@ function slug(value: string): string {
 }
 
 function similarity(a: string, b: string): number {
-  const sa = new Set((a.toLowerCase().replace(/_/g, ' ').match(/[a-z0-9\u4e00-\u9fff]{2,}/g) || []));
-  const sb = new Set((b.toLowerCase().replace(/_/g, ' ').match(/[a-z0-9\u4e00-\u9fff]{2,}/g) || []));
-  if (sa.size === 0 || sb.size === 0) return 0;
-  let inter = 0;
-  for (const x of sa) {
-    if (sb.has(x)) inter++;
-  }
-  return inter / (sa.size + sb.size - inter);
+  return hybridSimilarity(a, b);
 }
 
 export function buildOntologyFromSchema(

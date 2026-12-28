@@ -26,12 +26,67 @@ def _slug(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", str(value or "").lower()).strip("_") or "item"
 
 
+_SYNONYM_GROUPS = (
+    ("gmv", "成交额", "成交总额", "销售额", "销售总额", "营收", "revenue", "gross_sales"),
+    ("客户", "用户", "会员", "买家", "顾客", "customer", "client", "user", "member", "buyer"),
+    ("订单", "交易", "单据", "order", "orders", "transaction", "txn"),
+    ("手机号", "手机", "电话", "联系电话", "mobile", "phone", "tel", "cellphone"),
+    ("身份证", "证件号", "id_card", "idcard", "national_id", "ssn"),
+    ("邮箱", "电子邮件", "email", "mail"),
+    ("薪资", "工资", "薪酬", "salary", "payroll", "wage"),
+    ("毛利", "毛利润", "gross_profit"),
+    ("毛利率", "gross_margin", "margin_rate"),
+    ("复购率", "回购率", "repurchase_rate", "repeat_rate", "retention"),
+    ("金额", "总额", "费用", "价格", "amount", "amt", "price", "cost", "fee", "total"),
+    ("地区", "大区", "区域", "省份", "城市", "region", "area", "province", "city"),
+)
+_SYN_MAP: dict[str, set[str]] = {}
+for _grp in _SYNONYM_GROUPS:
+    _s = {w.lower() for w in _grp}
+    for _w in _s:
+        _SYN_MAP[_w] = _s
+
+
+def _ngram_vec(text: str) -> dict[str, float]:
+    clean = re.sub(r"[\s_\-./]+", "", str(text or "").lower())
+    vec: dict[str, float] = {}
+    if not clean:
+        return vec
+    if len(clean) == 1:
+        return {clean: 1.0}
+    for i in range(len(clean) - 1):
+        bg = clean[i : i + 2]
+        vec[bg] = vec.get(bg, 0.0) + 1.0
+        if i < len(clean) - 2:
+            tg = clean[i : i + 3]
+            vec[tg] = vec.get(tg, 0.0) + 0.6
+    return vec
+
+
 def _similarity(a: str, b: str) -> float:
-    sa = set(re.findall(r"[a-z0-9\u4e00-\u9fff]{2,}", a.lower().replace("_", " ")))
-    sb = set(re.findall(r"[a-z0-9\u4e00-\u9fff]{2,}", b.lower().replace("_", " ")))
-    if not sa or not sb:
+    al = str(a or "").strip().lower()
+    bl = str(b or "").strip().lower()
+    if not al or not bl:
         return 0.0
-    return len(sa & sb) / len(sa | sb)
+    if al == bl:
+        return 1.0
+    va, vb = _ngram_vec(al), _ngram_vec(bl)
+    dot = sum(v * vb.get(k, 0.0) for k, v in va.items())
+    na = sum(v * v for v in va.values()) ** 0.5
+    nb = sum(v * v for v in vb.values()) ** 0.5
+    vec_sim = dot / (na * nb) if na and nb else 0.0
+
+    ta = set(re.findall(r"[a-z0-9\u4e00-\u9fff]{2,}", al.replace("_", " ")))
+    tb = set(re.findall(r"[a-z0-9\u4e00-\u9fff]{2,}", bl.replace("_", " ")))
+    exp_a = set(ta)
+    for tok in ta:
+        if tok in _SYN_MAP:
+            exp_a.update(_SYN_MAP[tok])
+    syn_exact = any(tok in _SYN_MAP and tok in exp_a for tok in tb)
+    overlap = len(exp_a & tb) / max(1.0, (len(tb) * max(1, len(ta))) ** 0.5) if tb else 0.0
+    substr_bonus = 0.25 if (al in bl or bl in al) else 0.0
+    syn_bonus = 0.6 if syn_exact else 0.0
+    return min(1.0, max(vec_sim * 0.65 + overlap * 0.35, vec_sim * 0.5 + syn_bonus) + substr_bonus * 0.5)
 
 
 def build_ontology_from_schema(

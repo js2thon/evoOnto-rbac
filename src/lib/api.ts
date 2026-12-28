@@ -446,7 +446,15 @@ export const api = {
     requestJson<{ tables: OntologyTableDef[] }>('/api/ontology/tables'),
   importExternalOntology: (payload: {
     content: string;
-    format: 'auto' | 'evo_json' | 'json_ld' | 'turtle' | 'yaml';
+    format:
+      | 'auto'
+      | 'evo_json'
+      | 'json_ld'
+      | 'turtle'
+      | 'yaml'
+      | 'dbt_yaml'
+      | 'openapi_json'
+      | 'csv_dict';
     commit: boolean;
   }) =>
     requestJson<ExternalImportResponse>('/api/evo/import', {
@@ -567,7 +575,86 @@ export const api = {
     }>(`/api/evo/versions/${encodeURIComponent(version)}/activate`, {
       method: 'POST',
     }),
+  diffOntologyVersions: (base: string, target: string) =>
+    requestJson<EvoVersionDiff>(
+      `/api/evo/versions/diff?base=${encodeURIComponent(base)}&target=${encodeURIComponent(target)}`
+    ),
+  analyzeOntologyImpact: (
+    family: 'terms' | 'mappings' | 'relations' | 'constraints',
+    id: string,
+    version?: string
+  ) =>
+    requestJson<EvoImpactReport>(
+      `/api/evo/impact?family=${encodeURIComponent(family)}&id=${encodeURIComponent(id)}${
+        version ? `&version=${encodeURIComponent(version)}` : ''
+      }`
+    ),
+  listEvalCases: () => requestJson<{ cases: EvoEvalCase[] }>('/api/evo/eval/cases'),
+  createEvalCase: (payload: {
+    question: string;
+    expectedTerms: string[];
+    expectedConstraints?: string[];
+    pathSource?: string;
+    pathTarget?: string;
+  }) =>
+    requestJson<{ case: EvoEvalCase }>('/api/evo/eval/cases', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteEvalCase: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/evo/eval/cases/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  runEvalRegression: (payload?: { targetVersion?: string; baseVersion?: string }) =>
+    requestJson<EvoEvalRegressionReport>('/api/evo/eval/run', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }),
+  askOntologyAssistant: (payload: {
+    mode: 'auto' | 'build' | 'optimize';
+    version?: string;
+    documentName?: string;
+    documentText?: string;
+    messages: { role: 'user' | 'assistant'; content: string }[];
+  }) =>
+    requestJson<EvoAssistantResponse>('/api/evo/assistant', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  applyOntologyAssistantChanges: (payload: {
+    mode: 'propose' | 'publish';
+    changes: {
+      family: 'terms' | 'mappings' | 'relations' | 'constraints';
+      operation: 'upsert' | 'delete';
+      record: Record<string, unknown>;
+      reason: string;
+    }[];
+  }) =>
+    requestJson<{
+      mode: 'propose' | 'publish';
+      proposals?: EvoProposal[];
+      applied_count?: number;
+      published_version: string | null;
+    }>('/api/evo/assistant/apply', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };
+
+export interface EvoAssistantResponse {
+  mode: 'llm' | 'ddl_rule_fallback' | 'llm_not_configured';
+  llmConfigured: boolean;
+  ontologyVersion: string;
+  reply: string;
+  summary: string;
+  changes: EvoTrajectoryRuleCandidate[];
+  consistencySummary: {
+    errors: number;
+    warnings: number;
+    info: number;
+  };
+  warnings: string[];
+}
 
 export interface EvoConsistencyIssue {
   code: string;
@@ -597,6 +684,7 @@ export interface EvoPathResult {
   source: string;
   target: string;
   join_path_found: boolean;
+  ambiguity_warning?: string;
   message?: string;
   paths: {
     hops: number;
@@ -607,6 +695,8 @@ export interface EvoPathResult {
       direction: 'outbound' | 'inbound';
       connection_condition?: string;
       description?: string;
+      cardinality?: string;
+      is_default?: boolean;
     }[];
     join_conditions: string[];
     impacted_constraints: Record<string, unknown>[];
@@ -790,7 +880,14 @@ export interface LlmTestResponse {
 
 export interface ExternalImportResponse {
   bundle: {
-    detected_format: 'evo_json' | 'json_ld' | 'turtle' | 'yaml';
+    detected_format:
+      | 'evo_json'
+      | 'json_ld'
+      | 'turtle'
+      | 'yaml'
+      | 'dbt_yaml'
+      | 'openapi_json'
+      | 'csv_dict';
     terms: EvoTerm[];
     mappings: EvoMapping[];
     relations: EvoRelation[];
@@ -1017,4 +1114,92 @@ export interface EvoProposal {
   published_at?: string;
   rejected_by?: string;
   rejected_at?: string;
+}
+
+export interface EvoVersionDiff {
+  baseVersion: string;
+  targetVersion: string;
+  families: Record<
+    'terms' | 'mappings' | 'relations' | 'constraints' | 'evidence',
+    {
+      added: Record<string, unknown>[];
+      removed: Record<string, unknown>[];
+      modified: {
+        id: string;
+        changedFields: string[];
+        before: Record<string, unknown>;
+        after: Record<string, unknown>;
+      }[];
+    }
+  >;
+  summary: {
+    added: number;
+    removed: number;
+    modified: number;
+    totalChanges: number;
+    byFamily: Record<
+      'terms' | 'mappings' | 'relations' | 'constraints' | 'evidence',
+      { added: number; removed: number; modified: number }
+    >;
+  };
+  consistencyDelta: {
+    baseErrors: number;
+    targetErrors: number;
+    errorDelta: number;
+    baseWarnings: number;
+    targetWarnings: number;
+    warningDelta: number;
+  };
+}
+
+export interface EvoImpactReport {
+  family: 'terms' | 'mappings' | 'relations' | 'constraints';
+  id: string;
+  severity: 'low' | 'medium' | 'high';
+  affectedMappings: { id: string; table: string; column: string }[];
+  affectedRelations: { id: string; source: string; target: string; relation_type: string }[];
+  affectedConstraints: { id: string; target: string; constraint_type: string; severity: string }[];
+  affectedMetrics: { id: string; name: string }[];
+  affectedTables: string[];
+  affectedUsersCount: number;
+  summary: string;
+}
+
+export interface EvoEvalCase {
+  id: string;
+  question: string;
+  expectedTerms: string[];
+  expectedConstraints: string[];
+  pathSource?: string;
+  pathTarget?: string;
+  createdAt: string;
+}
+
+export interface EvoEvalVersionReport {
+  version: string;
+  totalCases: number;
+  passedCases: number;
+  passRate: number;
+  avgTermRecall: number;
+  avgConstraintRecall: number;
+  consistent: boolean;
+  errors: number;
+  cases: {
+    id: string;
+    question: string;
+    passed: boolean;
+    termRecall: number;
+    constraintRecall: number;
+    pathOk: boolean;
+    missingTerms: string[];
+    missingConstraints: string[];
+  }[];
+}
+
+export interface EvoEvalRegressionReport {
+  target: EvoEvalVersionReport;
+  base: EvoEvalVersionReport | null;
+  deltaPassRate: number | null;
+  regressions: string[];
+  improvements: string[];
 }

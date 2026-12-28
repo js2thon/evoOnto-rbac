@@ -17,6 +17,7 @@ import {
   api,
   type EvoProposal,
   type EvoResolveResponse,
+  type EvoVersionDiff,
   type EvoWorkspaceSnapshot,
   type ExternalImportResponse,
   type PgIntrospectBundle,
@@ -29,6 +30,7 @@ import { TermsVisualView } from './ontology/TermsVisualView';
 import { MappingsVisualView } from './ontology/MappingsVisualView';
 import { RelationsGraphView } from './ontology/RelationsGraphView';
 import { ReasoningPanel } from './ontology/ReasoningPanel';
+import { OntologyAssistantSidebar } from './ontology/OntologyAssistantSidebar';
 import {
   McpConfigPanel,
   buildMcpServersConfig,
@@ -39,6 +41,7 @@ import type { SaveOntologyChangeInput } from './ontology/ontologyVisualUtils';
 interface OntologyViewProps {
   currentUserRole: AutoOntologyRole;
   onNavigatePolicies: () => void;
+  onNavigateLlm?: () => void;
   onOntologyUpdated?: () => void;
 }
 
@@ -69,6 +72,7 @@ const STATUS_LABELS: Record<EvoProposal['status'], string> = {
 export function OntologyView({
   currentUserRole,
   onNavigatePolicies,
+  onNavigateLlm,
   onOntologyUpdated,
 }: OntologyViewProps) {
   const isAdmin = currentUserRole === 'admin';
@@ -77,6 +81,7 @@ export function OntologyView({
   const [selectedVersion, setSelectedVersion] = useState<string>('');
   const [activeVersion, setActiveVersion] = useState<string>('');
   const [activatingVersion, setActivatingVersion] = useState(false);
+  const [assistantOpen, setAssistantOpen] = useState(true);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -136,7 +141,14 @@ export function OntologyView({
   // External ontology import state (admin only)
   const [importOpen, setImportOpen] = useState(false);
   const [importFormat, setImportFormat] = useState<
-    'auto' | 'evo_json' | 'json_ld' | 'turtle' | 'yaml'
+    | 'auto'
+    | 'evo_json'
+    | 'json_ld'
+    | 'turtle'
+    | 'yaml'
+    | 'dbt_yaml'
+    | 'openapi_json'
+    | 'csv_dict'
   >('auto');
   const [importContent, setImportContent] = useState('');
   const [importBusy, setImportBusy] = useState(false);
@@ -144,6 +156,14 @@ export function OntologyView({
   const [importPreview, setImportPreview] = useState<ExternalImportResponse['bundle'] | null>(
     null
   );
+
+  // Version diff state
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [diffBase, setDiffBase] = useState('');
+  const [diffTarget, setDiffTarget] = useState('');
+  const [diffBusy, setDiffBusy] = useState(false);
+  const [diffError, setDiffError] = useState<string | null>(null);
+  const [diffResult, setDiffResult] = useState<EvoVersionDiff | null>(null);
 
   // MCP config copy/panel state (accessible to all signed-in roles)
   const [mcpPanelOpen, setMcpPanelOpen] = useState(false);
@@ -333,8 +353,26 @@ export function OntologyView({
     const name = file.name.toLowerCase();
     if (name.endsWith('.ttl') || name.endsWith('.turtle')) setImportFormat('turtle');
     else if (name.endsWith('.jsonld')) setImportFormat('json_ld');
-    else if (name.endsWith('.yaml') || name.endsWith('.yml')) setImportFormat('yaml');
+    else if (name.endsWith('.csv')) setImportFormat('csv_dict');
+    else if (name.endsWith('.yaml') || name.endsWith('.yml')) setImportFormat('auto');
     else if (name.endsWith('.json')) setImportFormat('auto');
+  };
+
+  const runVersionDiff = async (baseVer: string, targetVer: string) => {
+    if (!baseVer || !targetVer) {
+      setDiffError('请选择要对比的两个版本。');
+      return;
+    }
+    setDiffBusy(true);
+    setDiffError(null);
+    try {
+      const res = await api.diffOntologyVersions(baseVer, targetVer);
+      setDiffResult(res);
+    } catch (err) {
+      setDiffError((err as Error).message || '版本对比失败。');
+    } finally {
+      setDiffBusy(false);
+    }
   };
 
   const handleExternalImport = async (commit: boolean) => {
@@ -623,7 +661,8 @@ export function OntologyView({
   const pendingCount = proposals.filter((p) => p.status === 'pending').length;
 
   return (
-    <div className="space-y-8">
+    <div className="flex flex-col xl:flex-row gap-6 items-start">
+      <div className="flex-1 min-w-0 w-full space-y-8">
       {/* Header & Summary */}
       <section className="space-y-5">
         <div className="flex flex-col md:flex-row md:items-end md:justify-between gap-4">
@@ -651,6 +690,31 @@ export function OntologyView({
                   ))}
                 </select>
               </label>
+            )}
+            {snapshot && snapshot.available_versions.length >= 2 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const nextOpen = !diffOpen;
+                  setDiffOpen(nextOpen);
+                  if (nextOpen) {
+                    const versions = snapshot.available_versions;
+                    const t = selectedVersion || snapshot.version || versions[0];
+                    const b = versions.find((v) => v !== t) || versions[0];
+                    setDiffBase(b);
+                    setDiffTarget(t);
+                    void runVersionDiff(b, t);
+                  }
+                }}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                  diffOpen
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'text-slate-700 bg-white border-slate-300 hover:bg-slate-50'
+                }`}
+              >
+                <GitBranch className="w-3.5 h-3.5" />
+                版本对比
+              </button>
             )}
             {isAdmin &&
               selectedVersion &&
@@ -684,6 +748,18 @@ export function OntologyView({
             >
               <Download className="w-3.5 h-3.5" />
               导出 JSON
+            </button>
+            <button
+              type="button"
+              onClick={() => setAssistantOpen((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer border ${
+                assistantOpen
+                  ? 'bg-slate-900 text-white border-slate-900 hover:bg-slate-800'
+                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              AI 助手
             </button>
             <button
               type="button"
@@ -1102,13 +1178,151 @@ export function OntologyView({
         </section>
       )}
 
+      {/* Version Diff Panel */}
+      {diffOpen && snapshot && snapshot.available_versions.length >= 2 && (
+        <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+          <div className="flex items-start justify-between gap-4">
+            <div className="space-y-1">
+              <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                <GitBranch className="w-4 h-4 text-slate-700" />
+                本体版本结构对比（Diff）
+              </h2>
+              <p className="text-xs text-slate-500">
+                对比两个版本在授权视图内的术语、映射、关系、约束增删改明细与一致性错误变化。
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDiffOpen(false)}
+              className="p-1.5 text-slate-400 hover:text-slate-700 rounded-md cursor-pointer"
+              aria-label="关闭版本对比面板"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-end gap-3 text-xs">
+            <label className="space-y-1">
+              <span className="text-slate-600 block">基线版本 (Base)</span>
+              <select
+                value={diffBase}
+                onChange={(e) => setDiffBase(e.target.value)}
+                className="h-9 px-2.5 font-mono bg-white border border-slate-300 rounded-lg"
+              >
+                {snapshot.available_versions.map((v) => (
+                  <option key={v} value={v}>
+                    {v}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <span className="pb-2 text-slate-400">→</span>
+            <label className="space-y-1">
+              <span className="text-slate-600 block">目标版本 (Target)</span>
+              <select
+                value={diffTarget}
+                onChange={(e) => setDiffTarget(e.target.value)}
+                className="h-9 px-2.5 font-mono bg-white border border-slate-300 rounded-lg"
+              >
+                {snapshot.available_versions.map((v) => (
+                  <option key={v} value={v}>
+                    {v}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              disabled={diffBusy}
+              onClick={() => void runVersionDiff(diffBase, diffTarget)}
+              className="h-9 px-3.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg cursor-pointer"
+            >
+              {diffBusy ? '对比中…' : '执行对比'}
+            </button>
+          </div>
+
+          {diffError && <p className="text-xs text-red-600">{diffError}</p>}
+
+          {diffResult && (
+            <div className="space-y-3 text-xs">
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="px-2 py-0.5 rounded border bg-emerald-50 text-emerald-700 border-emerald-200 tabular-nums">
+                  新增 {diffResult.summary.added}
+                </span>
+                <span className="px-2 py-0.5 rounded border bg-red-50 text-red-700 border-red-200 tabular-nums">
+                  移除 {diffResult.summary.removed}
+                </span>
+                <span className="px-2 py-0.5 rounded border bg-amber-50 text-amber-800 border-amber-200 tabular-nums">
+                  修改 {diffResult.summary.modified}
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded border tabular-nums ${
+                    diffResult.consistencyDelta.errorDelta > 0
+                      ? 'bg-red-50 text-red-700 border-red-200'
+                      : 'bg-slate-50 text-slate-700 border-slate-200'
+                  }`}
+                >
+                  一致性错误：{diffResult.consistencyDelta.baseErrors} →{' '}
+                  {diffResult.consistencyDelta.targetErrors}
+                </span>
+                <span className="text-slate-500 tabular-nums">
+                  告警：{diffResult.consistencyDelta.baseWarnings} →{' '}
+                  {diffResult.consistencyDelta.targetWarnings}
+                </span>
+              </div>
+
+              {diffResult.summary.totalChanges === 0 ? (
+                <p className="text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+                  两个版本在当前权限视图下无结构差异。
+                </p>
+              ) : (
+                <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                  {(['terms', 'mappings', 'relations', 'constraints'] as const).map((fam) => {
+                    const f = diffResult.families[fam];
+                    const count = f.added.length + f.removed.length + f.modified.length;
+                    if (count === 0) return null;
+                    return (
+                      <div key={fam} className="border border-slate-200 rounded-lg overflow-hidden">
+                        <div className="bg-slate-50 px-3 py-1.5 font-medium text-slate-700 flex justify-between">
+                          <span>{FAMILY_LABELS[fam]}</span>
+                          <span className="font-mono text-[11px] text-slate-500">
+                            +{f.added.length} / -{f.removed.length} / ~{f.modified.length}
+                          </span>
+                        </div>
+                        <div className="divide-y divide-slate-100 px-3 py-1.5 font-mono text-[11px] space-y-1">
+                          {f.added.slice(0, 15).map((item, i) => (
+                            <div key={`a-${i}`} className="text-emerald-700">
+                              + {String(item.id || '')} {String(item.name || item.table || '')}
+                            </div>
+                          ))}
+                          {f.removed.slice(0, 15).map((item, i) => (
+                            <div key={`r-${i}`} className="text-red-700">
+                              - {String(item.id || '')} {String(item.name || item.table || '')}
+                            </div>
+                          ))}
+                          {f.modified.slice(0, 15).map((item, i) => (
+                            <div key={`m-${i}`} className="text-amber-800">
+                              ~ {item.id}（变更字段：{item.changedFields.join(', ')}）
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* External Ontology Import Panel */}
       {isAdmin && importOpen && (
         <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
           <div className="flex items-start justify-between gap-4">
             <div className="space-y-1">
               <h2 className="text-sm font-semibold text-slate-900">
-                导入外部本体（JSON / JSON-LD / OWL Turtle / YAML）
+                导入外部本体（JSON / JSON-LD / Turtle / YAML / dbt / OpenAPI / CSV）
               </h2>
               <p className="text-xs text-slate-500">
                 支持上传文件（最大 2MB）或直接粘贴外部本体定义。先预览解析结果，确认后再合并发布为新版本，不覆盖历史快照。
@@ -1131,7 +1345,15 @@ export function OntologyView({
                 value={importFormat}
                 onChange={(e) =>
                   setImportFormat(
-                    e.target.value as 'auto' | 'evo_json' | 'json_ld' | 'turtle' | 'yaml'
+                    e.target.value as
+                      | 'auto'
+                      | 'evo_json'
+                      | 'json_ld'
+                      | 'turtle'
+                      | 'yaml'
+                      | 'dbt_yaml'
+                      | 'openapi_json'
+                      | 'csv_dict'
                   )
                 }
                 className="h-9 px-2.5 text-xs bg-white border border-slate-300 rounded-lg"
@@ -1141,6 +1363,9 @@ export function OntologyView({
                 <option value="json_ld">JSON-LD (@graph)</option>
                 <option value="turtle">OWL / RDF Turtle (.ttl)</option>
                 <option value="yaml">YAML</option>
+                <option value="dbt_yaml">dbt schema.yml</option>
+                <option value="openapi_json">OpenAPI JSON</option>
+                <option value="csv_dict">CSV 数据字典</option>
               </select>
             </label>
             <label className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap">
@@ -1148,7 +1373,7 @@ export function OntologyView({
               选择本地文件
               <input
                 type="file"
-                accept=".json,.jsonld,.ttl,.turtle,.yaml,.yml,.txt"
+                accept=".json,.jsonld,.ttl,.turtle,.yaml,.yml,.csv,.txt"
                 className="hidden"
                 onChange={(e) => void handleImportFile(e.target.files?.[0])}
               />
@@ -1159,7 +1384,7 @@ export function OntologyView({
             value={importContent}
             onChange={(e) => setImportContent(e.target.value)}
             rows={7}
-            placeholder={'粘贴 EvoOntology JSON、JSON-LD、OWL Turtle (.ttl) 或 YAML 内容…'}
+            placeholder={'粘贴 EvoOntology JSON、JSON-LD、OWL Turtle、YAML、dbt schema.yml、OpenAPI JSON 或 CSV 数据字典内容…'}
             className="w-full p-3 text-xs font-mono bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900/15"
           />
 
@@ -1775,7 +2000,11 @@ export function OntologyView({
           <ReasoningPanel
             isAdmin={isAdmin}
             version={selectedVersion || snapshot?.version}
+            availableVersions={snapshot?.available_versions || []}
             terms={snapshot?.terms || []}
+            mappings={snapshot?.mappings || []}
+            relations={snapshot?.relations || []}
+            constraints={snapshot?.constraints || []}
             onProposalsCreated={() => {
               void loadProposals();
             }}
@@ -1899,6 +2128,32 @@ export function OntologyView({
           </div>
         )}
       </section>
+      </div>
+
+      {assistantOpen && (
+        <div className="w-full xl:w-[390px] shrink-0">
+          <OntologyAssistantSidebar
+            isAdmin={isAdmin}
+            version={selectedVersion || snapshot?.version}
+            onClose={() => setAssistantOpen(false)}
+            onProposalsCreated={() => {
+              void loadProposals();
+            }}
+            onVersionPublished={(newVer) => {
+              setActiveVersion(newVer);
+              setSelectedVersion(newVer);
+              void loadWorkspace(newVer);
+              if (isAdmin) void loadProposals();
+              onOntologyUpdated?.();
+            }}
+            onGoToProposals={() => {
+              void loadProposals();
+              setActiveTab('proposals');
+            }}
+            onNavigateLlm={onNavigateLlm}
+          />
+        </div>
+      )}
     </div>
   );
 }

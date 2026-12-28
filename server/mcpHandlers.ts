@@ -202,6 +202,11 @@ export const USER_MCP_TOOLS: McpToolDef[] = [
             required: ['column', 'operator', 'value'],
           },
         },
+        time_grain: {
+          type: 'string',
+          enum: ['day', 'week', 'month', 'quarter', 'year'],
+          description: 'Optional DATE_TRUNC grain if the metric defines a time_column',
+        },
         limit: { type: 'integer', minimum: 1, maximum: 100 },
         question: { type: 'string', description: 'Original natural-language question for audit logs' },
       },
@@ -298,14 +303,14 @@ export const ADMIN_MCP_TOOLS: McpToolDef[] = [
   {
     name: 'import_ontology_bundle',
     description:
-      'Parse an external ontology document (EvoOntology JSON, JSON-LD, OWL Turtle, or YAML) and optionally commit it as a new version.',
+      'Parse an external ontology document (EvoOntology JSON, JSON-LD, OWL Turtle, YAML, dbt schema YAML, OpenAPI JSON, or CSV data dictionary) and optionally commit it as a new version.',
     inputSchema: {
       type: 'object',
       properties: {
         content: { type: 'string', description: 'Raw ontology file content (<= 2MB)' },
         format: {
           type: 'string',
-          enum: ['auto', 'evo_json', 'json_ld', 'turtle', 'yaml'],
+          enum: ['auto', 'evo_json', 'json_ld', 'turtle', 'yaml', 'dbt_yaml', 'openapi_json', 'csv_dict'],
         },
         commit: { type: 'boolean', description: 'Default false (dry-run preview only)' },
       },
@@ -583,6 +588,11 @@ export async function handleUserMcpRpc(
           filters: Array.isArray(args.filters)
             ? (args.filters as MetricFilterInput[])
             : undefined,
+          time_grain:
+            typeof args.time_grain === 'string' &&
+            ['day', 'week', 'month', 'quarter', 'year'].includes(args.time_grain)
+              ? (args.time_grain as 'day' | 'week' | 'month' | 'quarter' | 'year')
+              : undefined,
           limit: args.limit !== undefined ? Number(args.limit) : undefined,
           question: typeof args.question === 'string' ? args.question : undefined,
         },

@@ -300,6 +300,7 @@ def find_paths(
             ]
             found_paths.append({
                 "hops": len(edge_seq),
+                "is_default": all(e["relation"].get("is_default") is True for e in edge_seq),
                 "nodes": [
                     {
                         "id": nid,
@@ -313,6 +314,8 @@ def find_paths(
                         "id": e["relation"].get("id"),
                         "relation_type": e["relation"].get("relation_type"),
                         "direction": e["direction"],
+                        "cardinality": e["relation"].get("cardinality"),
+                        "is_default": True if e["relation"].get("is_default") is True else None,
                         "connection_condition": e["relation"].get("connection_condition"),
                         "description": e["relation"].get("description"),
                     }
@@ -329,7 +332,14 @@ def find_paths(
                 continue
             queue.append((nxt, node_seq + [nxt], edge_seq + [{"relation": rel, "direction": direction}]))
 
-    found_paths.sort(key=lambda p: p["hops"])
+    found_paths.sort(key=lambda p: (0 if p.get("is_default") else 1, p["hops"]))
+    min_hops = found_paths[0]["hops"] if found_paths else 0
+    tied = sum(1 for p in found_paths if p["hops"] == min_hops)
+    ambiguity_warning = (
+        f"发现 {tied} 条等价最短连接路径（未标记默认路径），请结合业务语义显式选择关系或标记 is_default。"
+        if tied > 1 and not found_paths[0].get("is_default")
+        else None
+    )
     return {
         "source": source,
         "target": target,
@@ -337,6 +347,7 @@ def find_paths(
         "target_term_ids": sorted(dst_ids),
         "paths": found_paths,
         "join_path_found": len(found_paths) > 0,
+        "ambiguity_warning": ambiguity_warning,
     }
 
 

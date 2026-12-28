@@ -1,4 +1,12 @@
-export type ExternalOntologyFormat = 'evo_json' | 'json_ld' | 'turtle' | 'yaml' | 'auto';
+export type ExternalOntologyFormat =
+  | 'evo_json'
+  | 'json_ld'
+  | 'turtle'
+  | 'yaml'
+  | 'dbt_yaml'
+  | 'openapi_json'
+  | 'csv_dict'
+  | 'auto';
 
 export interface ParsedOntologyBundle {
   detected_format: Exclude<ExternalOntologyFormat, 'auto'>;
@@ -428,6 +436,422 @@ function parseSimpleYaml(content: string, warnings: string[]): ParsedOntologyBun
   };
 }
 
+const PII_COL_RE = /(phone|mobile|tel|id_card|idcard|ssn|email|mail|salary|payroll|bank|password|secret|token)/i;
+
+function parseDbtYaml(content: string, warnings: string[]): ParsedOntologyBundle {
+  const terms: Record<string, unknown>[] = [];
+  const mappings: Record<string, unknown>[] = [];
+  const relations: Record<string, unknown>[] = [];
+  const constraints: Record<string, unknown>[] = [];
+  const evidence: Record<string, unknown>[] = [];
+  const nowIso = new Date().toISOString();
+  const evId = `ev_dbt_${Date.now().toString(36)}`;
+
+  let section: string = '';
+  let curModel = '';
+  let curCol = '';
+  let curMetric: Record<string, unknown> | null = null;
+  let modelIndent = -1;
+  let colIndent = -1;
+
+  const ensureModelEntity = (name: string, desc = '') => {
+    const tid = `obj_dbt_${asciiSlug(name)}`;
+    if (!terms.some((t) => t.id === tid)) {
+      terms.push({
+        id: tid,
+        name: desc ? `${name}` : name,
+        type: 'entity',
+        definition: desc || `来自 dbt 模型 ${name}`,
+        scope: 'dbt',
+        aliases: [name],
+        evidence_refs: [evId],
+        source: 'dbt_yaml',
+      });
+    }
+    return tid;
+  };
+
+  for (const rawLine of content.split(/\r?\n/)) {
+    if (!rawLine.trim() || rawLine.trim().startsWith('#')) continue;
+    const indent = rawLine.match(/^\s*/)?.[0].length ?? 0;
+    const trim = rawLine.trim();
+
+    if (/^(models|semantic_models|metrics):\s*$/.test(trim) && indent === 0) {
+      section = trim.replace(':', '') as typeof section;
+      curModel = '';
+      curCol = '';
+      curMetric = null;
+      continue;
+    }
+
+    if (section === 'metrics') {
+      const mStart = trim.match(/^-\s+name:\s*(.+)$/);
+      if (mStart) {
+        const name = String(parseSimpleYamlScalar(mStart[1]));
+        curMetric = {
+          id: `metric_dbt_${asciiSlug(name)}`,
+          name,
+          type: 'metric',
+          definition: `来自 dbt metric: ${name}`,
+          scope: 'dbt',
+          aliases: [name],
+          evidence_refs: [evId],
+          source: 'dbt_yaml',
+        };
+        terms.push(curMetric);
+        continue;
+      }
+      const kv = trim.match(/^([A-Za-z0-9_]+):\s*(.+)$/);
+      if (kv && curMetric) {
+        const val = String(parseSimpleYamlScalar(kv[2]));
+        if (kv[1] === 'description' || kv[1] === 'label') {
+          if (kv[1] === 'label') curMetric.name = val;
+          else curMetric.definition = val;
+        } else if (kv[1] === 'expr' || kv[1] === 'calculation_method') {
+          curMetric.formula = val;
+        }
+      }
+      continue;
+    }
+
+    if (section === 'models' || section === 'semantic_models') {
+      const nameMatch = trim.match(/^-\s+name:\s*(.+)$/);
+      if (nameMatch) {
+        const nm = String(parseSimpleYamlScalar(nameMatch[1]));
+        if (!curModel || indent <= modelIndent) {
+          curModel = nm;
+          modelIndent = indent;
+          curCol = '';
+          colIndent = -1;
+          ensureModelEntity(nm);
+        } else if (colIndent === -1 || indent >= colIndent) {
+          curCol = nm;
+          colIndent = indent;
+          const modelTid = ensureModelEntity(curModel);
+          const tid = `term_dbt_${asciiSlug(curModel)}_${asciiSlug(nm)}`;
+          if (!terms.some((t) => t.id === tid)) {
+            terms.push({
+              id: tid,
+              name: `${curModel}.${nm}`,
+              type: 'attribute',
+              definition: `dbt 字段 ${curModel}.${nm}`,
+              scope: 'dbt',
+              aliases: [nm, `${curModel}.${nm}`],
+              evidence_refs: [evId],
+              source: 'dbt_yaml',
+            });
+            mappings.push({
+              id: `map_dbt_${asciiSlug(curModel)}_${asciiSlug(nm)}`,
+              term_id: tid,
+              database_source: 'dbt',
+              table: `dbt.${curModel}`,
+              column: nm,
+            });
+            relations.push({
+              id: `rel_dbt_${asciiSlug(curModel)}_${asciiSlug(nm)}`,
+              source: modelTid,
+              relation_type: 'has_property',
+              target: tid,
+              cardinality: '1:1',
+              description: `${curModel} 包含属性 ${nm}`,
+            });
+            if (PII_COL_RE.test(nm)) {
+              constraints.push({
+                id: `cst_dbt_pii_${asciiSlug(curModel)}_${asciiSlug(nm)}`,
+                target: tid,
+                constraint_type: 'privacy',
+                severity: 'warn',
+                scope: 'output_masking',
+                description: `dbt 字段 ${curModel}.${nm} 命中敏感列模式，建议配置脱敏。`,
+              });
+            }
+          }
+        }
+        continue;
+      }
+
+      const descMatch = trim.match(/^description:\s*(.+)$/);
+      if (descMatch && curModel) {
+        const desc = String(parseSimpleYamlScalar(descMatch[1]));
+        const targetId = curCol
+          ? `term_dbt_${asciiSlug(curModel)}_${asciiSlug(curCol)}`
+          : `obj_dbt_${asciiSlug(curModel)}`;
+        const t = terms.find((x) => x.id === targetId);
+        if (t && desc) t.definition = desc;
+      }
+    }
+  }
+
+  evidence.push({
+    id: evId,
+    source: 'dbt_yaml',
+    query: 'DBT_MODEL_IMPORT',
+    result: `${terms.length} terms, ${mappings.length} mappings parsed`,
+    validation_method: 'dbt_yaml_import',
+    timestamp: nowIso,
+  });
+
+  if (terms.length === 0) {
+    warnings.push('dbt YAML 中未解析到有效的 models / semantic_models / metrics。');
+  }
+
+  return {
+    detected_format: 'dbt_yaml',
+    terms: terms.slice(0, MAX_ITEMS_PER_FAMILY),
+    mappings: mappings.slice(0, MAX_ITEMS_PER_FAMILY),
+    relations: relations.slice(0, MAX_ITEMS_PER_FAMILY),
+    constraints: constraints.slice(0, MAX_ITEMS_PER_FAMILY),
+    evidence,
+    warnings,
+  };
+}
+
+function parseOpenApiJson(parsed: Record<string, unknown>, warnings: string[]): ParsedOntologyBundle {
+  const schemas =
+    ((parsed.components as Record<string, unknown> | undefined)?.schemas as
+      | Record<string, Record<string, unknown>>
+      | undefined) ||
+    (parsed.definitions as Record<string, Record<string, unknown>> | undefined) ||
+    {};
+
+  const terms: Record<string, unknown>[] = [];
+  const mappings: Record<string, unknown>[] = [];
+  const relations: Record<string, unknown>[] = [];
+  const constraints: Record<string, unknown>[] = [];
+  const evId = `ev_oapi_${Date.now().toString(36)}`;
+
+  for (const [schemaName, schemaObj] of Object.entries(schemas)) {
+    if (!schemaObj || typeof schemaObj !== 'object') continue;
+    const objTid = `obj_api_${asciiSlug(schemaName)}`;
+    terms.push({
+      id: objTid,
+      name: schemaName,
+      type: 'entity',
+      definition: String(schemaObj.description || `OpenAPI Schema ${schemaName}`),
+      scope: 'openapi',
+      aliases: [schemaName],
+      evidence_refs: [evId],
+      source: 'openapi_json',
+    });
+
+    const requiredSet = new Set(
+      Array.isArray(schemaObj.required) ? schemaObj.required.map(String) : []
+    );
+    const props = (schemaObj.properties as Record<string, Record<string, unknown>> | undefined) || {};
+    for (const [propName, propObj] of Object.entries(props)) {
+      const tid = `term_api_${asciiSlug(schemaName)}_${asciiSlug(propName)}`;
+      terms.push({
+        id: tid,
+        name: `${schemaName}.${propName}`,
+        type: 'attribute',
+        definition: String(propObj?.description || `${schemaName}.${propName} (${String(propObj?.type || 'string')})`),
+        scope: 'openapi',
+        aliases: [propName],
+        evidence_refs: [evId],
+        source: 'openapi_json',
+      });
+      mappings.push({
+        id: `map_api_${asciiSlug(schemaName)}_${asciiSlug(propName)}`,
+        term_id: tid,
+        database_source: 'openapi',
+        table: `api.${schemaName}`,
+        column: propName,
+      });
+      relations.push({
+        id: `rel_api_${asciiSlug(schemaName)}_${asciiSlug(propName)}`,
+        source: objTid,
+        relation_type: 'has_property',
+        target: tid,
+        cardinality: '1:1',
+        description: `${schemaName} 属性 ${propName}`,
+      });
+      if (PII_COL_RE.test(propName)) {
+        constraints.push({
+          id: `cst_api_pii_${asciiSlug(schemaName)}_${asciiSlug(propName)}`,
+          target: tid,
+          constraint_type: 'privacy',
+          severity: 'warn',
+          scope: 'output_masking',
+          description: `OpenAPI 字段 ${schemaName}.${propName} 疑似敏感信息，建议脱敏。`,
+        });
+      } else if (requiredSet.has(propName)) {
+        constraints.push({
+          id: `cst_api_req_${asciiSlug(schemaName)}_${asciiSlug(propName)}`,
+          target: tid,
+          constraint_type: 'data_quality',
+          severity: 'info',
+          scope: 'openapi',
+          description: `字段 ${schemaName}.${propName} 在 API 契约中为必填（required）。`,
+        });
+      }
+      if (typeof propObj?.$ref === 'string') {
+        const refName = shortIri(propObj.$ref);
+        const refTid = `obj_api_${asciiSlug(refName)}`;
+        relations.push({
+          id: `rel_api_ref_${asciiSlug(schemaName)}_${asciiSlug(propName)}`,
+          source: objTid,
+          relation_type: 'references',
+          target: refTid,
+          cardinality: 'N:1',
+          description: `${schemaName}.${propName} 引用 ${refName}`,
+        });
+      }
+    }
+  }
+
+  const termIds = new Set(terms.map((t) => String(t.id)));
+  const validRelations = relations.filter(
+    (r) => termIds.has(String(r.source)) && termIds.has(String(r.target))
+  );
+
+  if (terms.length === 0) {
+    warnings.push('OpenAPI JSON 中未发现 components.schemas 或 definitions。');
+  }
+
+  return {
+    detected_format: 'openapi_json',
+    terms: terms.slice(0, MAX_ITEMS_PER_FAMILY),
+    mappings: mappings.slice(0, MAX_ITEMS_PER_FAMILY),
+    relations: validRelations.slice(0, MAX_ITEMS_PER_FAMILY),
+    constraints: constraints.slice(0, MAX_ITEMS_PER_FAMILY),
+    evidence: [
+      {
+        id: evId,
+        source: 'openapi_json',
+        query: 'OPENAPI_SCHEMA_IMPORT',
+        result: `${terms.length} terms parsed`,
+        validation_method: 'openapi_import',
+        timestamp: new Date().toISOString(),
+      },
+    ],
+    warnings,
+  };
+}
+
+function splitCsvLine(line: string, delim: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === delim && !inQuotes) {
+      out.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur.trim());
+  return out;
+}
+
+function parseCsvDictionary(content: string, warnings: string[]): ParsedOntologyBundle {
+  const lines = content
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length < 2) {
+    warnings.push('CSV 数据字典至少需要表头行和一行数据。');
+    return {
+      detected_format: 'csv_dict',
+      terms: [],
+      mappings: [],
+      relations: [],
+      constraints: [],
+      evidence: [],
+      warnings,
+    };
+  }
+  const delim = lines[0].includes('\t') ? '\t' : ',';
+  const headers = splitCsvLine(lines[0], delim).map((h) => h.toLowerCase().trim());
+  const colIdx = (aliases: string[]) => headers.findIndex((h) => aliases.includes(h));
+
+  const tblI = colIdx(['table', 'table_name', '表名', '物理表']);
+  const colI = colIdx(['column', 'column_name', 'field', '字段名', '列名']);
+  const termI = colIdx(['term', 'term_name', 'label', '业务术语', '中文名', '名称']);
+  const descI = colIdx(['description', 'comment', '定义', '备注', '说明']);
+  const domI = colIdx(['domain', 'scope', '业务域', '域']);
+  const piiI = colIdx(['sensitive', 'pii', '敏感', '是否敏感']);
+
+  const terms: Record<string, unknown>[] = [];
+  const mappings: Record<string, unknown>[] = [];
+  const constraints: Record<string, unknown>[] = [];
+  const seenTerms = new Set<string>();
+  const evId = `ev_csv_${Date.now().toString(36)}`;
+
+  for (const line of lines.slice(1, MAX_ITEMS_PER_FAMILY + 1)) {
+    const cells = splitCsvLine(line, delim);
+    const tbl = tblI >= 0 ? cells[tblI] || '' : '';
+    const col = colI >= 0 ? cells[colI] || '' : '';
+    const termName = (termI >= 0 ? cells[termI] : '') || col || tbl;
+    if (!termName) continue;
+    const desc = descI >= 0 ? cells[descI] || '' : '';
+    const dom = domI >= 0 ? cells[domI] || 'default' : 'default';
+    const rawPii = piiI >= 0 ? (cells[piiI] || '').toLowerCase() : '';
+    const isPii = ['1', 'true', 'yes', 'y', '是'].includes(rawPii) || PII_COL_RE.test(col);
+
+    const tid = `term_csv_${slug(tbl ? `${tbl}_${col || termName}` : termName)}`;
+    if (!seenTerms.has(tid)) {
+      seenTerms.add(tid);
+      terms.push({
+        id: tid,
+        name: termName,
+        type: 'attribute',
+        definition: desc || `${tbl ? `${tbl}.${col}` : termName}`,
+        scope: dom,
+        aliases: col && col !== termName ? [col] : [],
+        evidence_refs: [evId],
+        source: 'csv_dict',
+      });
+    }
+    if (tbl && col) {
+      mappings.push({
+        id: `map_csv_${slug(`${tbl}_${col}`)}`,
+        term_id: tid,
+        database_source: 'csv_dict',
+        table: tbl,
+        column: col,
+      });
+    }
+    if (isPii) {
+      constraints.push({
+        id: `cst_csv_pii_${slug(tid)}`,
+        target: tid,
+        constraint_type: 'privacy',
+        severity: 'warn',
+        scope: 'output_masking',
+        description: `数据字典标记 ${termName} 为敏感字段，建议配置脱敏策略。`,
+      });
+    }
+  }
+
+  return {
+    detected_format: 'csv_dict',
+    terms,
+    mappings,
+    relations: [],
+    constraints,
+    evidence: [
+      {
+        id: evId,
+        source: 'csv_dict',
+        query: 'CSV_DATA_DICTIONARY_IMPORT',
+        result: `${terms.length} terms, ${mappings.length} mappings parsed`,
+        validation_method: 'csv_dict_import',
+        timestamp: new Date().toISOString(),
+      },
+    ],
+    warnings,
+  };
+}
+
 export function parseExternalOntology(
   rawContent: string,
   requestedFormat: ExternalOntologyFormat = 'auto'
@@ -447,6 +871,14 @@ export function parseExternalOntology(
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
       const parsed = JSON.parse(trimmed) as unknown;
       if (
+        parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        ('openapi' in parsed || 'swagger' in parsed)
+      ) {
+        return parseOpenApiJson(parsed as Record<string, unknown>, warnings);
+      }
+      if (
         Array.isArray(parsed) ||
         (parsed && typeof parsed === 'object' && ('@graph' in parsed || '@context' in parsed))
       ) {
@@ -456,6 +888,10 @@ export function parseExternalOntology(
     }
     if (/^@(prefix|base)\b|\brdfs:|\bowl:/im.test(trimmed)) {
       format = 'turtle';
+    } else if (/^(?:models|semantic_models|metrics):\s*$/m.test(trimmed)) {
+      format = 'dbt_yaml';
+    } else if (/^[^\n:]+[,|\t][^\n:]+/m.test(trimmed.split(/\r?\n/)[0] || '') && !trimmed.includes(': ')) {
+      format = 'csv_dict';
     } else {
       format = 'yaml';
     }
@@ -464,11 +900,20 @@ export function parseExternalOntology(
   if (format === 'evo_json') {
     return parseEvoJson(JSON.parse(trimmed) as Record<string, unknown>, warnings);
   }
+  if (format === 'openapi_json') {
+    return parseOpenApiJson(JSON.parse(trimmed) as Record<string, unknown>, warnings);
+  }
   if (format === 'json_ld') {
     return parseJsonLd(JSON.parse(trimmed), warnings);
   }
   if (format === 'turtle') {
     return parseTurtle(trimmed, warnings);
+  }
+  if (format === 'dbt_yaml') {
+    return parseDbtYaml(trimmed, warnings);
+  }
+  if (format === 'csv_dict') {
+    return parseCsvDictionary(trimmed, warnings);
   }
   return parseSimpleYaml(trimmed, warnings);
 }

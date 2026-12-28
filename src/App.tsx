@@ -505,11 +505,16 @@ export default function App() {
           </button>
         </header>
 
-        <main className="flex-1 px-4 sm:px-6 lg:px-10 py-8 max-w-[1320px] w-full mx-auto">
+        <main
+          className={`flex-1 px-4 sm:px-6 lg:px-10 py-8 w-full mx-auto ${
+            activeView === 'ontology' ? 'max-w-[1680px]' : 'max-w-[1320px]'
+          }`}
+        >
           {activeView === 'ontology' && (
             <OntologyView
               currentUserRole={currentUser.role}
               onNavigatePolicies={() => handleNavigate('policies')}
+              onNavigateLlm={() => handleNavigate('llm')}
               onOntologyUpdated={() => {
                 void refreshOntologyTables();
               }}

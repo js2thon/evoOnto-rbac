@@ -1,0 +1,89 @@
+{
+  "records": {
+    "terms": [
+      {
+        "id": "t_customer",
+        "name": "客户",
+        "aliases": ["customer", "买家"],
+        "type": "entity",
+        "scope": "crm"
+      },
+      {
+        "id": "t_order",
+        "name": "订单",
+        "aliases": ["order", "交易单"],
+        "type": "entity",
+        "scope": "sales"
+      },
+      {
+        "id": "t_gmv",
+        "name": "GMV",
+        "aliases": ["销售额", "成交额"],
+        "type": "metric",
+        "scope": "sales"
+      }
+    ],
+    "mappings": [
+      {
+        "id": "m_cust_id",
+        "term_id": "t_customer",
+        "table": "crm.customer",
+        "column": "customer_id"
+      },
+      {
+        "id": "m_ord_id",
+        "term_id": "t_order",
+        "table": "sales.orders",
+        "column": "order_id"
+      },
+      {
+        "id": "m_ord_gmv",
+        "term_id": "t_gmv",
+        "table": "sales.orders",
+        "column": "order_amount",
+        "aggregation_semantics": "SUM(order_amount)"
+      }
+    ],
+    "relations": [
+      {
+        "id": "r_cust_ord_default",
+        "source": "t_customer",
+        "target": "t_order",
+        "relation_type": "places_order",
+        "cardinality": "1:N",
+        "is_default": true,
+        "connection_condition": "crm.customer.customer_id = sales.orders.customer_id"
+      },
+      {
+        "id": "r_cust_ord_referrer",
+        "source": "t_customer",
+        "target": "t_order",
+        "relation_type": "refers_order",
+        "cardinality": "1:N",
+        "is_default": false,
+        "connection_condition": "crm.customer.customer_id = sales.orders.referrer_id"
+      }
+    ],
+    "constraints": [
+      {
+        "id": "c_valid_order",
+        "target": "t_gmv",
+        "constraint_type": "business_filter",
+        "trigger_keywords": ["GMV", "销售额"],
+        "severity": "warn",
+        "description": "默认仅统计已支付订单",
+        "sql_filter": "status = 'paid'"
+      }
+    ],
+    "evidence": []
+  },
+  "expectations": {
+    "consistent": true,
+    "errors": 0,
+    "path_source": "客户",
+    "path_target": "订单",
+    "min_paths": 2,
+    "default_first_edge_id": "r_cust_ord_default",
+    "expect_ambiguity_warning": true
+  }
+}

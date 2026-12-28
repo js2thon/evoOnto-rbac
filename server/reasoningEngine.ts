@@ -36,14 +36,18 @@ export interface OntologyPathResult {
   source_term_ids?: string[];
   target_term_ids?: string[];
   join_path_found: boolean;
+  ambiguity_warning?: string;
   message?: string;
   paths: {
     hops: number;
+    is_default?: boolean;
     nodes: { id: string; name: string; tables: string[] }[];
     edges: {
       id: string;
       relation_type: string;
       direction: 'outbound' | 'inbound';
+      cardinality?: string;
+      is_default?: boolean;
       connection_condition?: string;
       description?: string;
     }[];
@@ -420,6 +424,7 @@ export function findOntologyPaths(
       );
       paths.push({
         hops: item.edges.length,
+        is_default: item.edges.every((e) => e.rel.is_default === true),
         nodes: item.nodes.map((nid) => ({
           id: nid,
           name: String(termById.get(nid)?.name || nid),
@@ -435,6 +440,8 @@ export function findOntologyPaths(
           id: String(e.rel.id || ''),
           relation_type: String(e.rel.relation_type || 'related_to'),
           direction: e.direction,
+          cardinality: e.rel.cardinality ? String(e.rel.cardinality) : undefined,
+          is_default: e.rel.is_default === true ? true : undefined,
           connection_condition: e.rel.connection_condition
             ? String(e.rel.connection_condition)
             : undefined,
@@ -458,13 +465,24 @@ export function findOntologyPaths(
     }
   }
 
-  paths.sort((a, b) => a.hops - b.hops);
+  paths.sort((a, b) => {
+    if (Boolean(a.is_default) !== Boolean(b.is_default)) return a.is_default ? -1 : 1;
+    return a.hops - b.hops;
+  });
+  const minHops = paths.length > 0 ? paths[0].hops : 0;
+  const tiedShortest = paths.filter((p) => p.hops === minHops).length;
+  const ambiguityWarning =
+    tiedShortest > 1 && !paths[0].is_default
+      ? `发现 ${tiedShortest} 条等价最短连接路径（未标记默认路径），请结合业务语义显式选择关系或标记 is_default。`
+      : undefined;
+
   return {
     source,
     target,
     source_term_ids: srcIds,
     target_term_ids: Array.from(dstSet).sort(),
     join_path_found: paths.length > 0,
+    ambiguity_warning: ambiguityWarning,
     paths,
   };
 }

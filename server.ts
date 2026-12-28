@@ -34,25 +34,32 @@ import {
   verifyPassword,
 } from './server/store.ts';
 import {
+  analyzeLocalImpact,
   browseLocalSemantics,
   buildLocalFromSchema,
   checkLocalConsistency,
   commitLocalBundle,
+  createLocalEvalCase,
+  diffLocalVersions,
   exportRawVersion,
   findLocalOntologyPaths,
   getLocalManifest,
   getLocalWorkspaceSnapshot,
   getPolicyOntologyMeta,
   listDynamicOntologyTables,
+  listLocalEvalCases,
   listLocalProposals,
   proposeLocalFromTrajectories,
   publishLocalProposal,
   reasonLocalOntology,
   rejectLocalProposal,
+  removeLocalEvalCase,
   resolveLocalSemantics,
+  runLocalEvalRegression,
   stageLocalProposal,
   switchLocalActiveVersion,
 } from './server/evoWorkspace.ts';
+import type { ImpactFamily } from './server/ontologyImpact.ts';
 import type { RawSchemaBundleInput } from './server/constructionEngine.ts';
 import {
   introspectPostgresSchema,
@@ -109,6 +116,11 @@ import {
   redactSensitiveText,
 } from './server/auditHelpers.ts';
 import { isPgGovernanceEnabled } from './server/pgGovernanceStore.ts';
+import {
+  runOntologyAssistant,
+  type OntologyAssistantMessage,
+} from './server/ontologyAssistant.ts';
+import { validateEvolutionCandidate } from './server/evolutionRules.ts';
 
 dotenv.config();
 
@@ -2248,6 +2260,200 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.post('/api/evo/assistant', requireAuth, requireTokenScope('semantics:read'), async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        mode?: 'auto' | 'build' | 'optimize';
+        version?: string;
+        documentName?: string;
+        documentText?: string;
+        messages?: { role?: string; content?: string }[];
+      };
+
+      const mode =
+        body.mode === 'build' || body.mode === 'optimize' ? body.mode : 'auto';
+      const documentText =
+        typeof body.documentText === 'string'
+          ? body.documentText.slice(0, 120_000)
+          : undefined;
+      const documentName =
+        typeof body.documentName === 'string'
+          ? body.documentName.replace(/[\r\n]/g, '').slice(0, 120)
+          : undefined;
+
+      const rawMessages = Array.isArray(body.messages) ? body.messages : [];
+      const messages: OntologyAssistantMessage[] = rawMessages
+        .filter(
+          (m) =>
+            m &&
+            (m.role === 'user' || m.role === 'assistant') &&
+            typeof m.content === 'string' &&
+            m.content.trim().length > 0
+        )
+        .slice(-12)
+        .map((m) => ({
+          role: m.role as 'user' | 'assistant',
+          content: String(m.content).slice(0, 6000),
+        }));
+
+      if (messages.length === 0 && !documentText?.trim()) {
+        res.status(400).json({ error: '请输入对话内容或上传/粘贴需求文档。' });
+        return;
+      }
+
+      if (messages.length === 0 && documentText?.trim()) {
+        messages.push({
+          role: 'user',
+          content: `请基于附带的需求文档「${documentName || '未命名文档'}」分析并构建本体（术语、映射、关系、约束）。`,
+        });
+      }
+
+      const snap = getLocalWorkspaceSnapshot(
+        req.caller!.user,
+        getEvoOptions(),
+        typeof body.version === 'string' && body.version.trim()
+          ? body.version.trim()
+          : undefined
+      );
+
+      const result = await runOntologyAssistant({
+        mode,
+        ontologyVersion: snap.version,
+        records: {
+          terms: snap.terms,
+          mappings: snap.mappings,
+          relations: snap.relations,
+          constraints: snap.constraints,
+        },
+        messages,
+        documentName,
+        documentText,
+      });
+
+      res.json(result);
+    } catch (err) {
+      const status = (err as Error & { status?: number }).status || 500;
+      res.status(status).json({ error: (err as Error).message || '本体 AI 助手执行失败。' });
+    }
+  });
+
+  app.post('/api/evo/assistant/apply', requireAuth, (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        mode?: 'propose' | 'publish';
+        changes?: {
+          family?: string;
+          operation?: string;
+          record?: Record<string, unknown>;
+          reason?: string;
+        }[];
+      };
+      const mode = body.mode === 'publish' ? 'publish' : 'propose';
+      if (mode === 'publish' && (req.caller!.user.role !== 'admin' || req.caller!.isApiToken)) {
+        res.status(403).json({ error: '仅管理员登录会话允许直接发布新版本。' });
+        return;
+      }
+      if (req.caller!.isApiToken && mode === 'propose') {
+        const scopes = req.caller!.tokenScopes || [];
+        if (!scopes.includes('ontology:propose')) {
+          res.status(403).json({ error: '当前 API Token 缺少 ontology:propose 权限范围。' });
+          return;
+        }
+      }
+
+      const rawChanges = Array.isArray(body.changes) ? body.changes.slice(0, 30) : [];
+      if (rawChanges.length === 0) {
+        res.status(400).json({ error: '请至少选择一条本体变更。' });
+        return;
+      }
+
+      const validFamilies = new Set(['terms', 'mappings', 'relations', 'constraints']);
+      const normalized = rawChanges.map((item) => {
+        const family = String(item?.family || '') as
+          | 'terms'
+          | 'mappings'
+          | 'relations'
+          | 'constraints';
+        const operation: 'upsert' | 'delete' =
+          item?.operation === 'delete' ? 'delete' : 'upsert';
+        const record =
+          item?.record && typeof item.record === 'object' && !Array.isArray(item.record)
+            ? item.record
+            : null;
+        if (!validFamilies.has(family) || !record || !String(record.id || '').trim()) {
+          throw new Error('存在非法的本体变更项（family 或 record.id 无效）。');
+        }
+        return {
+          family,
+          operation,
+          record,
+          reason: String(item?.reason || '本体 AI 助手建议').slice(0, 400),
+        };
+      });
+
+      if (mode === 'propose') {
+        const proposals = normalized.map((c) => stageLocalProposal(req.caller!.user, c));
+        res.json({ mode: 'propose', proposals, published_version: null });
+        return;
+      }
+
+      // Admin atomic publish: validate cumulatively then commit upserts (and stage+publish deletes cleanly)
+      const currentRaw = exportRawVersion();
+      const running = {
+        terms: [...currentRaw.terms],
+        mappings: [...currentRaw.mappings],
+        relations: [...currentRaw.relations],
+        constraints: [...currentRaw.constraints],
+      };
+      for (const c of normalized) {
+        const gate = validateEvolutionCandidate(
+          { family: c.family, operation: c.operation, record: c.record },
+          running
+        );
+        if (!gate.passed) {
+          res.status(400).json({
+            error: `验证门未通过（${c.family}:${String(c.record.id)}）：${gate.blockers.join('；')}`,
+          });
+          return;
+        }
+        const rid = String(c.record.id || '');
+        const list = running[c.family].filter((x) => String(x.id || '') !== rid);
+        if (c.operation === 'upsert') list.push(c.record);
+        running[c.family] = list;
+      }
+
+      const upserts = normalized.filter((c) => c.operation === 'upsert');
+      const deletes = normalized.filter((c) => c.operation === 'delete');
+      let publishedVersion: string | null = null;
+      if (upserts.length > 0) {
+        const bundle = {
+          terms: [] as Record<string, unknown>[],
+          mappings: [] as Record<string, unknown>[],
+          relations: [] as Record<string, unknown>[],
+          constraints: [] as Record<string, unknown>[],
+          evidence: [] as Record<string, unknown>[],
+        };
+        for (const c of upserts) bundle[c.family].push(c.record);
+        const committed = commitLocalBundle(bundle, req.caller!.user.delegationUid);
+        publishedVersion = committed.published_version;
+      }
+      for (const d of deletes) {
+        const staged = stageLocalProposal(req.caller!.user, d);
+        const pub = publishLocalProposal(staged.id, req.caller!.user.delegationUid);
+        publishedVersion = pub.published_version || publishedVersion;
+      }
+
+      res.json({
+        mode: 'publish',
+        applied_count: normalized.length,
+        published_version: publishedVersion,
+      });
+    } catch (err) {
+      const status = (err as Error & { status?: number }).status || 400;
+      res.status(status).json({ error: (err as Error).message || '应用本体变更失败。' });
+    }
+  });
+
   app.get('/api/evo/metrics', requireAuth, requireTokenScope('metrics:read'), (req, res) => {
     try {
       res.json(listAuthorizedMetrics(req.caller!.user, getEvoOptions()));
@@ -2492,6 +2698,108 @@ async function startServer(): Promise<void> {
       }
     }
   );
+
+  app.get('/api/evo/versions/diff', requireAuth, requireTokenScope('semantics:read'), (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
+    const base = typeof req.query.base === 'string' ? req.query.base.trim() : '';
+    const target = typeof req.query.target === 'string' ? req.query.target.trim() : '';
+    if (!base || !target) {
+      res.status(400).json({ error: '请提供 base 和 target 版本号。' });
+      return;
+    }
+    try {
+      const diff = diffLocalVersions(base, target, req.caller!.user, getEvoOptions());
+      res.json(diff);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message || '版本对比失败。' });
+    }
+  });
+
+  app.get('/api/evo/impact', requireAuth, requireTokenScope('semantics:read'), (req, res) => {
+    const allowedFamilies = new Set<ImpactFamily>(['terms', 'mappings', 'relations', 'constraints']);
+    const family = String(req.query.family || 'terms').trim() as ImpactFamily;
+    const id = String(req.query.id || '').trim();
+    const version = typeof req.query.version === 'string' ? req.query.version.trim() : undefined;
+    if (!allowedFamilies.has(family)) {
+      res.status(400).json({ error: '非法的本体家族参数 family。' });
+      return;
+    }
+    if (!id) {
+      res.status(400).json({ error: '请提供要分析的本体节点 id。' });
+      return;
+    }
+    try {
+      const report = analyzeLocalImpact(
+        family,
+        id,
+        req.caller!.user,
+        getEvoOptions(),
+        version || undefined
+      );
+      res.json(report);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message || '影响面分析失败。' });
+    }
+  });
+
+  app.get('/api/evo/eval/cases', requireAuth, requireTokenScope('semantics:read'), (_req, res) => {
+    res.json({ cases: listLocalEvalCases() });
+  });
+
+  app.post('/api/evo/eval/cases', requireAuth, requireRole('admin'), (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        question?: string;
+        expectedTerms?: string[];
+        expectedConstraints?: string[];
+        pathSource?: string;
+        pathTarget?: string;
+      };
+      const created = createLocalEvalCase({
+        question: String(body.question || ''),
+        expectedTerms: Array.isArray(body.expectedTerms) ? body.expectedTerms.map(String) : [],
+        expectedConstraints: Array.isArray(body.expectedConstraints)
+          ? body.expectedConstraints.map(String)
+          : undefined,
+        pathSource: typeof body.pathSource === 'string' ? body.pathSource : undefined,
+        pathTarget: typeof body.pathTarget === 'string' ? body.pathTarget : undefined,
+      });
+      res.status(201).json({ case: created });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message || '新增评估用例失败。' });
+    }
+  });
+
+  app.delete('/api/evo/eval/cases/:id', requireAuth, requireRole('admin'), (req, res) => {
+    const ok = removeLocalEvalCase(String(req.params.id || ''));
+    if (!ok) {
+      res.status(404).json({ error: '未找到指定评估用例。' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/evo/eval/run', requireAuth, requireTokenScope('semantics:read'), (req, res) => {
+    try {
+      const body = (req.body || {}) as { targetVersion?: string; baseVersion?: string };
+      const report = runLocalEvalRegression(
+        req.caller!.user,
+        getEvoOptions(),
+        typeof body.targetVersion === 'string' && body.targetVersion.trim()
+          ? body.targetVersion.trim()
+          : undefined,
+        typeof body.baseVersion === 'string' && body.baseVersion.trim()
+          ? body.baseVersion.trim()
+          : undefined
+      );
+      res.json(report);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message || '回归评估执行失败。' });
+    }
+  });
 
   app.get('/api/evo/introspect/postgres/status', requireAuth, requireRole('admin'), (_req, res) => {
     res.json({

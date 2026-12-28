@@ -15,10 +15,13 @@ export interface MetricFilterInput {
   value: string | number | (string | number)[];
 }
 
+export type MetricTimeGrain = 'day' | 'week' | 'month' | 'quarter' | 'year';
+
 export interface MetricQueryInput {
   metric_id: string;
   group_by?: string[];
   filters?: MetricFilterInput[];
+  time_grain?: MetricTimeGrain;
   limit?: number;
   question?: string;
 }
@@ -31,12 +34,35 @@ export interface AuthorizedMetricDef {
   table: string;
   column: string;
   aggregation: string;
+  derived_formula?: string;
+  time_column?: string;
+  bound_constraints: string[];
+  default_filters: string[];
   grain: string;
   dimensions: string[];
 }
 
 const SAFE_AGG_RE = /^(SUM|AVG|COUNT|MIN|MAX)\(\s*(DISTINCT\s+)?([a-zA-Z_][a-zA-Z0-9_]*|\*)\s*\)$/i;
 const ALLOWED_OPS = new Set<MetricFilterOperator>(['=', '!=', 'IN', '>=', '<=', '>', '<']);
+const ALLOWED_TIME_GRAINS = new Set<MetricTimeGrain>(['day', 'week', 'month', 'quarter', 'year']);
+const SAFE_SIMPLE_FILTER_RE =
+  /^[a-zA-Z_][a-zA-Z0-9_]*\s*(=|!=|<>|>=|<=|>|<)\s*(?:'[^';\\]{0,60}'|-?\d+(?:\.\d+)?)$/;
+const SAFE_FORMULA_FUNCS = new Set(['SUM', 'AVG', 'COUNT', 'MIN', 'MAX', 'NULLIF', 'COALESCE', 'ABS', 'ROUND', 'DISTINCT']);
+
+function validateDerivedFormula(rawFormula: string, allowedCols: Set<string>): string | null {
+  const cleaned = String(rawFormula || '').trim();
+  if (!cleaned || cleaned.length > 240) return null;
+  // Block comments, semicolons, quotes, subqueries
+  if (/[;"'`\\]/.test(cleaned) || /--|\/\*/.test(cleaned)) return null;
+  if (!/^[a-zA-Z0-9_+\-*/(),.\s]+$/.test(cleaned)) return null;
+  const idents = cleaned.match(/[a-zA-Z_][a-zA-Z0-9_]*/g) || [];
+  const lowerAllowed = new Set(Array.from(allowedCols).map((c) => c.toLowerCase()));
+  for (const ident of idents) {
+    if (SAFE_FORMULA_FUNCS.has(ident.toUpperCase())) continue;
+    if (!lowerAllowed.has(ident.toLowerCase())) return null;
+  }
+  return cleaned;
+}
 
 function isSafeTableRef(tableName: string): boolean {
   const parts = tableName.trim().split('.');
@@ -99,7 +125,7 @@ export function listAuthorizedMetrics(
     if (!allowedByPolicy) continue;
     const set = colsByTable.get(key) || new Set<string>();
     for (const c of tblDef.columns) {
-      const access = caller.role === 'admin' ? 'allow' : pol?.columns?.[c.name] || 'allow';
+      const access = caller.role === 'admin' ? 'allow' : pol?.columns?.[c.name] || 'deny';
       if (access !== 'deny' && isValidSqlIdentifier(c.name)) {
         set.add(c.name);
       }
@@ -123,7 +149,30 @@ export function listAuthorizedMetrics(
     if (!isSafeTableRef(tbl) || !isValidSqlIdentifier(col)) continue;
 
     const agg = normalizeAggregation(m.aggregation_semantics, col);
-    const dims = Array.from(colsByTable.get(tbl.toLowerCase()) || []).sort();
+    const tblCols = colsByTable.get(tbl.toLowerCase()) || new Set<string>();
+    const dims = Array.from(tblCols).sort();
+    const rawFormula = String(term?.formula || m.derived_formula || m.formula || '').trim();
+    const derivedFormula = rawFormula ? validateDerivedFormula(rawFormula, tblCols) : null;
+    const rawTimeCol = String(m.time_column || term?.time_column || '').trim();
+    const timeCol =
+      rawTimeCol && dims.some((d) => d.toLowerCase() === rawTimeCol.toLowerCase())
+        ? dims.find((d) => d.toLowerCase() === rawTimeCol.toLowerCase())
+        : undefined;
+
+    const boundConstraints: string[] = [];
+    const defaultFilters: string[] = [];
+    for (const c of snap.constraints) {
+      const tgt = String(c.target || '').trim();
+      if (tgt !== termId) continue;
+      boundConstraints.push(String(c.id || c.description || ''));
+      const sqlFlt = String(c.sql_filter || c.default_where || '').trim();
+      if (sqlFlt && SAFE_SIMPLE_FILTER_RE.test(sqlFlt)) {
+        const fltCol = sqlFlt.split(/\s+/)[0].toLowerCase();
+        if (dims.some((d) => d.toLowerCase() === fltCol)) {
+          defaultFilters.push(sqlFlt);
+        }
+      }
+    }
 
     seenMetricIds.add(termId);
     metrics.push({
@@ -133,7 +182,11 @@ export function listAuthorizedMetrics(
       aliases: Array.isArray(term?.aliases) ? term!.aliases.map(String) : [],
       table: tbl,
       column: col,
-      aggregation: agg,
+      aggregation: derivedFormula || agg,
+      derived_formula: derivedFormula || undefined,
+      time_column: timeCol,
+      bound_constraints: boundConstraints.filter(Boolean),
+      default_filters: defaultFilters,
       grain: String(m.grain || ''),
       dimensions: dims,
     });
@@ -266,15 +319,37 @@ export async function executeDeterministicMetricQuery(
     }
   }
 
+  // Automatically inject validated default constraint filters bound to this metric
+  for (const df of metric.default_filters) {
+    if (!whereClauses.includes(df)) {
+      whereClauses.push(df);
+    }
+  }
+
+  const timeGrain =
+    input.time_grain && ALLOWED_TIME_GRAINS.has(input.time_grain) ? input.time_grain : null;
+  const selectExprs: string[] = [];
+  const groupExprs: string[] = [];
+  if (timeGrain && metric.time_column) {
+    const bucketExpr = `DATE_TRUNC('${timeGrain}', ${metric.time_column})`;
+    selectExprs.push(`${bucketExpr} AS time_bucket`);
+    groupExprs.push(bucketExpr);
+  }
+  for (const gc of groupCols) {
+    selectExprs.push(gc);
+    groupExprs.push(gc);
+  }
+  const valueAlias = `${metric.column}_value`;
+  selectExprs.push(`${metric.aggregation} AS ${valueAlias}`);
+
   const limit = Math.max(1, Math.min(Number(input.limit || 50), 100));
-  const selectCols = [...groupCols, `${metric.aggregation} AS ${metric.column}_value`];
-  const parts = [`SELECT ${selectCols.join(', ')}`, `FROM ${metric.table}`];
+  const parts = [`SELECT ${selectExprs.join(', ')}`, `FROM ${metric.table}`];
   if (whereClauses.length > 0) {
     parts.push(`WHERE ${whereClauses.join(' AND ')}`);
   }
-  if (groupCols.length > 0) {
-    parts.push(`GROUP BY ${groupCols.join(', ')}`);
-    parts.push(`ORDER BY ${metric.column}_value DESC`);
+  if (groupExprs.length > 0) {
+    parts.push(`GROUP BY ${groupExprs.join(', ')}`);
+    parts.push(`ORDER BY ${valueAlias} DESC`);
   }
   parts.push(`LIMIT ${limit}`);
   const compiledSql = parts.join(' ');
