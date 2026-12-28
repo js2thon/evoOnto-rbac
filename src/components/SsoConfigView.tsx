@@ -12,9 +12,23 @@ import {
 import {
   api,
   type ApiTokenMeta,
+  type ApiTokenScope,
   type AuthUser,
   type SsoProviderConfig,
 } from '../lib/api';
+
+const SCOPE_LABELS: Record<ApiTokenScope, string> = {
+  'semantics:read': '语义读取',
+  'sql:execute': 'SQL 查询',
+  'metrics:read': '指标查询',
+  'ontology:propose': '本体提案',
+};
+const ALL_SCOPES: ApiTokenScope[] = [
+  'semantics:read',
+  'sql:execute',
+  'metrics:read',
+  'ontology:propose',
+];
 import type { AutoOntologyRole, DataphinAccountType } from '../types/governance';
 import { ROLE_LABELS } from '../data/seed';
 
@@ -57,6 +71,11 @@ export function SsoConfigView({ currentUser, onUserProvisioned }: SsoConfigViewP
   const [tokens, setTokens] = useState<ApiTokenMeta[]>([]);
   const [tokenName, setTokenName] = useState('');
   const [tokenDays, setTokenDays] = useState(30);
+  const [tokenScopes, setTokenScopes] = useState<ApiTokenScope[]>([
+    'semantics:read',
+    'sql:execute',
+    'metrics:read',
+  ]);
   const [mintedToken, setMintedToken] = useState<string | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
 
@@ -159,16 +178,39 @@ export function SsoConfigView({ currentUser, onUserProvisioned }: SsoConfigViewP
     }
   };
 
+  const toggleTokenScope = (scope: ApiTokenScope) => {
+    setTokenScopes((prev) =>
+      prev.includes(scope) ? prev.filter((s) => s !== scope) : [...prev, scope]
+    );
+  };
+
   const handleCreateToken = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!tokenName.trim()) return;
+    if (tokenScopes.length === 0) {
+      setError('请至少选择一个 API Token 作用域。');
+      return;
+    }
     setError(null);
     setMintedToken(null);
     try {
-      const res = await api.createToken(tokenName.trim(), tokenDays);
+      const res = await api.createToken(tokenName.trim(), tokenDays, tokenScopes);
       setMintedToken(res.token);
       setTokenName('');
       setTokens((prev) => [res.meta, ...prev]);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const handleRotateToken = async (id: string) => {
+    setError(null);
+    setMintedToken(null);
+    try {
+      const res = await api.rotateToken(id);
+      setMintedToken(res.token);
+      setTokens((prev) => [res.meta, ...prev.filter((t) => t.id !== id)]);
+      setMessage('Token 已轮换，旧凭证已立即吊销，请复制新 Token。');
     } catch (err) {
       setError((err as Error).message);
     }
@@ -470,6 +512,15 @@ export function SsoConfigView({ currentUser, onUserProvisioned }: SsoConfigViewP
                     {testResult}
                   </p>
                 )}
+
+                {config.enabled && (
+                  <a
+                    href="/api/auth/sso/login?redirect=1"
+                    className="w-full inline-flex items-center justify-center px-4 py-2 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg transition-colors"
+                  >
+                    发起真实 OIDC 登录校验（PKCE + JWKS）
+                  </a>
+                )}
               </div>
             </div>
           ) : (
@@ -491,32 +542,48 @@ export function SsoConfigView({ currentUser, onUserProvisioned }: SsoConfigViewP
                 </p>
               </div>
 
-              <form onSubmit={handleCreateToken} className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  required
-                  value={tokenName}
-                  onChange={(e) => setTokenName(e.target.value)}
-                  placeholder="用途名称，如 cursor-mcp"
-                  className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
-                />
-                <select
-                  value={tokenDays}
-                  onChange={(e) => setTokenDays(Number(e.target.value))}
-                  className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
-                >
-                  <option value={7}>7 天有效</option>
-                  <option value={30}>30 天有效</option>
-                  <option value={90}>90 天有效</option>
-                  <option value={0}>长期有效</option>
-                </select>
-                <button
-                  type="submit"
-                  className="inline-flex items-center gap-1 px-3.5 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg whitespace-nowrap cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  签发 Token
-                </button>
+              <form onSubmit={handleCreateToken} className="flex flex-col items-start lg:items-end gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    required
+                    value={tokenName}
+                    onChange={(e) => setTokenName(e.target.value)}
+                    placeholder="用途名称，如 cursor-mcp"
+                    className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                  <select
+                    value={tokenDays}
+                    onChange={(e) => setTokenDays(Number(e.target.value))}
+                    className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value={7}>7 天有效</option>
+                    <option value={30}>30 天有效</option>
+                    <option value={90}>90 天有效</option>
+                    <option value={0}>长期有效</option>
+                  </select>
+                  <button
+                    type="submit"
+                    className="inline-flex items-center gap-1 px-3.5 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg whitespace-nowrap cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    签发 Token
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600">
+                  <span className="text-slate-400">作用域：</span>
+                  {ALL_SCOPES.map((sc) => (
+                    <label key={sc} className="inline-flex items-center gap-1 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={tokenScopes.includes(sc)}
+                        onChange={() => toggleTokenScope(sc)}
+                        className="w-3.5 h-3.5 accent-blue-700"
+                      />
+                      <span>{SCOPE_LABELS[sc]}</span>
+                    </label>
+                  ))}
+                </div>
               </form>
             </div>
 
@@ -545,12 +612,13 @@ export function SsoConfigView({ currentUser, onUserProvisioned }: SsoConfigViewP
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse min-w-[600px]">
+                <table className="w-full text-left border-collapse min-w-[680px]">
                   <thead>
                     <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-600">
                       <th className="py-2.5 px-4">名称</th>
                       <th className="py-2.5 px-4">前缀</th>
                       <th className="py-2.5 px-4">所属用户 / 角色</th>
+                      <th className="py-2.5 px-4">作用域</th>
                       <th className="py-2.5 px-4">到期时间</th>
                       <th className="py-2.5 px-4 text-right">操作</th>
                     </tr>
@@ -563,10 +631,20 @@ export function SsoConfigView({ currentUser, onUserProvisioned }: SsoConfigViewP
                         <td className="py-3 px-4 text-slate-700">
                           {t.ownerName} · {ROLE_LABELS[t.ownerRole]}
                         </td>
+                        <td className="py-3 px-4 font-mono text-[11px] text-slate-600">
+                          {(t.scopes || ['semantics:read', 'sql:execute', 'metrics:read']).join(', ')}
+                        </td>
                         <td className="py-3 px-4 font-mono text-slate-500 tabular-nums">
                           {t.expiresAt ? t.expiresAt.slice(0, 10) : '长期'}
                         </td>
-                        <td className="py-3 px-4 text-right">
+                        <td className="py-3 px-4 text-right whitespace-nowrap space-x-3">
+                          <button
+                            type="button"
+                            onClick={() => handleRotateToken(t.id)}
+                            className="text-blue-700 hover:text-blue-900 font-medium cursor-pointer"
+                          >
+                            轮换
+                          </button>
                           <button
                             type="button"
                             onClick={() => handleRevokeToken(t.id)}

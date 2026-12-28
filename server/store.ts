@@ -6,6 +6,8 @@ import type {
   AutoOntologyRole,
   DataphinAccountType,
   DomainConfig,
+  PolicyChangeRecord,
+  PolicyVersionSnapshot,
   SimulatorOptions,
   UserProfile,
 } from '../src/types/governance.ts';
@@ -13,6 +15,25 @@ import {
   DEFAULT_SIMULATOR_OPTIONS,
   INITIAL_USERS,
 } from '../src/data/seed.ts';
+
+export type ApiTokenScope =
+  | 'semantics:read'
+  | 'sql:execute'
+  | 'metrics:read'
+  | 'ontology:propose';
+
+export const ALL_API_TOKEN_SCOPES: ApiTokenScope[] = [
+  'semantics:read',
+  'sql:execute',
+  'metrics:read',
+  'ontology:propose',
+];
+
+export const DEFAULT_API_TOKEN_SCOPES: ApiTokenScope[] = [
+  'semantics:read',
+  'sql:execute',
+  'metrics:read',
+];
 
 export interface ServerUserRecord extends UserProfile {
   source: 'local' | 'sso';
@@ -29,9 +50,12 @@ export interface ApiTokenRecord {
   prefix: string;
   tokenHash: string;
   ownerId: string;
+  scopes?: ApiTokenScope[];
   expiresAt: string | null;
   createdAt: string;
   lastUsedAt: string | null;
+  revokedAt?: string | null;
+  rotatedFromId?: string | null;
 }
 
 export interface SessionRecord {
@@ -80,6 +104,9 @@ export interface LlmProviderConfig {
 
 export interface PersistedState {
   adminClaimed: boolean;
+  policyVersion: string;
+  policyHistory: PolicyVersionSnapshot[];
+  policyChangeLogs: PolicyChangeRecord[];
   users: ServerUserRecord[];
   apiTokens: ApiTokenRecord[];
   sessions: SessionRecord[];
@@ -133,6 +160,9 @@ function createDefaultState(): PersistedState {
 
   return {
     adminClaimed: false,
+    policyVersion: 'p0',
+    policyHistory: [],
+    policyChangeLogs: [],
     users: seededUsers,
     apiTokens: [],
     sessions: [],
@@ -189,6 +219,16 @@ export function loadState(): PersistedState {
         memoryState = {
           ...defaults,
           ...parsed,
+          policyVersion: parsed.policyVersion || 'p0',
+          policyHistory: Array.isArray(parsed.policyHistory) ? parsed.policyHistory : [],
+          policyChangeLogs: Array.isArray(parsed.policyChangeLogs) ? parsed.policyChangeLogs : [],
+          simulatorOptions: {
+            ...defaults.simulatorOptions,
+            ...(parsed.simulatorOptions || {}),
+            enforceRlsPredicates: parsed.simulatorOptions?.enforceRlsPredicates ?? true,
+            defaultUnconfiguredColumnPolicy:
+              parsed.simulatorOptions?.defaultUnconfiguredColumnPolicy ?? 'deny',
+          },
           llmConfig: {
             ...defaults.llmConfig,
             ...(parsed.llmConfig || {}),
@@ -221,7 +261,8 @@ export function saveState(next: PersistedState): void {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
-  const tmpFile = ensureSafeDataPath(path.resolve(DATA_DIR, `governance-state.${process.pid}.tmp`));
+  const suffix = `${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  const tmpFile = ensureSafeDataPath(path.resolve(DATA_DIR, `governance-state.${suffix}.tmp`));
   fs.writeFileSync(tmpFile, JSON.stringify(next, null, 2), 'utf-8');
   fs.renameSync(tmpFile, safeFile);
 }

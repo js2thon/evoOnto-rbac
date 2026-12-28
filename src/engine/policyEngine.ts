@@ -450,13 +450,15 @@ export function evaluateMcpRequest(params: {
     };
   }
 
-  // Enforce Table & Column ACL ONLY when delegation is enabled (turning it off shows the exact privilege escalation!)
+  // Enforce Table, Column & RLS independently from JDBC delegation (turning off delegation alone does NOT disable RLS!)
+  const enforceRls = options.enforceRlsPredicates ?? true;
+  const defaultColPolicy = options.defaultUnconfiguredColumnPolicy ?? 'deny';
   const deniedTables: string[] = [];
   const deniedColumns: string[] = [];
   const maskedColumns: string[] = [];
   const appliedRowFilters: string[] = [];
 
-  if (options.enableJdbcDelegation) {
+  if (enforceRls) {
     for (const tbl of matchedTables) {
       const policy = findTablePolicy(user, tbl);
       if (!policy || !policy.visible) {
@@ -515,7 +517,8 @@ export function evaluateMcpRequest(params: {
         referencedTables: matchedTables.map((t) => t.fullName),
         referencedColumns: parsed.columns,
         jdbcUrlMasked,
-        delegationEnabled: true,
+        delegationEnabled: options.enableJdbcDelegation,
+        rlsEnforced: true,
         accountType: user.accountType,
         delegationUid: user.delegationUid,
         decision: 'deny',
@@ -523,7 +526,7 @@ export function evaluateMcpRequest(params: {
         httpStatus: 403,
         visibleTables,
         hiddenTables,
-      hiddenColumns,
+        hiddenColumns,
         strippedSampleColumns,
         maskedColumns: [],
         deniedColumns: [],
@@ -546,7 +549,8 @@ export function evaluateMcpRequest(params: {
         : primaryTable.columns.map((c) => c.name);
 
     for (const colName of requestedCols) {
-      const access: ColumnAccess = primaryPolicy?.columns[colName] ?? 'allow';
+      const explicit = primaryPolicy?.columns[colName];
+      const access: ColumnAccess = explicit ?? defaultColPolicy;
       if (access === 'deny') {
         deniedColumns.push(colName);
       } else if (access === 'mask') {
@@ -563,7 +567,7 @@ export function evaluateMcpRequest(params: {
         summary: `拦截到未授权字段：${deniedColumns.join('、')}`,
         details: [
           reason,
-          '建议：在 Dataphin 管理中心申请字段权限，或引导用户改用脱敏汇总指标。',
+          '建议：在权限策略中显式授权字段，或引导用户改用脱敏汇总指标。',
         ],
       });
       steps.push({
@@ -594,7 +598,8 @@ export function evaluateMcpRequest(params: {
         referencedTables: matchedTables.map((t) => t.fullName),
         referencedColumns: requestedCols,
         jdbcUrlMasked,
-        delegationEnabled: true,
+        delegationEnabled: options.enableJdbcDelegation,
+        rlsEnforced: true,
         accountType: user.accountType,
         delegationUid: user.delegationUid,
         decision: 'deny',
@@ -602,7 +607,7 @@ export function evaluateMcpRequest(params: {
         httpStatus: 403,
         visibleTables,
         hiddenTables,
-      hiddenColumns,
+        hiddenColumns,
         strippedSampleColumns,
         maskedColumns,
         deniedColumns,
@@ -633,7 +638,7 @@ export function evaluateMcpRequest(params: {
   const totalSourceRows = primaryTable.rows.length;
 
   let filteredRows = [...primaryTable.rows];
-  if (options.enableJdbcDelegation && primaryPolicy?.rowRule) {
+  if (enforceRls && primaryPolicy?.rowRule) {
     const rule = primaryPolicy.rowRule;
     filteredRows = filteredRows.filter((row) =>
       rule.values.includes(String(row[rule.column] ?? ''))
@@ -645,10 +650,8 @@ export function evaluateMcpRequest(params: {
     for (const colName of resultColumns) {
       const colDef = primaryTable.columns.find((c) => c.name === colName);
       const rawVal = row[colName];
-      if (
-        options.enableJdbcDelegation &&
-        primaryPolicy?.columns[colName] === 'mask'
-      ) {
+      const effectiveAccess = primaryPolicy?.columns[colName] ?? defaultColPolicy;
+      if (enforceRls && effectiveAccess === 'mask') {
         out[colName] = formatMaskValue(rawVal, colDef?.maskStrategy);
       } else {
         out[colName] = rawVal;
@@ -658,45 +661,47 @@ export function evaluateMcpRequest(params: {
   });
 
   const emptyDueToRls =
-    options.enableJdbcDelegation &&
+    enforceRls &&
     Boolean(primaryPolicy?.rowRule) &&
     finalRows.length === 0 &&
     totalSourceRows > 0;
 
-  const hasRlsFilter = options.enableJdbcDelegation && appliedRowFilters.length > 0;
-  const hasMasking = options.enableJdbcDelegation && maskedColumns.length > 0;
+  const hasRlsFilter = enforceRls && appliedRowFilters.length > 0;
+  const hasMasking = enforceRls && maskedColumns.length > 0;
   const isDelegationOffRisk = !options.enableJdbcDelegation;
 
   const effectiveSql =
-    options.enableJdbcDelegation && primaryPolicy?.rowRule
-      ? `${sql.trim().replace(/;$/, '')}\n/* Dataphin 引擎自动注入行级过滤 */\nWHERE ${primaryPolicy.rowRule.column} ${
+    enforceRls && primaryPolicy?.rowRule
+      ? `${sql.trim().replace(/;$/, '')}\n/* 网关强制注入行级过滤 (RLS) */\nWHERE ${primaryPolicy.rowRule.column} ${
           primaryPolicy.rowRule.operator === 'IN'
             ? `IN (${primaryPolicy.rowRule.values.map((v) => `'${v}'`).join(', ')})`
             : `= '${primaryPolicy.rowRule.values[0]}'`
         }`
       : sql.trim();
 
-  const decision: DecisionStatus = isDelegationOffRisk
+  const decision: DecisionStatus = !enforceRls || isDelegationOffRisk
     ? 'filtered'
     : hasRlsFilter || hasMasking
       ? 'filtered'
       : 'allow';
 
-  const decisionReason = isDelegationOffRisk
-    ? '警告：已关闭 JDBC 代理模式！本次以平台公共 AK 执行，未触发行/列级隔离，返回了全量明文数据。'
-    : emptyDueToRls
-      ? `行级权限已生效（${appliedRowFilters.join('；')}），但当前用户无匹配数据行（返回 0 行，非业务无数据）。`
-      : hasRlsFilter && hasMasking
-        ? `已按行级规则过滤（${appliedRowFilters.join('；')}）并对敏感字段脱敏（${maskedColumns.join('、')}）。`
-        : hasRlsFilter
-          ? `已按行级规则过滤（${appliedRowFilters.join('；')}），从 ${totalSourceRows} 行中返回 ${finalRows.length} 行。`
-          : hasMasking
-            ? `已对敏感字段脱敏（${maskedColumns.join('、')}），共返回 ${finalRows.length} 行。`
-            : `权限校验全部通过，共返回 ${finalRows.length} 行。`;
+  const decisionReason = !enforceRls
+    ? '警告：已显式关闭 RLS 行级过滤策略！生产环境严禁关闭。'
+    : isDelegationOffRisk
+      ? '提醒：已关闭 JDBC 身份代理模式（使用平台公共 AK），但网关侧 RLS 与字段脱敏仍独立强制生效。'
+      : emptyDueToRls
+        ? `行级权限已生效（${appliedRowFilters.join('；')}），但当前用户无匹配数据行（返回 0 行，非业务无数据）。`
+        : hasRlsFilter && hasMasking
+          ? `已按行级规则过滤（${appliedRowFilters.join('；')}）并对敏感字段脱敏（${maskedColumns.join('、')}）。`
+          : hasRlsFilter
+            ? `已按行级规则过滤（${appliedRowFilters.join('；')}），从 ${totalSourceRows} 行中返回 ${finalRows.length} 行。`
+            : hasMasking
+              ? `已对敏感字段脱敏（${maskedColumns.join('、')}），共返回 ${finalRows.length} 行。`
+              : `权限校验全部通过，共返回 ${finalRows.length} 行。`;
 
   steps.push({
     step: 3,
-    title: 'SQL 安全校验（sqlglot AST 守卫）',
+    title: 'SQL 安全校验（AST + 投影血缘守卫）',
     status: parsed.hasSelectStar && !options.blockSelectStar ? 'filtered' : 'allow',
     summary: parsed.hasSelectStar
       ? '未开启禁 SELECT * 策略，已放行全列查询（不推荐用于汇总逻辑表）'
@@ -704,6 +709,7 @@ export function evaluateMcpRequest(params: {
     details: [
       `引用目标表：${matchedTables.map((t) => t.fullName).join('、')}`,
       `解析字段列表：${resultColumns.join(', ')}`,
+      `未配置字段默认策略：${defaultColPolicy}`,
     ],
   });
 
@@ -712,13 +718,13 @@ export function evaluateMcpRequest(params: {
     title: 'Dataphin JDBC 代理执行器',
     status: isDelegationOffRisk ? 'filtered' : 'allow',
     summary: isDelegationOffRisk
-      ? '以平台公共 AK 直连执行（风险：真实用户身份未透传）'
+      ? '以平台公共 AK 直连执行（网关 RLS 仍保持独立强制执行）'
       : `已携带 ${user.accountType}=${user.delegationUid} 通过代理模式执行`,
     details: [
       `JDBC URL（脱敏凭证）：${jdbcUrlMasked}`,
       ...(appliedRowFilters.length > 0
-        ? [`Dataphin 自动注入行级条件：${appliedRowFilters.join('；')}`]
-        : ['Dataphin 行级规则：当前用户拥有全量行视角']),
+        ? [`已强制注入行级条件：${appliedRowFilters.join('；')}`]
+        : ['行级规则：当前用户无额外行级过滤']),
     ],
   });
 
@@ -746,6 +752,7 @@ export function evaluateMcpRequest(params: {
     referencedColumns: resultColumns,
     jdbcUrlMasked,
     delegationEnabled: options.enableJdbcDelegation,
+    rlsEnforced: enforceRls,
     accountType: user.accountType,
     delegationUid: user.delegationUid,
     decision,

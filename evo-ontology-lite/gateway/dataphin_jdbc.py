@@ -75,13 +75,15 @@ class DataphinJdbcExecutor:
             if hasattr(cursor, "setQueryTimeout"):
                 try:
                     cursor.setQueryTimeout(self.timeout_sec)
-                except Exception:
-                    pass
+                except Exception as timeout_exc:
+                    logger.warning("dataphin_set_query_timeout_unsupported err=%s", timeout_exc)
             cursor.execute(sql)
             columns = [desc[0] for desc in (cursor.description or [])]
-            rows = cursor.fetchmany(self.max_rows)
+            fetched = cursor.fetchmany(self.max_rows + 1)
+            truncated = len(fetched) > self.max_rows
+            rows = fetched[: self.max_rows]
             records = [dict(zip(columns, row)) for row in rows]
-            return _format_result(columns, records, caller.delegation_uid)
+            return _format_result(columns, records, caller.delegation_uid, truncated=truncated)
         except SecurityGuardError:
             raise
         except Exception as exc:
@@ -92,6 +94,11 @@ class DataphinJdbcExecutor:
                 raise SecurityGuardError(
                     "Dataphin 数据权限拒绝：当前 SSO 账号无权访问请求的库表或字段。",
                     code="DATAPHIN_PERMISSION_DENIED",
+                ) from exc
+            if any(k in low for k in ("timeout", "timed out", "cancel")):
+                raise SecurityGuardError(
+                    "Dataphin 查询超时已终止，请缩小查询范围后重试。",
+                    code="DATAPHIN_TIMEOUT",
                 ) from exc
             raise RuntimeError("Dataphin 查询执行失败，请检查代理服务状态或联系管理员。") from exc
         finally:
@@ -107,13 +114,26 @@ class DataphinJdbcExecutor:
                     pass
             _JDBC_SEMAPHORE.release()
 
+    def health_check(self) -> dict[str, Any]:
+        return {
+            "backend": "dataphin",
+            "driver_jar_exists": os.path.exists(self.jar_path),
+            "max_rows": self.max_rows,
+            "timeout_sec": self.timeout_sec,
+            "max_concurrency": _MAX_CONCURRENT_JDBC,
+        }
+
 
 class SqliteReadOnlyExecutor:
     """Optional lightweight read-only SQLite executor for local smoke testing."""
 
-    def __init__(self, db_path: str) -> None:
+    def __init__(self, db_path: str, max_rows: int | None = None) -> None:
         self.db_path = Path(db_path).resolve()
-        self.max_rows = int(os.environ.get("DATAPHIN_MAX_ROWS", "500"))
+        self.max_rows = (
+            max(1, int(max_rows))
+            if max_rows is not None
+            else int(os.environ.get("DATAPHIN_MAX_ROWS", "500"))
+        )
 
     def execute_query(self, sql: str, caller: CallerContext) -> dict[str, Any]:
         if not self.db_path.is_file():
@@ -136,18 +156,33 @@ class SqliteReadOnlyExecutor:
             conn.set_authorizer(_authorizer)
             cursor = conn.execute(sql)
             columns = [desc[0] for desc in (cursor.description or [])]
-            fetched = cursor.fetchmany(self.max_rows)
-            records = [dict(zip(columns, row)) for row in fetched]
-            return _format_result(columns, records, caller.delegation_uid)
+            fetched = cursor.fetchmany(self.max_rows + 1)
+            truncated = len(fetched) > self.max_rows
+            records = [dict(zip(columns, row)) for row in fetched[: self.max_rows]]
+            return _format_result(columns, records, caller.delegation_uid, truncated=truncated)
         finally:
             conn.close()
 
+    def health_check(self) -> dict[str, Any]:
+        return {
+            "backend": "sqlite",
+            "db_exists": self.db_path.is_file(),
+            "max_rows": self.max_rows,
+        }
 
-def _format_result(columns: list[str], records: list[dict[str, Any]], uid: str) -> dict[str, Any]:
+
+def _format_result(
+    columns: list[str],
+    records: list[dict[str, Any]],
+    uid: str,
+    *,
+    truncated: bool = False,
+) -> dict[str, Any]:
     res: dict[str, Any] = {
         "columns": columns,
         "rows": records,
         "row_count": len(records),
+        "truncated": truncated,
         "delegation_uid": uid,
     }
     if not records:
@@ -155,4 +190,6 @@ def _format_result(columns: list[str], records: list[dict[str, Any]], uid: str) 
             "查询结果为空；若确认业务应有数据，可能命中了行级权限过滤，"
             "请联系管理员核对当前 SSO 账号的数据权限范围。"
         )
+    elif truncated:
+        res["notice"] = f"结果已按上限截断至 {len(records)} 行，建议追加过滤条件或聚合函数。"
     return res

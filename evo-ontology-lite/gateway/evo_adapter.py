@@ -194,13 +194,21 @@ class GuardedEvoOntology:
             if not tbl or not policy.is_table_allowed(tbl):
                 hidden_count += 1
                 continue
+            prop_key = f"{term_id}.{col}" if term_id and col else ""
+            map_id = str(m.get("id") or "").strip()
+            prop_mode = policy.property_mode(prop_key) if prop_key else "allow"
+            if prop_mode == "allow" and map_id:
+                prop_mode = policy.property_mode(map_id)
+            if prop_mode == "deny":
+                hidden_count += 1
+                continue
             if col and hide_denied_columns and policy.column_mode(tbl, col) == "deny":
                 hidden_count += 1
                 continue
 
             m_copy = dict(m)
             mode = policy.column_mode(tbl, col) if col else "allow"
-            if mode == "mask":
+            if mode == "mask" or prop_mode == "mask":
                 m_copy["masked_for_user"] = True
                 m_copy.pop("sample_values", None)
             elif disable_sensitive_samples and col and is_sensitive_column_name(col):

@@ -55,6 +55,12 @@ export interface SsoProviderConfig {
   updatedAt: string;
 }
 
+export type ApiTokenScope =
+  | 'semantics:read'
+  | 'sql:execute'
+  | 'metrics:read'
+  | 'ontology:propose';
+
 export interface ApiTokenMeta {
   id: string;
   name: string;
@@ -62,9 +68,52 @@ export interface ApiTokenMeta {
   ownerId: string;
   ownerName: string;
   ownerRole: AutoOntologyRole;
+  scopes?: ApiTokenScope[];
   expiresAt: string | null;
   createdAt: string;
   lastUsedAt: string | null;
+  rotatedFromId?: string | null;
+}
+
+export interface PolicyVersionSummary {
+  versionId: string;
+  label: string;
+  createdAt: string;
+  createdBy: string;
+  reason: string;
+  userCount: number;
+}
+
+export interface PolicyChangeLogItem {
+  id: string;
+  timestamp: string;
+  actorId: string;
+  actorName: string;
+  targetType: string;
+  targetId: string;
+  policyVersion: string;
+  summary: string;
+}
+
+export interface PolicyPreviewResult {
+  decision: 'allow' | 'filtered' | 'deny';
+  reason_code?: string;
+  policy_version?: string;
+  engine?: string;
+  effective_sql?: string;
+  referenced_tables?: string[];
+  masked_columns?: string[];
+  projection_masks?: {
+    outputColumn: string;
+    sourceTable: string;
+    sourceColumn: string;
+    mode: 'mask' | 'deny';
+    isDerived: boolean;
+  }[];
+  applied_row_filters?: string[];
+  enforce_rls?: boolean;
+  default_column_policy?: 'deny' | 'mask' | 'allow';
+  error?: string;
 }
 
 export interface FilteredCatalogTable {
@@ -186,12 +235,18 @@ export const api = {
       body: JSON.stringify({ claims, provisionUser }),
     }),
 
-  listTokens: () => requestJson<{ tokens: ApiTokenMeta[] }>('/api/tokens'),
-  createToken: (name: string, expiresDays: number) =>
+  listTokens: () =>
+    requestJson<{ tokens: ApiTokenMeta[]; availableScopes?: ApiTokenScope[] }>('/api/tokens'),
+  createToken: (name: string, expiresDays: number, scopes?: ApiTokenScope[]) =>
     requestJson<{ token: string; meta: ApiTokenMeta }>('/api/tokens', {
       method: 'POST',
-      body: JSON.stringify({ name, expiresDays }),
+      body: JSON.stringify({ name, expiresDays, scopes }),
     }),
+  rotateToken: (id: string) =>
+    requestJson<{ token: string; meta: ApiTokenMeta }>(
+      `/api/tokens/${encodeURIComponent(id)}/rotate`,
+      { method: 'POST' }
+    ),
   revokeToken: (id: string) =>
     requestJson<{ ok: boolean }>(`/api/tokens/${encodeURIComponent(id)}`, {
       method: 'DELETE',
@@ -274,6 +329,28 @@ export const api = {
   resetPolicies: () =>
     requestJson<{ users: AuthUser[]; options: SimulatorOptions }>('/api/policies/reset', {
       method: 'POST',
+    }),
+  getPolicyVersions: () =>
+    requestJson<{
+      activeVersion: string;
+      storageBackend: string;
+      history: PolicyVersionSummary[];
+      changeLogs: PolicyChangeLogItem[];
+    }>('/api/policies/versions'),
+  createPolicySnapshot: (label?: string, reason?: string) =>
+    requestJson<{ snapshot: PolicyVersionSummary; activeVersion: string }>(
+      '/api/policies/versions/snapshot',
+      { method: 'POST', body: JSON.stringify({ label, reason }) }
+    ),
+  rollbackPolicyVersion: (versionId: string) =>
+    requestJson<{ ok: boolean; activeVersion: string; rolledBackTo: string }>(
+      `/api/policies/versions/${encodeURIComponent(versionId)}/rollback`,
+      { method: 'POST' }
+    ),
+  previewPolicy: (payload: { sql: string; question?: string; userId?: string }) =>
+    requestJson<PolicyPreviewResult>('/api/policies/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   getOptions: () => requestJson<{ options: SimulatorOptions }>('/api/options'),

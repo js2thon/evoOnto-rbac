@@ -44,11 +44,13 @@ class TestEvoOntologyRbacFiltering(unittest.TestCase):
             allowed_tables={"dw_sales.dws_order_summary", "dw_sales.dim_customer_profile"},
             denied_tables={"dw_hr.dwd_employee_payroll"},
             column_access={
+                "dw_sales.dws_order_summary.gmv_amount": "allow",
                 "dw_sales.dws_order_summary.net_margin": "deny",
                 "dw_sales.dim_customer_profile.mobile": "mask",
             },
             mask_strategies={"dw_sales.dim_customer_profile.mobile": "partial"},
             default_table_policy="deny",
+            default_column_policy="deny",
         )
 
     def tearDown(self) -> None:
@@ -260,6 +262,178 @@ class TestPolicyStoreAndSqliteExecutor(unittest.TestCase):
         finally:
             os.environ.pop("AUTO_ONTOLOGY_INTERNAL_SIGNING_SECRET", None)
 
+    def test_hmac_v2_replay_and_key_rotation(self) -> None:
+        from gateway.ontology_guard import clear_nonce_cache_for_tests
+
+        clear_nonce_cache_for_tests()
+        os.environ["AUTO_ONTOLOGY_INTERNAL_SIGNING_KEYS"] = "k1:old-secret,k2:new-secret"
+        try:
+            ts = str(int(time.time()))
+            nonce = "nonce-test-001"
+            body = b'{"sql":"SELECT 1"}'
+            body_hash = hashlib.sha256(body).hexdigest()
+            payload = f"POST|/api/evo/preview|{body_hash}|u-1|viewer|SOURCE_USER_ID|EMP_1|{ts}|{nonce}".encode("utf-8")
+            sig = hmac.new(b"new-secret", payload, hashlib.sha256).hexdigest()
+            hdrs = {
+                "X-Auth-User-Id": "u-1",
+                "X-Auth-Role": "viewer",
+                "X-Dataphin-Account-Type": "SOURCE_USER_ID",
+                "X-Dataphin-Delegation-Uid": "EMP_1",
+                "X-Proxy-Timestamp": ts,
+                "X-Proxy-Nonce": nonce,
+                "X-Proxy-Key-Id": "k2",
+                "X-Proxy-Signature": sig,
+            }
+            ctx = verify_proxy_headers(hdrs, method="POST", path="/api/evo/preview", body_bytes=body)
+            self.assertEqual(ctx.user_id, "u-1")
+            # Replay with same nonce must fail
+            with self.assertRaises(SecurityGuardError):
+                verify_proxy_headers(hdrs, method="POST", path="/api/evo/preview", body_bytes=body)
+            # Body tamper must fail
+            with self.assertRaises(SecurityGuardError):
+                verify_proxy_headers(
+                    {**hdrs, "X-Proxy-Nonce": "nonce-test-002"},
+                    method="POST",
+                    path="/api/evo/preview",
+                    body_bytes=b'{"sql":"SELECT 2"}',
+                )
+        finally:
+            os.environ.pop("AUTO_ONTOLOGY_INTERNAL_SIGNING_KEYS", None)
+            clear_nonce_cache_for_tests()
+
+    def test_strict_user_matching_and_decoupled_rls_and_default_deny_columns(self) -> None:
+        state_file = self.tmpdir / "strict-state.json"
+        state_file.write_text(
+            json.dumps(
+                {
+                    "policyVersion": "p9",
+                    "simulatorOptions": {
+                        "enableJdbcDelegation": False,
+                        "enforceRlsPredicates": True,
+                        "defaultUnconfiguredColumnPolicy": "deny",
+                    },
+                    "users": [
+                        {
+                            "id": "u-exact",
+                            "email": "exact@corp.com",
+                            "delegationUid": "EMP_EXACT",
+                            "banned": False,
+                            "policies": {
+                                "dw_sales.dws_order_summary": {
+                                    "visible": True,
+                                    "columns": {"gmv_amount": "allow"},
+                                }
+                            },
+                        },
+                        {
+                            "id": "u-banned",
+                            "email": "banned@corp.com",
+                            "delegationUid": "EMP_BAN",
+                            "banned": True,
+                            "policies": {
+                                "dw_sales.dws_order_summary": {
+                                    "visible": True,
+                                    "columns": {"gmv_amount": "allow"},
+                                }
+                            },
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        store = GovernancePolicyStore(state_file)
+        opts = store.get_options()
+        # RLS stays enforced even when enableJdbcDelegation is False
+        self.assertTrue(opts["enforce_rls_predicates"])
+        self.assertEqual(opts["policy_version"], "p9")
+
+        # Delegation UID mismatch must fail closed
+        conflict = store.resolve_policy(CallerContext("u-exact", "viewer", "SOURCE_USER_ID", "EMP_WRONG"))
+        self.assertFalse(conflict.is_table_allowed("dw_sales.dws_order_summary"))
+
+        # Banned user must fail closed
+        banned = store.resolve_policy(CallerContext("u-banned", "viewer", "SOURCE_USER_ID", "EMP_BAN"))
+        self.assertFalse(banned.is_table_allowed("dw_sales.dws_order_summary"))
+
+        # Unconfigured column defaults to deny
+        exact = store.resolve_policy(CallerContext("u-exact", "viewer", "SOURCE_USER_ID", "EMP_EXACT"))
+        self.assertEqual(exact.column_mode("dw_sales.dws_order_summary", "gmv_amount"), "allow")
+        self.assertEqual(exact.column_mode("dw_sales.dws_order_summary", "new_secret_col"), "deny")
+
+    def test_projection_lineage_fallback_and_masking(self) -> None:
+        from gateway.ontology_guard import extract_projection_lineage_fallback, mask_result_rows
+
+        pol = UserDataPolicy(
+            allowed_tables={"dw_sales.dim_customer_profile"},
+            column_access={
+                "dw_sales.dim_customer_profile.mobile": "mask",
+                "dw_sales.dim_customer_profile.customer_name": "allow",
+            },
+            mask_strategies={"dw_sales.dim_customer_profile.mobile": "partial"},
+        )
+        sql = "SELECT customer_name, mobile AS contact, CONCAT(mobile, '!') AS phone_tag FROM dw_sales.dim_customer_profile"
+        pmap = extract_projection_lineage_fallback(sql, pol, ["dw_sales.dim_customer_profile"])
+        self.assertIn("contact", pmap)
+        self.assertIn("phone_tag", pmap)
+        rows = [{"customer_name": "Alice", "contact": "13812345678", "phone_tag": "13812345678!"}]
+        masked_rows, masked_cols = mask_result_rows(
+            rows,
+            pol,
+            ["dw_sales.dim_customer_profile"],
+            projection_mask_map=pmap,
+        )
+        self.assertIn("contact", masked_cols)
+        self.assertIn("phone_tag", masked_cols)
+        self.assertNotEqual(masked_rows[0]["contact"], "13812345678")
+        self.assertEqual(masked_rows[0]["phone_tag"], "[MASKED_EXPR]")
+
+    def test_audit_redaction_and_write_failure_counter_and_sqlite_truncation(self) -> None:
+        audit_file = self.tmpdir / "redact-audit.jsonl"
+        store = GovernancePolicyStore(self.state_file, audit_file)
+        caller = CallerContext("u-sales", "viewer", "SOURCE_USER_ID", "EMP_S01")
+        store.record_audit(
+            caller=caller,
+            action="execute_sql",
+            decision="allow",
+            reason_code="OK",
+            question="Bearer sk-abcdef1234567890 手机 13812345678",
+            detail="SELECT 1",
+            policy_version="p9",
+        )
+        entries = store.list_audit(limit=5)
+        self.assertNotIn("sk-abcdef1234567890", entries[0]["question"])
+        self.assertNotIn("13812345678", entries[0]["question"])
+        self.assertEqual(entries[0]["policy_version"], "p9")
+
+        # Point audit path at a directory to force write failure and verify counter increments
+        bad_store = GovernancePolicyStore(self.state_file, self.tmpdir)
+        bad_store.record_audit(caller=caller, action="x", decision="deny", reason_code="E")
+        self.assertGreaterEqual(bad_store.audit_write_failures, 1)
+
+        # Truncation flag when max_rows exceeded
+        executor = SqliteReadOnlyExecutor(str(self.db_file), max_rows=1)
+        res = executor.execute_query("SELECT order_id, gmv FROM orders", caller)
+        self.assertTrue(res["truncated"])
+        self.assertEqual(res["row_count"], 1)
+
+    def test_property_policy_hides_or_masks_mapping(self) -> None:
+        tmpdir2 = Path(tempfile.mkdtemp())
+        try:
+            ws2 = tmpdir2 / ".evoontology"
+            shutil.copytree(SAMPLE_WS, ws2)
+            evo2 = GuardedEvoOntology(ws2)
+            pol = UserDataPolicy(
+                allowed_tables={"dw_sales.dim_customer_profile"},
+                property_policies={"term_customer_mobile.mobile": "deny"},
+            )
+            res = evo2.browse_semantics("mobile", pol, limit=10)
+            ids = {i["id"] for i in res["items"]}
+            self.assertNotIn("map_customer_mobile", ids)
+        finally:
+            shutil.rmtree(tmpdir2, ignore_errors=True)
+
 
 @unittest.skipUnless(HAS_SQLGLOT, "sqlglot not installed in this container")
 class TestEvoSqlGuard(unittest.TestCase):
@@ -273,7 +447,7 @@ class TestEvoSqlGuard(unittest.TestCase):
         )
         with self.assertRaises(SecurityGuardError):
             validate_readonly_sql("SELECT * FROM dw_sales.dws_order_summary", pol)
-        sql, _, _ = validate_readonly_sql("SELECT gmv_amount FROM dw_sales.dws_order_summary", pol)
+        sql, _, _, _ = validate_readonly_sql("SELECT gmv_amount FROM dw_sales.dws_order_summary", pol)
         self.assertIn("华东", sql)
 
 

@@ -1,8 +1,14 @@
 import pg from 'pg';
-import type { DomainConfig, TablePolicy } from '../src/types/governance.ts';
+import type {
+  DomainConfig,
+  ProjectionMaskTrace,
+  TablePolicy,
+  UnconfiguredColumnPolicy,
+} from '../src/types/governance.ts';
 import { loadState, type ServerUserRecord } from './store.ts';
 import { isValidSqlIdentifier, lookupTablePolicy } from './policyMatch.ts';
 import { isDomainDenied, resolveTableDomain } from './semanticPolicy.ts';
+import { analyzeSqlLineage } from './sqlLineage.ts';
 
 const { Client } = pg;
 
@@ -15,12 +21,17 @@ const SQL_KEYWORDS = new Set([
   'except', 'fetch', 'for', 'window', 'as', 'select', 'from', 'set', 'values',
 ]);
 
+const MAX_SQL_LENGTH = 16_384;
+const MAX_JOIN_COUNT = 6;
+const MAX_SUBQUERY_DEPTH = 4;
+
 export interface GuardedPgQueryResult {
   executed_sql: string;
   columns: string[];
   rows: Record<string, unknown>[];
   row_count: number;
   masked_columns: string[];
+  projection_masks: ProjectionMaskTrace[];
   applied_row_filters: string[];
   referenced_tables: string[];
   truncated: boolean;
@@ -33,6 +44,8 @@ export interface PgGuardPlan {
   referencedTables: string[];
   maskedColumns: Set<string>;
   maskedByTable: Map<string, Set<string>>;
+  /** Maps output projection column name (lowercase) -> lineage mask metadata. */
+  projectionMaskMap: Map<string, ProjectionMaskTrace>;
   appliedRowFilters: string[];
 }
 
@@ -68,7 +81,6 @@ function maskCommentsAndStringsPreserveOffsets(sql: string): string {
   const n = sql.length;
 
   while (i < n) {
-    // Line comment --
     if (sql[i] === '-' && sql[i + 1] === '-') {
       while (i < n && sql[i] !== '\n') {
         chars[i] = ' ';
@@ -76,7 +88,6 @@ function maskCommentsAndStringsPreserveOffsets(sql: string): string {
       }
       continue;
     }
-    // Block comment /* ... */
     if (sql[i] === '/' && sql[i + 1] === '*') {
       chars[i] = ' ';
       chars[i + 1] = ' ';
@@ -92,7 +103,6 @@ function maskCommentsAndStringsPreserveOffsets(sql: string): string {
       }
       continue;
     }
-    // Single-quoted literal '...'
     if (sql[i] === "'") {
       chars[i] = ' ';
       i += 1;
@@ -130,7 +140,6 @@ function parseTableOccurrences(scrubbed: string, cteNames: Set<string>): TableOc
     const lowFull = schema ? `${schema}.${table}`.toLowerCase() : table.toLowerCase();
     if (!schema && cteNames.has(lowFull)) continue;
 
-    // Ignore table-valued functions like FROM generate_series(1, 10)
     const afterTableIdx = m.index + m[0].length;
     const rest = scrubbed.slice(afterTableIdx);
     if (!m[3] && /^\s*\(/.test(rest)) continue;
@@ -168,50 +177,35 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function isColumnReferencedForTable(
-  scrubbed: string,
-  col: string,
-  qualifiersForTable: Set<string>,
-  allKnownQualifiers: Set<string>,
-  hasMultipleTables: boolean
-): boolean {
-  const colEsc = escapeRegExp(col);
-
-  // 1. Explicitly qualified references like o.secret or public.orders.secret
-  for (const q of qualifiersForTable) {
-    const qRe = new RegExp(`\\b${escapeRegExp(q)}\\s*\\.\\s*"?${colEsc}"?\\b`, 'i');
-    if (qRe.test(scrubbed)) return true;
-  }
-
-  // 2. Unqualified column references (not preceded by "." and not a pure output alias after AS)
-  const bareRe = new RegExp(`(?<!\\.)\\b"?${colEsc}"?\\b`, 'gi');
-  let bm: RegExpExecArray | null;
-  while ((bm = bareRe.exec(scrubbed)) !== null) {
-    const before = scrubbed.slice(Math.max(0, bm.index - 8), bm.index);
-    if (/\bas\s+$/i.test(before) || /\.\s*$/.test(before)) continue;
-    const after = scrubbed.slice(bm.index + bm[0].length, bm.index + bm[0].length + 4);
-    if (/^\s*\./.test(after)) continue;
-    // Skip if identifier right before was another table alias with dot handled above
-    if (!hasMultipleTables || allKnownQualifiers.size === 0) {
-      return true;
-    }
-    // In multi-table queries, an unqualified column could belong to this table — fail-closed
-    return true;
-  }
-  return false;
+function inferMaskStrategy(colName: string): string {
+  const low = colName.toLowerCase();
+  if (low.includes('phone') || low.includes('mobile') || low.includes('tel')) return 'phone';
+  if (low.includes('email') || low.includes('mail')) return 'email';
+  if (low.includes('id_card') || low.includes('idcard') || low.includes('ssn')) return 'id_card';
+  if (low.includes('salary') || low.includes('payroll') || low.includes('wage')) return 'currency';
+  return 'partial';
 }
 
 /**
- * Pure, testable SQL policy guard + parameterized PostgreSQL RLS rewriter.
+ * Pure, testable SQL policy guard + projection-lineage masker + parameterized PostgreSQL RLS rewriter.
  */
 export function buildGuardedPgQueryPlan(
   rawSql: string,
   user: ServerUserRecord,
-  options: { blockSelectStar: boolean; maxRows?: number; domainConfig?: DomainConfig | null }
+  options: {
+    blockSelectStar: boolean;
+    maxRows?: number;
+    domainConfig?: DomainConfig | null;
+    enforceRlsPredicates?: boolean;
+    defaultUnconfiguredColumnPolicy?: UnconfiguredColumnPolicy;
+  }
 ): PgGuardPlan {
   const sql = String(rawSql || '').trim().replace(/;+\s*$/, '');
   if (!sql) {
     throw createGuardError('SQL 语句不能为空。', 400);
+  }
+  if (sql.length > MAX_SQL_LENGTH) {
+    throw createGuardError(`安全拦截：SQL 长度超出限制（最大 ${MAX_SQL_LENGTH} 字符）。`, 400);
   }
 
   const scrubbed = maskCommentsAndStringsPreserveOffsets(sql);
@@ -225,7 +219,16 @@ export function buildGuardedPgQueryPlan(
     throw createGuardError('安全拦截：检测到禁止的写操作或危险函数关键字。', 403);
   }
 
-  const hasSelectStar = /\bselect\s+(?:distinct\s+)?(?:[a-zA-Z_][\w]*\.)?\*/i.test(scrubbed);
+  const lineage = analyzeSqlLineage(sql);
+  if (lineage.joinCount > MAX_JOIN_COUNT) {
+    throw createGuardError(`安全拦截：JOIN 数量超出上限（最大 ${MAX_JOIN_COUNT}）。`, 403);
+  }
+  if (lineage.maxSubqueryDepth > MAX_SUBQUERY_DEPTH) {
+    throw createGuardError(`安全拦截：子查询嵌套深度超出上限（最大 ${MAX_SUBQUERY_DEPTH}）。`, 403);
+  }
+
+  const hasSelectStar =
+    lineage.hasSelectStar || /\bselect\s+(?:distinct\s+)?(?:[a-zA-Z_][\w]*\.)?\*/i.test(scrubbed);
   if (options.blockSelectStar && hasSelectStar) {
     throw createGuardError('安全拦截：已开启禁止 SELECT * 策略，请显式指定授权字段。', 403);
   }
@@ -245,6 +248,7 @@ export function buildGuardedPgQueryPlan(
 
   const maskedColumns = new Set<string>();
   const maskedByTable = new Map<string, Set<string>>();
+  const projectionMaskMap = new Map<string, ProjectionMaskTrace>();
   const appliedRowFilters: string[] = [];
   const params: unknown[] = [];
 
@@ -257,28 +261,33 @@ export function buildGuardedPgQueryPlan(
       referencedTables,
       maskedColumns,
       maskedByTable,
+      projectionMaskMap,
       appliedRowFilters,
     };
   }
 
-  const allKnownQualifiers = new Set<string>();
-  const qualifiersByTable = new Map<string, Set<string>>();
+  const stateOpts = loadState().simulatorOptions;
+  const defaultColPolicy: UnconfiguredColumnPolicy =
+    options.defaultUnconfiguredColumnPolicy ||
+    stateOpts?.defaultUnconfiguredColumnPolicy ||
+    'deny';
+  // RLS enforcement is decoupled from enableJdbcDelegation and defaults to true (fail-closed)
+  const enforceRls = options.enforceRlsPredicates ?? stateOpts?.enforceRlsPredicates ?? true;
+
+  const qualifierToTables = new Map<string, Set<string>>();
+  const policyByTable = new Map<string, TablePolicy>();
+  const effectiveDomainConfig = options.domainConfig ?? loadState().domainConfig;
+
   for (const occ of occurrences) {
-    const set = qualifiersByTable.get(occ.lowFull) || new Set<string>();
-    set.add(occ.table.toLowerCase());
-    set.add(occ.lowFull);
-    if (occ.alias) {
-      set.add(occ.alias.toLowerCase());
-      allKnownQualifiers.add(occ.alias.toLowerCase());
+    const qKeys = [occ.table.toLowerCase(), occ.lowFull];
+    if (occ.alias) qKeys.push(occ.alias.toLowerCase());
+    for (const qk of qKeys) {
+      const set = qualifierToTables.get(qk) || new Set<string>();
+      set.add(occ.lowFull);
+      qualifierToTables.set(qk, set);
     }
-    allKnownQualifiers.add(occ.table.toLowerCase());
-    qualifiersByTable.set(occ.lowFull, set);
   }
 
-  const policyByTable = new Map<string, TablePolicy>();
-  const hasMultipleTables = referencedTables.length > 1;
-
-  const effectiveDomainConfig = options.domainConfig ?? loadState().domainConfig;
   for (const tbl of referencedTables) {
     const tblDomain = resolveTableDomain(tbl, effectiveDomainConfig).domain;
     if (tblDomain && isDomainDenied(user, tblDomain)) {
@@ -293,82 +302,181 @@ export function buildGuardedPgQueryPlan(
     }
     policyByTable.set(tbl, policy);
 
-    const deniedCols: string[] = [];
-    const tableMasks = new Set<string>();
-    const qualifiers = qualifiersByTable.get(tbl) || new Set<string>([tbl]);
+    const deniedCols = Object.entries(policy.columns || {})
+      .filter(([, access]) => access === 'deny')
+      .map(([col]) => col.trim().toLowerCase())
+      .filter((col) => isValidSqlIdentifier(col));
 
-    for (const [colRaw, access] of Object.entries(policy.columns || {})) {
-      const col = colRaw.trim().toLowerCase();
-      if (!isValidSqlIdentifier(col)) continue;
-      if (access === 'deny') {
-        deniedCols.push(col);
-        if (isColumnReferencedForTable(scrubbed, col, qualifiers, allKnownQualifiers, hasMultipleTables)) {
-          throw createGuardError(`权限拒绝 (403)：当前用户无权查询字段 ${tbl}.${col}。`, 403);
-        }
-      } else if (access === 'mask') {
-        if (isColumnReferencedForTable(scrubbed, col, qualifiers, allKnownQualifiers, hasMultipleTables)) {
-          tableMasks.add(col);
-          maskedColumns.add(col);
-        }
-      }
-    }
-
-    // Even if blockSelectStar is off, fail-closed on SELECT * when the table contains denied columns
     if (hasSelectStar && deniedCols.length > 0) {
       throw createGuardError(
         `权限拒绝 (403)：表 ${tbl} 存在受限字段（${deniedCols.join('、')}），禁止使用 SELECT *，请显式指定授权字段。`,
         403
       );
     }
-
-    if (tableMasks.size > 0) {
-      maskedByTable.set(tbl, tableMasks);
+    if (hasSelectStar && defaultColPolicy === 'deny') {
+      throw createGuardError(
+        `权限拒绝 (403)：已启用新字段默认拒绝策略，表 ${tbl} 禁止使用 SELECT *，请显式列出授权字段。`,
+        403
+      );
     }
   }
 
-  // Build parameterized RLS CTEs for every referenced table that has a rowRule
+  // Helper: resolve access mode for a physical column on a specific table
+  const resolveColAccess = (
+    tbl: string,
+    colName: string
+  ): { mode: 'allow' | 'mask' | 'deny'; explicit: boolean } => {
+    const pol = policyByTable.get(tbl);
+    const cols = pol?.columns || {};
+    const target = colName.toLowerCase();
+    for (const [k, v] of Object.entries(cols)) {
+      if (k.trim().toLowerCase() === target) {
+        if (v === 'allow' || v === 'mask' || v === 'deny') {
+          return { mode: v, explicit: true };
+        }
+      }
+    }
+    return { mode: defaultColPolicy, explicit: false };
+  };
+
+  // Helper: candidate tables for a column ref
+  const targetTablesForRef = (qualifier: string | null): string[] => {
+    if (qualifier) {
+      const mapped = qualifierToTables.get(qualifier.toLowerCase());
+      if (mapped && mapped.size > 0) return Array.from(mapped);
+      // Could be a CTE alias; inspect all referenced physical tables (fail-closed)
+      if (cteNames.has(qualifier.toLowerCase())) return referencedTables;
+    }
+    return referencedTables;
+  };
+
+  // 1) Check ALL column references across SELECT/WHERE/ON/GROUP BY/HAVING/ORDER BY
+  for (const ref of lineage.allColumnRefs) {
+    if (cteNames.has(ref.column.toLowerCase())) continue;
+    const targets = targetTablesForRef(ref.qualifier);
+
+    // For unqualified columns in multi-table JOINs, check if ANY table explicitly configures this column.
+    // A column explicitly allowed on table A shouldn't fail simply because table B doesn't have that column.
+    const explicitMatches = targets
+      .map((tbl) => ({ tbl, ...resolveColAccess(tbl, ref.column) }))
+      .filter((r) => r.explicit);
+
+    if (explicitMatches.length > 0) {
+      // Explicit deny ALWAYS wins across ambiguous unqualified matches
+      for (const m of explicitMatches) {
+        if (m.mode === 'deny') {
+          throw createGuardError(
+            `权限拒绝 (403)：当前用户无权查询字段 ${m.tbl}.${ref.column}。`,
+            403
+          );
+        }
+        if (m.mode === 'mask') {
+          maskedColumns.add(ref.column);
+          const set = maskedByTable.get(m.tbl) || new Set<string>();
+          set.add(ref.column);
+          maskedByTable.set(m.tbl, set);
+        }
+      }
+    } else {
+      // Unconfigured column anywhere in target tables -> apply defaultUnconfiguredColumnPolicy (default 'deny')
+      if (defaultColPolicy === 'deny') {
+        throw createGuardError(
+          `权限拒绝 (403)：字段「${ref.column}」尚未在表权限策略中显式授权（默认拒绝）。`,
+          403
+        );
+      }
+      if (defaultColPolicy === 'mask') {
+        maskedColumns.add(ref.column);
+        for (const tbl of targets) {
+          const set = maskedByTable.get(tbl) || new Set<string>();
+          set.add(ref.column);
+          maskedByTable.set(tbl, set);
+        }
+      }
+    }
+  }
+
+  // 2) Build exact OUTPUT projection mask map (prevents `SELECT mobile AS contact`, `CONCAT(mobile, '') AS c`, `CASE WHEN ...`)
+  for (const proj of lineage.projections) {
+    if (!proj.outputName) continue;
+    const outKey = proj.outputName.toLowerCase();
+    for (const sc of proj.sourceCols) {
+      const targets = targetTablesForRef(sc.qualifier);
+      const explicitMatches = targets
+        .map((tbl) => ({ tbl, ...resolveColAccess(tbl, sc.column) }))
+        .filter((r) => r.explicit);
+
+      const maskedMatch =
+        explicitMatches.find((m) => m.mode === 'mask') ||
+        (explicitMatches.length === 0 && defaultColPolicy === 'mask'
+          ? { tbl: targets[0], mode: 'mask' as const, explicit: false }
+          : undefined);
+
+      if (maskedMatch) {
+        const existing = projectionMaskMap.get(outKey);
+        const isDerived = Boolean(proj.isDerived || existing?.derived);
+        projectionMaskMap.set(outKey, {
+          outputColumn: outKey,
+          sourceColumn: sc.column,
+          table: maskedMatch.tbl,
+          derived: isDerived,
+          strategy: isDerived ? 'redact_derived' : inferMaskStrategy(sc.column),
+        });
+        maskedColumns.add(sc.column);
+        if (maskedMatch.tbl) {
+          const set = maskedByTable.get(maskedMatch.tbl) || new Set<string>();
+          set.add(sc.column);
+          maskedByTable.set(maskedMatch.tbl, set);
+        }
+        if (isDerived) break; // Strictest protection already applied
+      }
+    }
+  }
+
+  // 3) Build parameterized RLS CTEs for every referenced table that has a rowRule (independent of JDBC delegation!)
   const rlsCtes: string[] = [];
   const cteByTable = new Map<string, string>();
   let cteIdx = 0;
 
-  for (const tbl of referencedTables) {
-    const policy = policyByTable.get(tbl);
-    const rule = policy?.rowRule;
-    if (!rule || !Array.isArray(rule.values) || rule.values.length === 0) continue;
+  if (enforceRls) {
+    for (const tbl of referencedTables) {
+      const policy = policyByTable.get(tbl);
+      const rule = policy?.rowRule;
+      if (!rule || !Array.isArray(rule.values) || rule.values.length === 0) continue;
 
-    const colName = String(rule.column || '').trim();
-    if (!isValidSqlIdentifier(colName)) {
-      throw createGuardError(`安全拦截：表 ${tbl} 的行级权限字段名非法。`, 403);
+      const colName = String(rule.column || '').trim();
+      if (!isValidSqlIdentifier(colName)) {
+        throw createGuardError(`安全拦截：表 ${tbl} 的行级权限字段名非法。`, 403);
+      }
+
+      const occ = occurrences.find((o) => o.lowFull === tbl)!;
+      const qualifiedSource = occ.schema
+        ? `${quoteIdent(occ.schema)}.${quoteIdent(occ.table)}`
+        : quoteIdent(occ.table);
+
+      let predicateSql: string;
+      let displayPredicate: string;
+      const op = String(rule.operator || '=').toUpperCase();
+
+      if (op === 'IN') {
+        params.push(rule.values.map((v) => String(v)));
+        predicateSql = `${quoteIdent(colName)}::text = ANY($${params.length}::text[])`;
+        displayPredicate = `${colName} IN (${rule.values.map((v) => `'${String(v).replace(/'/g, "''")}'`).join(', ')})`;
+      } else {
+        params.push(String(rule.values[0]));
+        predicateSql = `${quoteIdent(colName)}::text = $${params.length}`;
+        displayPredicate = `${colName} = '${String(rule.values[0]).replace(/'/g, "''")}'`;
+      }
+
+      const cteName = `_evo_rls_${cteIdx++}`;
+      cteByTable.set(tbl, cteName);
+      rlsCtes.push(`${quoteIdent(cteName)} AS (SELECT * FROM ${qualifiedSource} WHERE ${predicateSql})`);
+      appliedRowFilters.push(`${tbl}.${displayPredicate}`);
     }
-
-    const occ = occurrences.find((o) => o.lowFull === tbl)!;
-    const qualifiedSource = occ.schema
-      ? `${quoteIdent(occ.schema)}.${quoteIdent(occ.table)}`
-      : quoteIdent(occ.table);
-
-    let predicateSql: string;
-    let displayPredicate: string;
-    const op = String(rule.operator || '=').toUpperCase();
-
-    if (op === 'IN') {
-      params.push(rule.values.map((v) => String(v)));
-      predicateSql = `${quoteIdent(colName)}::text = ANY($${params.length}::text[])`;
-      displayPredicate = `${colName} IN (${rule.values.map((v) => `'${String(v).replace(/'/g, "''")}'`).join(', ')})`;
-    } else {
-      params.push(String(rule.values[0]));
-      predicateSql = `${quoteIdent(colName)}::text = $${params.length}`;
-      displayPredicate = `${colName} = '${String(rule.values[0]).replace(/'/g, "''")}'`;
-    }
-
-    const cteName = `_evo_rls_${cteIdx++}`;
-    cteByTable.set(tbl, cteName);
-    rlsCtes.push(`${quoteIdent(cteName)} AS (SELECT * FROM ${qualifiedSource} WHERE ${predicateSql})`);
-    appliedRowFilters.push(`${tbl}.${displayPredicate}`);
   }
 
   let bodySql = sql;
   if (rlsCtes.length > 0) {
-    // Rewrite table occurrences from back-to-front so offsets stay valid
     const sorted = [...occurrences]
       .filter((o) => cteByTable.has(o.lowFull))
       .sort((a, b) => b.tableStart - a.tableStart);
@@ -381,7 +489,6 @@ export function buildGuardedPgQueryPlan(
       bodySql = bodySql.slice(0, occ.tableStart) + replacement + bodySql.slice(occ.tableEnd);
     }
 
-    // Also rewrite schema.table.col references for RLS-shadowed tables to alias.col (or table.col)
     for (const tbl of cteByTable.keys()) {
       if (!tbl.includes('.')) continue;
       const [schemaPart, tablePart] = tbl.split('.');
@@ -423,34 +530,67 @@ export function buildGuardedPgQueryPlan(
     referencedTables,
     maskedColumns,
     maskedByTable,
+    projectionMaskMap,
     appliedRowFilters,
   };
 }
 
-function maskCellValue(colName: string, val: unknown): unknown {
+export function maskCellValue(colName: string, val: unknown, strategy?: string): unknown {
   if (val === null || val === undefined) return val;
+  if (strategy === 'redact_derived') return '[MASKED_EXPR]';
   const s = String(val);
-  const low = colName.toLowerCase();
-  if (low.includes('phone') || low.includes('mobile') || low.includes('tel')) {
+  const effectiveStrategy = strategy || inferMaskStrategy(colName);
+  if (effectiveStrategy === 'phone') {
     return s.length >= 7 ? `${s.slice(0, 3)}****${s.slice(-4)}` : '***';
   }
-  if (low.includes('email') || low.includes('mail')) {
+  if (effectiveStrategy === 'email') {
     const at = s.indexOf('@');
     return at > 1 ? `${s.slice(0, 2)}***${s.slice(at)}` : '***';
   }
-  if (low.includes('id_card') || low.includes('idcard') || low.includes('ssn')) {
+  if (effectiveStrategy === 'id_card') {
     return s.length >= 8 ? `${s.slice(0, 4)}********${s.slice(-4)}` : '***';
   }
-  if (low.includes('salary') || low.includes('payroll') || low.includes('wage')) {
+  if (effectiveStrategy === 'currency') {
     return '***';
   }
   return s.length > 4 ? `${s.slice(0, 2)}***` : '***';
 }
 
+export function applyProjectionMasking(
+  columns: string[],
+  rows: Record<string, unknown>[],
+  plan: Pick<PgGuardPlan, 'maskedColumns' | 'projectionMaskMap'>
+): { rows: Record<string, unknown>[]; appliedMasks: string[] } {
+  const appliedMasks = new Set<string>();
+  const out = rows.map((row) => {
+    const copy: Record<string, unknown> = {};
+    for (const col of columns) {
+      const low = col.toLowerCase();
+      const projMask = plan.projectionMaskMap.get(low);
+      if (projMask) {
+        copy[col] = maskCellValue(projMask.sourceColumn, row[col], projMask.strategy);
+        appliedMasks.add(col);
+      } else if (plan.maskedColumns.has(low)) {
+        copy[col] = maskCellValue(col, row[col]);
+        appliedMasks.add(col);
+      } else {
+        copy[col] = row[col];
+      }
+    }
+    return copy;
+  });
+  return { rows: out, appliedMasks: Array.from(appliedMasks) };
+}
+
 export async function executeGuardedPostgresQuery(
   rawSql: string,
   user: ServerUserRecord,
-  options: { blockSelectStar: boolean; maxRows?: number }
+  options: {
+    blockSelectStar: boolean;
+    maxRows?: number;
+    enforceRlsPredicates?: boolean;
+    defaultUnconfiguredColumnPolicy?: UnconfiguredColumnPolicy;
+  }
 ): Promise<GuardedPgQueryResult> {
   const connUrl = (process.env.PG_ONTOLOGY_URL || '').trim();
   if (!connUrl) {
@@ -476,28 +616,19 @@ export async function executeGuardedPostgresQuery(
     const columns = result.fields.map((f) => f.name);
     const truncated = result.rows.length > maxRows;
     const rawRows = truncated ? result.rows.slice(0, maxRows) : result.rows;
-    const appliedMasks = new Set<string>();
 
-    const rows = rawRows.map((row) => {
-      const copy: Record<string, unknown> = {};
-      for (const col of columns) {
-        const low = col.toLowerCase();
-        if (user.role !== 'admin' && plan.maskedColumns.has(low)) {
-          copy[col] = maskCellValue(col, row[col]);
-          appliedMasks.add(col);
-        } else {
-          copy[col] = row[col];
-        }
-      }
-      return copy;
-    });
+    const { rows, appliedMasks } =
+      user.role !== 'admin'
+        ? applyProjectionMasking(columns, rawRows, plan)
+        : { rows: rawRows, appliedMasks: [] };
 
     return {
       executed_sql: plan.displaySql,
       columns,
       rows,
       row_count: rows.length,
-      masked_columns: Array.from(appliedMasks),
+      masked_columns: appliedMasks,
+      projection_masks: Array.from(plan.projectionMaskMap.values()),
       applied_row_filters: plan.appliedRowFilters,
       referenced_tables: plan.referencedTables,
       truncated,

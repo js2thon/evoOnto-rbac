@@ -20,6 +20,9 @@ import type {
   TablePolicy,
 } from './src/types/governance.ts';
 import {
+  ALL_API_TOKEN_SCOPES,
+  type ApiTokenScope,
+  DEFAULT_API_TOKEN_SCOPES,
   type ServerUserRecord,
   type SsoProviderConfig,
   hashPassword,
@@ -53,7 +56,7 @@ import {
   type ExternalOntologyFormat,
   parseExternalOntology,
 } from './server/ontologyImporter.ts';
-import { executeGuardedPostgresQuery } from './server/pgQueryExecutor.ts';
+import { buildGuardedPgQueryPlan, executeGuardedPostgresQuery } from './server/pgQueryExecutor.ts';
 import { lookupTablePolicy } from './server/policyMatch.ts';
 import {
   isTableAllowedWithDomain,
@@ -87,6 +90,17 @@ import {
   listAuthorizedMetrics,
   type MetricQueryInput,
 } from './server/metricQuery.ts';
+import {
+  exchangeAndVerifyOidcCallback,
+  mapOidcClaimsToRole,
+  startOidcAuthorization,
+} from './server/oidcService.ts';
+import {
+  capturePolicySnapshot,
+  recordPolicyChange,
+  redactSensitiveText,
+} from './server/auditHelpers.ts';
+import { isPgGovernanceEnabled } from './server/pgGovernanceStore.ts';
 
 dotenv.config();
 
@@ -95,12 +109,39 @@ const INTERNAL_SIGNING_SECRET =
   process.env.AUTO_ONTOLOGY_INTERNAL_SIGNING_SECRET ||
   crypto.randomBytes(32).toString('hex');
 
+const INTERNAL_SIGNING_KEY_ID = (process.env.AUTO_ONTOLOGY_INTERNAL_SIGNING_KEY_ID || 'v1').trim();
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const LOGIN_RATE_LIMIT_MAX = 10;
+const TOKEN_RATE_LIMIT_MAX = Number(process.env.API_TOKEN_RATE_LIMIT_PER_MIN || 60);
+
+const rateBuckets = new Map<string, number[]>();
+
+function checkRateLimit(bucketKey: string, maxPerMin: number): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const windowStart = now - 60_000;
+  const recent = (rateBuckets.get(bucketKey) || []).filter((ts) => ts > windowStart);
+  if (recent.length >= maxPerMin) {
+    const oldest = recent[0] || now;
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + 60_000 - now) / 1000));
+    rateBuckets.set(bucketKey, recent);
+    return { allowed: false, retryAfterSec };
+  }
+  recent.push(now);
+  rateBuckets.set(bucketKey, recent);
+  if (rateBuckets.size > 5000) {
+    for (const [k, v] of rateBuckets.entries()) {
+      if (v.every((t) => t <= windowStart)) rateBuckets.delete(k);
+    }
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
 
 interface ResolvedCaller {
   user: ServerUserRecord;
   authMethod: AuthMethod;
   isApiToken: boolean;
+  tokenId?: string;
+  tokenScopes?: ApiTokenScope[];
   sessionTokenHash?: string;
 }
 
@@ -163,14 +204,25 @@ function validateSafeExternalUrl(rawUrl: string): URL {
   return parsed;
 }
 
-function buildTrustedProxyHeaders(user: ServerUserRecord): Record<string, string> {
+function buildTrustedProxyHeaders(
+  user: ServerUserRecord,
+  reqMeta?: { method?: string; path?: string; body?: string }
+): Record<string, string> {
   const timestamp = Math.floor(Date.now() / 1000).toString();
+  const nonce = crypto.randomBytes(16).toString('hex');
+  const method = (reqMeta?.method || 'POST').toUpperCase();
+  const targetPath = reqMeta?.path || '/api/evo/sql';
+  const bodyDigest = sha256Hex(reqMeta?.body || '');
   const payload = [
+    method,
+    targetPath,
+    bodyDigest,
     user.id,
     user.role,
     user.accountType,
     user.delegationUid,
     timestamp,
+    nonce,
   ].join('|');
   const signature = crypto
     .createHmac('sha256', INTERNAL_SIGNING_SECRET)
@@ -183,6 +235,9 @@ function buildTrustedProxyHeaders(user: ServerUserRecord): Record<string, string
     'X-Dataphin-Account-Type': user.accountType,
     'X-Dataphin-Delegation-Uid': user.delegationUid,
     'X-Proxy-Timestamp': timestamp,
+    'X-Proxy-Nonce': nonce,
+    'X-Proxy-Body-Sha256': bodyDigest,
+    'X-Proxy-Key-Id': INTERNAL_SIGNING_KEY_ID,
     'X-Proxy-Signature': signature,
   };
 }
@@ -235,21 +290,31 @@ function resolveCallerFromRequest(req: Request): ResolvedCaller | null {
   if (rawApiToken) {
     const hash = sha256Hex(rawApiToken);
     const tokenRec = state.apiTokens.find((t) => t.tokenHash === hash);
-    if (!tokenRec) return null;
+    if (!tokenRec || tokenRec.revokedAt) return null;
     if (tokenRec.expiresAt && new Date(tokenRec.expiresAt).getTime() <= Date.now()) {
       return null;
     }
     const owner = state.users.find((u) => u.id === tokenRec.ownerId);
     if (!owner || owner.banned) return null;
 
-    // Update lastUsedAt without blocking on errors
-    tokenRec.lastUsedAt = new Date().toISOString();
-    saveState(state);
+    // Throttle synchronous disk writes for lastUsedAt to at most once per 60s
+    const lastMs = tokenRec.lastUsedAt ? new Date(tokenRec.lastUsedAt).getTime() : 0;
+    if (Date.now() - lastMs > 60_000) {
+      tokenRec.lastUsedAt = new Date().toISOString();
+      saveState(state);
+    }
+
+    const effectiveScopes =
+      Array.isArray(tokenRec.scopes) && tokenRec.scopes.length > 0
+        ? tokenRec.scopes
+        : DEFAULT_API_TOKEN_SCOPES;
 
     return {
       user: owner,
       authMethod: 'api_token',
       isApiToken: true,
+      tokenId: tokenRec.id,
+      tokenScopes: effectiveScopes,
     };
   }
 
@@ -262,8 +327,38 @@ function requireAuth(req: Request, res: Response, next: NextFunction): void {
     res.status(401).json({ error: '未登录或凭证已失效，请重新认证。' });
     return;
   }
+  if (caller.isApiToken && caller.tokenId) {
+    const allowed = checkRateLimit(`tok:${caller.tokenId}`, TOKEN_RATE_LIMIT_MAX);
+    if (!allowed) {
+      res.status(429).json({ error: 'API Token 请求过于频繁，请稍后再试。' });
+      return;
+    }
+  }
   req.caller = caller;
   next();
+}
+
+function requireTokenScope(...requiredScopes: ApiTokenScope[]) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const caller = req.caller;
+    if (!caller) {
+      res.status(401).json({ error: '未登录' });
+      return;
+    }
+    if (!caller.isApiToken) {
+      next();
+      return;
+    }
+    const scopes = caller.tokenScopes || [];
+    const hasAll = requiredScopes.every((s) => scopes.includes(s));
+    if (!hasAll) {
+      res.status(403).json({
+        error: `当前 API Token 缺少所需权限范围：${requiredScopes.join(', ')}`,
+      });
+      return;
+    }
+    next();
+  };
 }
 
 function requireRole(...roles: AutoOntologyRole[]) {
@@ -275,6 +370,13 @@ function requireRole(...roles: AutoOntologyRole[]) {
     if (!roles.includes(req.caller.user.role)) {
       res.status(403).json({
         error: `当前角色 (${req.caller.user.role}) 无权执行该管理操作。`,
+      });
+      return;
+    }
+    // Least privilege: API tokens do not inherit admin mutation permissions.
+    if (req.caller.isApiToken && roles.length === 1 && roles[0] === 'admin' && req.method !== 'GET') {
+      res.status(403).json({
+        error: 'API Token 不继承管理员写权限，请使用控制台交互会话执行管理变更。',
       });
       return;
     }
@@ -462,10 +564,16 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // Password login (env admin always overrides claimed hash)
+  // Password login (env admin always overrides claimed hash) with brute-force rate limiting
   app.post('/api/auth/login', (req, res) => {
     const email = String(req.body?.email || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
+    const rl = checkRateLimit(`login:${req.ip || 'ip'}:${email}`, LOGIN_RATE_LIMIT_MAX);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSec));
+      res.status(429).json({ error: `登录尝试过于频繁，请在 ${rl.retryAfterSec} 秒后重试。` });
+      return;
+    }
 
     if (!email || !password) {
       res.status(400).json({ error: '请输入邮箱和密码。' });
@@ -555,19 +663,126 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // Standard OIDC callback endpoint placeholder (requires SSO_CLIENT_SECRET in env)
-  app.get('/api/auth/sso/callback', (_req, res) => {
+  // Real OIDC Authorization Code Flow + PKCE (S256) + state + nonce + JWKS verification
+  app.get('/api/auth/sso/login', (req, res) => {
     const state = loadState();
     if (!state.ssoConfig.enabled || !process.env.SSO_CLIENT_SECRET) {
+      res.status(501).json({
+        error:
+          'OIDC 尚未完成企业凭证配置：请在服务端环境变量中设置 SSO_CLIENT_SECRET，并在「SSO 与认证」启用 OIDC Provider。',
+      });
+      return;
+    }
+    try {
+      const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+      const host = String(req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`).split(',')[0].trim();
+      const { authorizationUrl, state: oidcState } = startOidcAuthorization(
+        state.ssoConfig,
+        `${proto}://${host}`,
+        validateSafeExternalUrl
+      );
+      if (String(req.query.redirect || '') === '1') {
+        res.redirect(302, authorizationUrl);
+        return;
+      }
+      res.json({ authorizationUrl, state: oidcState });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message || '发起 OIDC 登录失败。' });
+    }
+  });
+
+  app.get('/api/auth/sso/callback', async (req, res) => {
+    const state = loadState();
+    const clientSecret = (process.env.SSO_CLIENT_SECRET || '').trim();
+    if (!state.ssoConfig.enabled || !clientSecret) {
       res.status(501).json({
         error:
           'OIDC 回调尚未完成企业凭证配置：请在服务端环境变量中设置 SSO_CLIENT_SECRET，并在「SSO 与认证」启用 OIDC Provider。',
       });
       return;
     }
-    res.status(400).json({
-      error: '缺少授权码交换参数 code / state，请从企业 SSO 登录入口发起授权。',
-    });
+    const code = String(req.query.code || '').trim();
+    const oidcState = String(req.query.state || '').trim();
+    if (!code || !oidcState) {
+      res.status(400).json({
+        error: '缺少授权码交换参数 code / state，请从企业 SSO 登录入口（/api/auth/sso/login）发起授权。',
+      });
+      return;
+    }
+    try {
+      const claims = await exchangeAndVerifyOidcCallback({
+        code,
+        state: oidcState,
+        ssoConfig: state.ssoConfig,
+        clientSecret,
+        validateExternalUrl: validateSafeExternalUrl,
+      });
+      const cfg = state.ssoConfig;
+      const delegationUid = String(claims[cfg.delegationClaim] || claims.sub || '').trim();
+      const email = String(claims[cfg.emailClaim] || claims.email || '').trim().toLowerCase();
+      const displayName = String(claims[cfg.nameClaim] || claims.name || delegationUid || email).trim();
+      if (!delegationUid || !email) {
+        res.status(403).json({ error: 'ID Token 缺少必需的 delegation_uid 或 email 声明。' });
+        return;
+      }
+      const mappedRole = mapOidcClaimsToRole(claims, cfg);
+
+      // Strict identity conflict check: never silently merge accounts with conflicting delegationUid
+      const bySub = state.users.find((u) => u.ssoSubject && u.ssoSubject === String(claims.sub || delegationUid));
+      const byEmail = state.users.find((u) => u.email.toLowerCase() === email);
+      const user = bySub || byEmail;
+      if (user) {
+        if (
+          user.delegationUid &&
+          user.delegationUid.toLowerCase() !== delegationUid.toLowerCase()
+        ) {
+          res.status(403).json({
+            error: '身份冲突拦截：当前 SSO 账号绑定邮箱已关联了不同的 delegation_uid，拒绝自动合并。',
+          });
+          return;
+        }
+        if (user.banned) {
+          res.status(403).json({ error: '该 SSO 账号已被禁用，请联系管理员。' });
+          return;
+        }
+        const prevRole = user.role;
+        user.role = mappedRole;
+        user.name = displayName;
+        user.ssoSubject = String(claims.sub || delegationUid);
+        if (prevRole !== mappedRole && mappedRole === 'viewer') {
+          // Revoke older sessions on role downgrade
+          state.sessions = state.sessions.filter((s) => s.userId !== user.id);
+        }
+        saveState(state);
+        const token = createSession(user.id, 'sso_id_token');
+        res.json({ token, user: sanitizeUser(user), authMethod: 'sso_id_token' });
+        return;
+      }
+
+      const created: ServerUserRecord = {
+        id: `sso_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+        name: displayName,
+        title: 'SSO 同步用户',
+        department: '企业目录',
+        region: '待分配',
+        email,
+        role: mappedRole,
+        accountType: cfg.accountType,
+        delegationUid,
+        defaultAuthMethod: 'sso_id_token',
+        source: 'sso',
+        banned: false,
+        ssoSubject: String(claims.sub || delegationUid),
+        policies: defaultTablePoliciesForRole(mappedRole),
+        createdAt: new Date().toISOString(),
+      };
+      state.users.push(created);
+      saveState(state);
+      const token = createSession(created.id, 'sso_id_token');
+      res.json({ token, user: sanitizeUser(created), authMethod: 'sso_id_token' });
+    } catch (err) {
+      res.status(401).json({ error: (err as Error).message || 'OIDC 登录校验失败。' });
+    }
   });
 
   // SSO Configuration (admin only)
@@ -770,7 +985,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // API Token Management (interactive session ONLY — API tokens cannot mint/revoke tokens)
+  // API Token Management (interactive session ONLY — API tokens cannot mint/revoke/rotate tokens)
   app.get('/api/tokens', requireAuth, (req, res) => {
     if (req.caller!.isApiToken) {
       res.status(403).json({ error: 'API Token 不允许管理其他 Token。' });
@@ -778,7 +993,11 @@ async function startServer(): Promise<void> {
     }
     const state = loadState();
     const visibleTokens = state.apiTokens
-      .filter((t) => req.caller!.user.role === 'admin' || t.ownerId === req.caller!.user.id)
+      .filter(
+        (t) =>
+          !t.revokedAt &&
+          (req.caller!.user.role === 'admin' || t.ownerId === req.caller!.user.id)
+      )
       .map((t) => {
         const owner = state.users.find((u) => u.id === t.ownerId);
         return {
@@ -788,12 +1007,14 @@ async function startServer(): Promise<void> {
           ownerId: t.ownerId,
           ownerName: owner?.name || t.ownerId,
           ownerRole: owner?.role || 'viewer',
+          scopes: t.scopes && t.scopes.length > 0 ? t.scopes : DEFAULT_API_TOKEN_SCOPES,
           expiresAt: t.expiresAt,
           createdAt: t.createdAt,
           lastUsedAt: t.lastUsedAt,
+          rotatedFromId: t.rotatedFromId || null,
         };
       });
-    res.json({ tokens: visibleTokens });
+    res.json({ tokens: visibleTokens, availableScopes: ALL_API_TOKEN_SCOPES });
   });
 
   app.post('/api/tokens', requireAuth, (req, res) => {
@@ -807,6 +1028,18 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: '请填写 Token 名称。' });
       return;
     }
+    const rawScopes = Array.isArray(req.body?.scopes) ? req.body.scopes : DEFAULT_API_TOKEN_SCOPES;
+    const scopes = Array.from(
+      new Set(
+        rawScopes
+          .map((s: unknown) => String(s || '').trim() as ApiTokenScope)
+          .filter((s: ApiTokenScope) => ALL_API_TOKEN_SCOPES.includes(s))
+      )
+    ) as ApiTokenScope[];
+    if (scopes.length === 0) {
+      res.status(400).json({ error: `请至少选择一个合法作用域：${ALL_API_TOKEN_SCOPES.join(', ')}` });
+      return;
+    }
 
     const rawToken = `auto_ontology_${crypto.randomBytes(24).toString('base64url')}`;
     const tokenHash = sha256Hex(rawToken);
@@ -816,16 +1049,25 @@ async function startServer(): Promise<void> {
       prefix: `${rawToken.slice(0, 20)}…`,
       tokenHash,
       ownerId: req.caller!.user.id,
+      scopes,
       expiresAt:
         expiresDays > 0
           ? new Date(Date.now() + expiresDays * 86400_000).toISOString()
           : null,
       createdAt: new Date().toISOString(),
       lastUsedAt: null,
+      revokedAt: null,
+      rotatedFromId: null,
     };
 
     const state = loadState();
     state.apiTokens.unshift(record);
+    recordPolicyChange(state, req.caller!.user, {
+      targetType: 'token',
+      targetId: record.id,
+      summary: `签发 API Token「${name}」（作用域：${scopes.join(', ')}）`,
+      bumpVersion: false,
+    });
     saveState(state);
 
     res.status(201).json({
@@ -837,9 +1079,68 @@ async function startServer(): Promise<void> {
         ownerId: record.ownerId,
         ownerName: req.caller!.user.name,
         ownerRole: req.caller!.user.role,
+        scopes: record.scopes,
         expiresAt: record.expiresAt,
         createdAt: record.createdAt,
         lastUsedAt: record.lastUsedAt,
+        rotatedFromId: null,
+      },
+    });
+  });
+
+  app.post('/api/tokens/:id/rotate', requireAuth, (req, res) => {
+    if (req.caller!.isApiToken) {
+      res.status(403).json({ error: '安全策略禁止使用 API Token 轮换自身。' });
+      return;
+    }
+    const state = loadState();
+    const oldTok = state.apiTokens.find((t) => t.id === req.params.id && !t.revokedAt);
+    if (!oldTok) {
+      res.status(404).json({ error: 'Token 不存在或已吊销。' });
+      return;
+    }
+    if (req.caller!.user.role !== 'admin' && oldTok.ownerId !== req.caller!.user.id) {
+      res.status(403).json({ error: '无权轮换他人的 API Token。' });
+      return;
+    }
+    const rawToken = `auto_ontology_${crypto.randomBytes(24).toString('base64url')}`;
+    const newRec = {
+      id: `tok_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+      name: oldTok.name,
+      prefix: `${rawToken.slice(0, 20)}…`,
+      tokenHash: sha256Hex(rawToken),
+      ownerId: oldTok.ownerId,
+      scopes: oldTok.scopes && oldTok.scopes.length > 0 ? oldTok.scopes : DEFAULT_API_TOKEN_SCOPES,
+      expiresAt: oldTok.expiresAt,
+      createdAt: new Date().toISOString(),
+      lastUsedAt: null,
+      revokedAt: null,
+      rotatedFromId: oldTok.id,
+    };
+    oldTok.revokedAt = new Date().toISOString();
+    state.apiTokens.unshift(newRec);
+    recordPolicyChange(state, req.caller!.user, {
+      targetType: 'token',
+      targetId: newRec.id,
+      summary: `轮换 API Token「${oldTok.name}」（旧 ID ${oldTok.id} 已吊销）`,
+      bumpVersion: false,
+    });
+    saveState(state);
+    const owner = state.users.find((u) => u.id === newRec.ownerId);
+    res.status(201).json({
+      token: rawToken,
+      meta: {
+        id: newRec.id,
+        name: newRec.name,
+        prefix: newRec.prefix,
+        ownerId: newRec.ownerId,
+        ownerName: owner?.name || newRec.ownerId,
+        ownerRole: owner?.role || 'viewer',
+        scopes: newRec.scopes,
+        expiresAt: newRec.expiresAt,
+        createdAt: newRec.createdAt,
+        lastUsedAt: null,
+        rotatedFromId: oldTok.id,
       },
     });
   });
@@ -859,7 +1160,14 @@ async function startServer(): Promise<void> {
       res.status(403).json({ error: '无权吊销他人的 API Token。' });
       return;
     }
+    target.revokedAt = new Date().toISOString();
     state.apiTokens = state.apiTokens.filter((t) => t.id !== req.params.id);
+    recordPolicyChange(state, req.caller!.user, {
+      targetType: 'token',
+      targetId: target.id,
+      summary: `吊销 API Token「${target.name}」`,
+      bumpVersion: false,
+    });
     saveState(state);
     res.json({ ok: true });
   });
@@ -1022,9 +1330,17 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: '未知的本体表 ID。' });
       return;
     }
+    const beforePolicy = user.policies[tableId] ? JSON.parse(JSON.stringify(user.policies[tableId])) : null;
     user.policies[tableId] = policy;
+    const policyVersion = recordPolicyChange(state, req.caller!.user, {
+      targetType: 'table_policy',
+      targetId: `${user.id}:${tableId}`,
+      summary: `更新用户 ${user.name} 在表 ${tableId} 的数据权限`,
+      before: beforePolicy,
+      after: policy,
+    });
     saveState(state);
-    res.json({ user: sanitizeUser(user) });
+    res.json({ user: sanitizeUser(user), policyVersion });
   });
 
   app.put('/api/users/:id/semantic-policy', requireAuth, requireRole('admin'), (req, res) => {
@@ -1039,9 +1355,175 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: '缺少 semanticPolicies 对象参数。' });
       return;
     }
-    user.semanticPolicies = normalizeSemanticPolicies(raw);
+    const beforeSem = user.semanticPolicies ? JSON.parse(JSON.stringify(user.semanticPolicies)) : null;
+    const normalized = normalizeSemanticPolicies(raw);
+    if (raw.properties && typeof raw.properties === 'object' && !Array.isArray(raw.properties)) {
+      const props: Record<string, ColumnAccess> = {};
+      for (const [k, v] of Object.entries(raw.properties as Record<string, unknown>)) {
+        const mode = String(v || '').trim().toLowerCase();
+        if (k.trim() && (mode === 'allow' || mode === 'mask' || mode === 'deny')) {
+          props[k.trim()] = mode;
+        }
+      }
+      normalized.properties = props;
+    }
+    user.semanticPolicies = normalized;
+    const policyVersion = recordPolicyChange(state, req.caller!.user, {
+      targetType: 'semantic_policy',
+      targetId: user.id,
+      summary: `更新用户 ${user.name} 的本体语义权限（含域/实体/关系/属性）`,
+      before: beforeSem,
+      after: normalized,
+    });
     saveState(state);
-    res.json({ user: sanitizeUser(user) });
+    res.json({ user: sanitizeUser(user), policyVersion });
+  });
+
+  // Policy Version Management, Snapshot, Rollback & Change Diffs
+  app.get('/api/policies/versions', requireAuth, requireRole('admin'), (_req, res) => {
+    const state = loadState();
+    res.json({
+      activeVersion: state.policyVersion || 'p0',
+      storageBackend: isPgGovernanceEnabled() ? 'postgres' : 'json_atomic',
+      history: (state.policyHistory || []).map((s) => ({
+        versionId: s.versionId,
+        label: s.label,
+        createdAt: s.createdAt,
+        createdBy: s.createdBy,
+        reason: s.reason,
+        userCount: Object.keys(s.userPolicies || {}).length,
+      })),
+      changeLogs: (state.policyChangeLogs || []).slice(0, 100),
+    });
+  });
+
+  app.post('/api/policies/versions/snapshot', requireAuth, requireRole('admin'), (req, res) => {
+    const state = loadState();
+    const label = String(req.body?.label || '').trim().slice(0, 80);
+    const reason = String(req.body?.reason || '管理员手动创建策略快照').trim().slice(0, 200);
+    const snap = capturePolicySnapshot(state, req.caller!.user.name, reason, label || undefined);
+    const prev = Array.isArray(state.policyHistory) ? state.policyHistory : [];
+    state.policyHistory = [snap, ...prev.filter((s) => s.versionId !== snap.versionId)].slice(0, 30);
+    recordPolicyChange(state, req.caller!.user, {
+      targetType: 'snapshot',
+      targetId: snap.versionId,
+      summary: `创建策略快照 ${snap.versionId}：${snap.label}`,
+      bumpVersion: false,
+    });
+    saveState(state);
+    res.status(201).json({ snapshot: snap, activeVersion: state.policyVersion });
+  });
+
+  app.post('/api/policies/versions/:versionId/rollback', requireAuth, requireRole('admin'), (req, res) => {
+    const state = loadState();
+    const targetVersion = String(req.params.versionId || '').trim();
+    const snap = (state.policyHistory || []).find((s) => s.versionId === targetVersion);
+    if (!snap) {
+      res.status(404).json({ error: `未找到策略版本快照：${targetVersion}` });
+      return;
+    }
+    const prevVersion = state.policyVersion || 'p0';
+    for (const u of state.users) {
+      const saved = snap.userPolicies[u.id];
+      if (!saved) continue;
+      u.policies = JSON.parse(JSON.stringify(saved.policies || {}));
+      u.semanticPolicies = saved.semanticPolicies
+        ? JSON.parse(JSON.stringify(saved.semanticPolicies))
+        : undefined;
+    }
+    if (snap.options) {
+      state.simulatorOptions = {
+        ...state.simulatorOptions,
+        enforceRlsPredicates: snap.options.enforceRlsPredicates ?? true,
+        defaultUnconfiguredColumnPolicy:
+          snap.options.defaultUnconfiguredColumnPolicy ?? 'deny',
+        blockSelectStar: snap.options.blockSelectStar,
+      };
+    }
+    const newVersion = recordPolicyChange(state, req.caller!.user, {
+      targetType: 'rollback',
+      targetId: targetVersion,
+      summary: `回滚策略至历史快照 ${targetVersion}（原版本 ${prevVersion}）`,
+      before: { policyVersion: prevVersion },
+      after: { rolledBackTo: targetVersion },
+    });
+    saveState(state);
+    res.json({ ok: true, activeVersion: newVersion, rolledBackTo: targetVersion });
+  });
+
+  // Authoritative Unified Policy Preview API (forwards to Python gateway when EVO_GATEWAY_URL is set)
+  app.post('/api/policies/preview', requireAuth, async (req, res) => {
+    const state = loadState();
+    const sql = String(req.body?.sql || '').trim();
+    const question = String(req.body?.question || '').trim();
+    if (!sql) {
+      res.status(400).json({ error: '请提供待预览校验的 SQL。' });
+      return;
+    }
+    const targetUserId =
+      req.caller!.user.role === 'admin' && typeof req.body?.userId === 'string'
+        ? req.body.userId
+        : req.caller!.user.id;
+    const effectiveUser =
+      state.users.find((u) => u.id === targetUserId) || req.caller!.user;
+
+    if (EVO_GATEWAY_URL) {
+      const bodyStr = JSON.stringify({ sql, question });
+      try {
+        const signedHeaders = buildTrustedProxyHeaders(effectiveUser, {
+          method: 'POST',
+          path: '/api/evo/preview',
+          body: bodyStr,
+        });
+        const upstream = await fetch(`${EVO_GATEWAY_URL}/api/evo/preview`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...signedHeaders },
+          body: bodyStr,
+        });
+        const data = await upstream.json();
+        res.status(upstream.status).json(data);
+        return;
+      } catch {
+        // Fallback to Node authoritative guard below
+      }
+    }
+
+    try {
+      const plan = buildGuardedPgQueryPlan(sql, effectiveUser, {
+        blockSelectStar: state.simulatorOptions.blockSelectStar,
+        enforceRlsPredicates: state.simulatorOptions.enforceRlsPredicates ?? true,
+        defaultUnconfiguredColumnPolicy:
+          state.simulatorOptions.defaultUnconfiguredColumnPolicy ?? 'deny',
+        domainConfig: state.domainConfig,
+      });
+      res.json({
+        decision:
+          plan.projectionMaskMap.size > 0 || plan.appliedRowFilters.length > 0
+            ? 'filtered'
+            : 'allow',
+        reason_code: 'OK',
+        policy_version: state.policyVersion || 'p0',
+        engine: 'node_pdp',
+        effective_sql: plan.displaySql,
+        referenced_tables: plan.referencedTables,
+        masked_columns: Array.from(plan.maskedColumns),
+        projection_masks: Array.from(plan.projectionMaskMap.values()),
+        applied_row_filters: plan.appliedRowFilters,
+        enforce_rls: state.simulatorOptions.enforceRlsPredicates ?? true,
+        default_column_policy: state.simulatorOptions.defaultUnconfiguredColumnPolicy ?? 'deny',
+      });
+    } catch (err) {
+      const guardErr = err as Error & { status?: number };
+      res.status(200).json({
+        decision: 'deny',
+        reason_code: guardErr.status === 400 ? 'INVALID_SQL' : 'ACCESS_DENIED',
+        error: guardErr.message,
+        policy_version: state.policyVersion || 'p0',
+        engine: 'node_pdp',
+        enforce_rls: state.simulatorOptions.enforceRlsPredicates ?? true,
+        default_column_policy: state.simulatorOptions.defaultUnconfiguredColumnPolicy ?? 'deny',
+      });
+    }
   });
 
   app.get('/api/policies/ontology-meta', requireAuth, (req, res) => {
@@ -1222,6 +1704,18 @@ async function startServer(): Promise<void> {
   app.put('/api/options', requireAuth, requireRole('admin'), (req, res) => {
     const state = loadState();
     const body = req.body || {};
+    const prevOpts = { ...state.simulatorOptions };
+    const rawDefCol = String(
+      body.defaultUnconfiguredColumnPolicy ??
+        state.simulatorOptions.defaultUnconfiguredColumnPolicy ??
+        'deny'
+    )
+      .trim()
+      .toLowerCase();
+    const defaultUnconfiguredColumnPolicy =
+      rawDefCol === 'allow' || rawDefCol === 'mask' || rawDefCol === 'deny'
+        ? rawDefCol
+        : 'deny';
     const next: SimulatorOptions = {
       enableMetadataPrefilter: Boolean(
         body.enableMetadataPrefilter ?? state.simulatorOptions.enableMetadataPrefilter
@@ -1235,6 +1729,10 @@ async function startServer(): Promise<void> {
       enableJdbcDelegation: Boolean(
         body.enableJdbcDelegation ?? state.simulatorOptions.enableJdbcDelegation
       ),
+      enforceRlsPredicates: Boolean(
+        body.enforceRlsPredicates ?? state.simulatorOptions.enforceRlsPredicates ?? true
+      ),
+      defaultUnconfiguredColumnPolicy,
       dataphinHost: String(body.dataphinHost || state.simulatorOptions.dataphinHost).trim(),
       tenantId: String(body.tenantId || state.simulatorOptions.tenantId).trim(),
       computeProject: String(
@@ -1242,8 +1740,15 @@ async function startServer(): Promise<void> {
       ).trim(),
     };
     state.simulatorOptions = next;
+    const policyVersion = recordPolicyChange(state, req.caller!.user, {
+      targetType: 'options',
+      targetId: 'simulatorOptions',
+      summary: `更新安全守卫开关（RLS=${next.enforceRlsPredicates}, 未配置字段=${next.defaultUnconfiguredColumnPolicy}, JDBC代理=${next.enableJdbcDelegation}）`,
+      before: prevOpts,
+      after: next,
+    });
     saveState(state);
-    res.json({ options: next });
+    res.json({ options: next, policyVersion });
   });
 
   // Ontology Catalog API — physically filters tables, columns, and sample values server-side
@@ -1319,7 +1824,7 @@ async function startServer(): Promise<void> {
   });
 
   // Real MCP Q&A execution endpoint (server-enforced SSO/RBAC + SQL guard + HMAC proxy headers)
-  app.post('/api/mcp/query', requireAuth, (req, res) => {
+  app.post('/api/mcp/query', requireAuth, requireTokenScope('sql:execute'), (req, res) => {
     const state = loadState();
     const caller = req.caller!;
 
@@ -1363,7 +1868,11 @@ async function startServer(): Promise<void> {
       queryTables = ONTOLOGY_TABLES;
     }
 
-    const proxyHeaders = buildTrustedProxyHeaders(effectiveUser);
+    const proxyHeaders = buildTrustedProxyHeaders(effectiveUser, {
+      method: 'POST',
+      path: '/api/evo/sql',
+      body: JSON.stringify({ sql, question }),
+    });
     const trace = evaluateMcpRequest({
       user: effectiveUser,
       authMethod: caller.authMethod,
@@ -1372,6 +1881,7 @@ async function startServer(): Promise<void> {
       tables: queryTables,
       options: effectiveOptions,
     });
+    trace.policyVersion = state.policyVersion || 'p0';
 
     const auditEntry: AuditLogEntry = {
       id: trace.id,
@@ -1381,13 +1891,14 @@ async function startServer(): Promise<void> {
       role: effectiveUser.role,
       authMethod: caller.authMethod,
       targetTables: trace.referencedTables,
-      question: trace.question,
-      sql: trace.inputSql,
+      question: redactSensitiveText(trace.question, 500),
+      sql: redactSensitiveText(trace.inputSql, 1000),
       delegationEnabled: trace.delegationEnabled,
+      policyVersion: state.policyVersion || 'p0',
       decision: trace.decision,
       httpStatus: trace.httpStatus,
       returnedRows: trace.resultRows.length,
-      summary: trace.decisionReason,
+      summary: redactSensitiveText(trace.decisionReason, 500),
       isBaseline: false,
       trace,
     };
@@ -1458,7 +1969,13 @@ async function startServer(): Promise<void> {
       return;
     }
     try {
-      const signedHeaders = buildTrustedProxyHeaders(req.caller!.user);
+      const bodyStr =
+        req.method === 'GET' || req.method === 'HEAD' ? '' : JSON.stringify(req.body ?? {});
+      const signedHeaders = buildTrustedProxyHeaders(req.caller!.user, {
+        method: req.method,
+        path: targetPath.split('?')[0],
+        body: bodyStr,
+      });
       const upstream = await fetch(`${EVO_GATEWAY_URL}${targetPath}`, {
         method: req.method,
         headers: {
@@ -1466,7 +1983,7 @@ async function startServer(): Promise<void> {
           Accept: 'application/json',
           ...signedHeaders,
         },
-        body: req.method === 'GET' || req.method === 'HEAD' ? undefined : JSON.stringify(req.body ?? {}),
+        body: req.method === 'GET' || req.method === 'HEAD' ? undefined : bodyStr,
       });
       const text = await upstream.text();
       res.status(upstream.status).type(upstream.headers.get('content-type') || 'application/json').send(text);
@@ -1476,7 +1993,7 @@ async function startServer(): Promise<void> {
   };
 
   // User Q&A MCP (read-only ontology browsing/resolution + guarded SQL + permissions)
-  app.post('/mcp', requireAuth, async (req, res) => {
+  app.post('/mcp', requireAuth, requireTokenScope('semantics:read'), async (req, res) => {
     if (EVO_GATEWAY_URL) {
       await forwardToEvo(req, res, '/mcp');
       return;
@@ -1514,7 +2031,7 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.get('/api/evo/manifest', requireAuth, (req, res) => {
+  app.get('/api/evo/manifest', requireAuth, requireTokenScope('semantics:read'), (req, res) => {
     if (EVO_GATEWAY_URL) {
       void forwardToEvo(req, res, req.originalUrl);
       return;
@@ -1526,7 +2043,7 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.get('/api/evo/workspace', requireAuth, (req, res) => {
+  app.get('/api/evo/workspace', requireAuth, requireTokenScope('semantics:read'), (req, res) => {
     if (EVO_GATEWAY_URL) {
       void forwardToEvo(req, res, req.originalUrl);
       return;
@@ -1539,7 +2056,7 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/evo/browse', requireAuth, (req, res) => {
+  app.post('/api/evo/browse', requireAuth, requireTokenScope('semantics:read'), (req, res) => {
     if (EVO_GATEWAY_URL) {
       void forwardToEvo(req, res, req.originalUrl);
       return;
@@ -1563,7 +2080,7 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/evo/resolve', requireAuth, (req, res) => {
+  app.post('/api/evo/resolve', requireAuth, requireTokenScope('semantics:read'), (req, res) => {
     if (EVO_GATEWAY_URL) {
       void forwardToEvo(req, res, req.originalUrl);
       return;
@@ -1586,7 +2103,7 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.get('/api/evo/metrics', requireAuth, (req, res) => {
+  app.get('/api/evo/metrics', requireAuth, requireTokenScope('metrics:read'), (req, res) => {
     try {
       res.json(listAuthorizedMetrics(req.caller!.user, getEvoOptions()));
     } catch (err) {
@@ -1594,7 +2111,7 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/evo/metrics/query', requireAuth, async (req, res) => {
+  app.post('/api/evo/metrics/query', requireAuth, requireTokenScope('metrics:read'), async (req, res) => {
     try {
       const state = loadState();
       const opts = getEvoOptions();
@@ -1624,7 +2141,7 @@ async function startServer(): Promise<void> {
     res.json({ data: listLocalProposals() });
   });
 
-  app.post('/api/evo/evolution/propose', requireAuth, (req, res) => {
+  app.post('/api/evo/evolution/propose', requireAuth, requireTokenScope('ontology:propose'), (req, res) => {
     if (EVO_GATEWAY_URL) {
       void forwardToEvo(req, res, req.originalUrl);
       return;
@@ -1950,7 +2467,7 @@ async function startServer(): Promise<void> {
     aiAskCache.set(key, { expiresAt: Date.now() + AI_ASK_CACHE_TTL_MS, payload });
   };
 
-  app.post('/api/ai/ask', requireAuth, async (req, res) => {
+  app.post('/api/ai/ask', requireAuth, requireTokenScope('semantics:read', 'sql:execute'), async (req, res) => {
     const question = String(req.body?.question || '').trim();
     if (!question) {
       res.status(400).json({ error: '请输入要查询的业务问题。' });

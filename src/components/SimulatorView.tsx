@@ -18,6 +18,7 @@ import {
   EvaluationTrace,
   OntologyTableDef,
   SimulatorOptions,
+  UnconfiguredColumnPolicy,
   UserProfile,
 } from '../types/governance';
 import { ROLE_LABELS } from '../data/seed';
@@ -439,6 +440,23 @@ export function SimulatorView({
                   <label className="flex items-start gap-2.5 cursor-pointer">
                     <input
                       type="checkbox"
+                      checked={options.enforceRlsPredicates ?? true}
+                      onChange={(e) =>
+                        onOptionsChange({ ...options, enforceRlsPredicates: e.target.checked })
+                      }
+                      className="w-4 h-4 mt-0.5 accent-blue-700"
+                    />
+                    <span>
+                      <span className="font-medium text-slate-900">独立强制执行 RLS 行级过滤</span>
+                      <span className="block text-xs text-slate-500">
+                        与 JDBC 代理开关解耦；即使关闭身份代理，行级权限仍保持生效。
+                      </span>
+                    </span>
+                  </label>
+
+                  <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
                       checked={options.disableSensitiveSamples}
                       onChange={(e) =>
                         onOptionsChange({ ...options, disableSensitiveSamples: e.target.checked })
@@ -452,6 +470,26 @@ export function SimulatorView({
                       </span>
                     </span>
                   </label>
+
+                  <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                    <label className="block text-xs font-medium text-slate-700">
+                      未配置字段默认策略（Fail-Closed）
+                    </label>
+                    <select
+                      value={options.defaultUnconfiguredColumnPolicy ?? 'deny'}
+                      onChange={(e) =>
+                        onOptionsChange({
+                          ...options,
+                          defaultUnconfiguredColumnPolicy: e.target.value as UnconfiguredColumnPolicy,
+                        })
+                      }
+                      className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    >
+                      <option value="deny">默认拒绝（deny，推荐）</option>
+                      <option value="mask">默认脱敏（mask）</option>
+                      <option value="allow">默认放行（allow，兼容旧策略）</option>
+                    </select>
+                  </div>
                 </div>
               </div>
             )}
@@ -511,11 +549,32 @@ export function SimulatorView({
                   </span>
                 </div>
                 <p className="text-sm text-slate-800 leading-relaxed">{trace.decisionReason}</p>
+                <div className="flex flex-wrap items-center gap-4 text-[11px] font-mono text-slate-500">
+                  {trace.policyVersion && <span>策略版本：{trace.policyVersion}</span>}
+                  <span>RLS：{trace.rlsEnforced !== false ? '强制生效' : '已显式关闭'}</span>
+                  {trace.decisionTrace?.reasonCode && (
+                    <span>决策码：{trace.decisionTrace.reasonCode}</span>
+                  )}
+                </div>
+                {trace.projectionMasks && trace.projectionMasks.length > 0 && (
+                  <div className="text-[11px] font-mono text-amber-900 bg-amber-50 border border-amber-200 rounded-lg p-2.5 space-y-1">
+                    <p className="font-sans font-medium">投影字段血缘脱敏命中：</p>
+                    {trace.projectionMasks.map((pm, idx) => (
+                      <p key={idx}>
+                        {pm.outputColumn} ← {pm.table ? `${pm.table}.` : ''}
+                        {pm.sourceColumn} ({pm.strategy}
+                        {pm.derived ? ', derived expr' : ''})
+                      </p>
+                    ))}
+                  </div>
+                )}
                 {!trace.delegationEnabled && (
                   <p className="flex items-start gap-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-3">
                     <ShieldOff className="w-4 h-4 shrink-0 mt-0.5" />
                     <span>
-                      当前处于“无代理降级对照模式”：请求绕过了 {trace.userName} 的行/列级隔离，实际生产环境中必须强制启用 JDBC 代理模式。
+                      {trace.rlsEnforced !== false
+                        ? `当前处于“无代理降级模式”：已停用 Dataphin JDBC 身份透传，但独立 RLS 行级过滤与列脱敏仍强制生效。`
+                        : `当前处于“无代理且关闭 RLS 降级模式”：请求绕过了 ${trace.userName} 的行级隔离，生产环境中请务必开启。`}
                     </span>
                   </p>
                 )}

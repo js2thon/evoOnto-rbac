@@ -40,9 +40,15 @@ def _get_executor() -> DataphinJdbcExecutor | SqliteReadOnlyExecutor:
     return DataphinJdbcExecutor()
 
 
-def _authenticate(request: Request) -> CallerContext:
+async def _authenticate(request: Request) -> CallerContext:
+    body_bytes = await request.body()
     try:
-        return verify_proxy_headers(request.headers)
+        return verify_proxy_headers(
+            request.headers,
+            method=request.method,
+            path=request.url.path,
+            body_bytes=body_bytes,
+        )
     except SecurityGuardError as exc:
         code = 401 if exc.code in (
             "UNAUTHENTICATED",
@@ -50,6 +56,9 @@ def _authenticate(request: Request) -> CallerContext:
             "INVALID_SIGNATURE",
             "INVALID_TIMESTAMP",
             "SIGNING_SECRET_MISSING",
+            "REPLAY_DETECTED",
+            "BODY_DIGEST_MISMATCH",
+            "NONCE_REQUIRED",
         ) else 403
         raise HTTPException(status_code=code, detail=str(exc)) from exc
 
@@ -65,7 +74,7 @@ def _execute_guarded_sql(sql: str, caller: CallerContext, question: str = "") ->
     dialect = "sqlite" if EXECUTION_BACKEND == "sqlite" else "spark"
 
     try:
-        safe_sql, tables, masked_selected = validate_readonly_sql(
+        safe_sql, tables, masked_selected, projection_mask_map = validate_readonly_sql(
             sql,
             policy,
             block_select_star=opts["block_select_star"],
@@ -80,6 +89,7 @@ def _execute_guarded_sql(sql: str, caller: CallerContext, question: str = "") ->
             reason_code=exc.code,
             question=question,
             detail=str(exc),
+            policy_version=policy.policy_version,
         )
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
@@ -94,6 +104,7 @@ def _execute_guarded_sql(sql: str, caller: CallerContext, question: str = "") ->
             question=question,
             detail=str(exc),
             tables=tables,
+            policy_version=policy.policy_version,
         )
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except FileNotFoundError as exc:
@@ -101,10 +112,28 @@ def _execute_guarded_sql(sql: str, caller: CallerContext, question: str = "") ->
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    rows, applied = mask_result_rows(raw_result["rows"], policy, tables)
+    rows, applied = mask_result_rows(
+        raw_result["rows"],
+        policy,
+        tables,
+        projection_mask_map=projection_mask_map,
+    )
     raw_result["rows"] = rows
     raw_result["executed_sql"] = safe_sql
     raw_result["masked_columns"] = sorted(set(masked_selected) | set(applied))
+    raw_result["projection_masks"] = list(projection_mask_map.values())
+    raw_result["policy_version"] = policy.policy_version
+
+    decision_trace = {
+        "policy_version": policy.policy_version,
+        "engine": "python_gateway_pdp",
+        "decision": "filtered" if raw_result["masked_columns"] else "allow",
+        "reason_code": "OK",
+        "projection_masks": list(projection_mask_map.values()),
+        "enforce_rls": opts["enforce_rls_predicates"],
+        "default_column_policy": opts["default_column_policy"],
+    }
+    raw_result["decision_trace"] = decision_trace
 
     policy_store.record_audit(
         caller=caller,
@@ -116,6 +145,8 @@ def _execute_guarded_sql(sql: str, caller: CallerContext, question: str = "") ->
         tables=tables,
         masked_columns=raw_result["masked_columns"],
         row_count=raw_result["row_count"],
+        policy_version=policy.policy_version,
+        decision_trace=decision_trace,
     )
     ontology.record_sanitized_trajectory(caller, "execute_sql", f"tables={','.join(tables)}")
     return raw_result
@@ -162,25 +193,33 @@ class PgIntrospectBody(BaseModel):
 
 @app.get("/health")
 def health() -> dict[str, Any]:
+    exec_health: dict[str, Any] = {}
+    try:
+        exec_health = _get_executor().health_check()
+    except Exception as exc:
+        exec_health = {"backend": EXECUTION_BACKEND, "error": str(exc)[:120]}
     return {
-        "status": "ok",
+        "status": "ok" if policy_store.audit_write_failures == 0 else "degraded",
         "ontology_version": ontology.active_version(),
+        "policy_version": policy_store.get_policy_version(),
         "execution_backend": EXECUTION_BACKEND,
+        "executor_health": exec_health,
+        "audit_write_failures": policy_store.audit_write_failures,
         "workspace_exists": Path(WORKSPACE_PATH).is_dir(),
     }
 
 
 @app.get("/api/evo/manifest")
-def api_manifest(request: Request) -> dict[str, Any]:
-    caller = _authenticate(request)
+async def api_manifest(request: Request) -> dict[str, Any]:
+    caller = await _authenticate(request)
     policy = policy_store.resolve_policy(caller)
     opts = policy_store.get_options()
     return ontology.manifest(policy, hide_denied_columns=opts["hide_denied_columns"])
 
 
 @app.get("/api/evo/workspace")
-def api_workspace(request: Request, version: str | None = Query(default=None)) -> dict[str, Any]:
-    caller = _authenticate(request)
+async def api_workspace(request: Request, version: str | None = Query(default=None)) -> dict[str, Any]:
+    caller = await _authenticate(request)
     policy = policy_store.resolve_policy(caller)
     opts = policy_store.get_options()
     try:
@@ -195,8 +234,8 @@ def api_workspace(request: Request, version: str | None = Query(default=None)) -
 
 
 @app.post("/api/evo/browse")
-def api_browse(request: Request, body: BrowseBody) -> dict[str, Any]:
-    caller = _authenticate(request)
+async def api_browse(request: Request, body: BrowseBody) -> dict[str, Any]:
+    caller = await _authenticate(request)
     policy = policy_store.resolve_policy(caller)
     opts = policy_store.get_options()
     res = ontology.browse_semantics(
@@ -217,13 +256,14 @@ def api_browse(request: Request, body: BrowseBody) -> dict[str, Any]:
         question=body.query,
         detail=body.query,
         hidden_items=res["hidden_items_for_caller"],
+        policy_version=policy.policy_version,
     )
     return res
 
 
 @app.post("/api/evo/resolve")
-def api_resolve(request: Request, body: ResolveBody) -> dict[str, Any]:
-    caller = _authenticate(request)
+async def api_resolve(request: Request, body: ResolveBody) -> dict[str, Any]:
+    caller = await _authenticate(request)
     policy = policy_store.resolve_policy(caller)
     opts = policy_store.get_options()
     res = ontology.resolve_semantics(
@@ -243,26 +283,66 @@ def api_resolve(request: Request, body: ResolveBody) -> dict[str, Any]:
         question=body.context or ",".join(body.mentions),
         detail=",".join(body.mentions),
         hidden_items=res["hidden_items_for_caller"],
+        policy_version=policy.policy_version,
     )
     return res
 
 
+@app.post("/api/evo/preview")
+async def api_preview(request: Request, body: SqlBody) -> dict[str, Any]:
+    """Authoritative PDP dry-run preview without executing against the warehouse."""
+    caller = await _authenticate(request)
+    policy = policy_store.resolve_policy(caller)
+    opts = policy_store.get_options()
+    dialect = "sqlite" if EXECUTION_BACKEND == "sqlite" else "spark"
+    try:
+        safe_sql, tables, masked_selected, projection_mask_map = validate_readonly_sql(
+            body.sql,
+            policy,
+            block_select_star=opts["block_select_star"],
+            enforce_rls=opts["enforce_rls_predicates"],
+            dialect=dialect,
+        )
+        return {
+            "decision": "filtered" if (masked_selected or projection_mask_map) else "allow",
+            "reason_code": "OK",
+            "policy_version": policy.policy_version,
+            "effective_sql": safe_sql,
+            "referenced_tables": tables,
+            "masked_columns": masked_selected,
+            "projection_masks": list(projection_mask_map.values()),
+            "enforce_rls": opts["enforce_rls_predicates"],
+            "default_column_policy": opts["default_column_policy"],
+            "engine": "python_gateway_pdp",
+        }
+    except SecurityGuardError as exc:
+        return {
+            "decision": "deny",
+            "reason_code": exc.code,
+            "error": str(exc),
+            "policy_version": policy.policy_version,
+            "enforce_rls": opts["enforce_rls_predicates"],
+            "default_column_policy": opts["default_column_policy"],
+            "engine": "python_gateway_pdp",
+        }
+
+
 @app.post("/api/evo/sql")
-def api_sql(request: Request, body: SqlBody) -> dict[str, Any]:
-    caller = _authenticate(request)
+async def api_sql(request: Request, body: SqlBody) -> dict[str, Any]:
+    caller = await _authenticate(request)
     return _execute_guarded_sql(body.sql, caller, question=body.question)
 
 
 @app.get("/api/evo/evolution/proposals")
-def api_list_proposals(request: Request) -> dict[str, Any]:
-    caller = _authenticate(request)
+async def api_list_proposals(request: Request) -> dict[str, Any]:
+    caller = await _authenticate(request)
     _require_admin(caller)
     return {"data": ontology.list_proposals()}
 
 
 @app.post("/api/evo/evolution/propose")
-def api_propose(request: Request, body: ProposalBody) -> dict[str, Any]:
-    caller = _authenticate(request)
+async def api_propose(request: Request, body: ProposalBody) -> dict[str, Any]:
+    caller = await _authenticate(request)
     try:
         proposal = ontology.stage_evolution_proposal(
             caller=caller,
@@ -277,8 +357,8 @@ def api_propose(request: Request, body: ProposalBody) -> dict[str, Any]:
 
 
 @app.post("/api/evo/evolution/publish/{proposal_id}")
-def api_publish(request: Request, proposal_id: str) -> dict[str, Any]:
-    caller = _authenticate(request)
+async def api_publish(request: Request, proposal_id: str) -> dict[str, Any]:
+    caller = await _authenticate(request)
     _require_admin(caller)
     try:
         published = ontology.publish_proposal(proposal_id, admin_uid=caller.delegation_uid)
@@ -290,8 +370,8 @@ def api_publish(request: Request, proposal_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/evo/evolution/reject/{proposal_id}")
-def api_reject(request: Request, proposal_id: str) -> dict[str, Any]:
-    caller = _authenticate(request)
+async def api_reject(request: Request, proposal_id: str) -> dict[str, Any]:
+    caller = await _authenticate(request)
     _require_admin(caller)
     try:
         rejected = ontology.reject_proposal(proposal_id, admin_uid=caller.delegation_uid)
@@ -303,22 +383,26 @@ def api_reject(request: Request, proposal_id: str) -> dict[str, Any]:
 
 
 @app.get("/api/evo/audit")
-def api_audit(request: Request, limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
-    caller = _authenticate(request)
+async def api_audit(request: Request, limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
+    caller = await _authenticate(request)
     _require_admin(caller)
-    return {"data": policy_store.list_audit(limit=limit)}
+    return {
+        "data": policy_store.list_audit(limit=limit),
+        "audit_write_failures": policy_store.audit_write_failures,
+        "last_audit_error": policy_store.last_audit_error,
+    }
 
 
 @app.get("/api/evo/introspect/postgres/status")
-def api_pg_status(request: Request) -> dict[str, Any]:
-    caller = _authenticate(request)
+async def api_pg_status(request: Request) -> dict[str, Any]:
+    caller = await _authenticate(request)
     _require_admin(caller)
     return {"envConfigured": is_pg_env_configured(), "mode": "evo_gateway"}
 
 
 @app.post("/api/evo/introspect/postgres")
-def api_pg_introspect(request: Request, body: PgIntrospectBody) -> dict[str, Any]:
-    caller = _authenticate(request)
+async def api_pg_introspect(request: Request, body: PgIntrospectBody) -> dict[str, Any]:
+    caller = await _authenticate(request)
     _require_admin(caller)
     try:
         bundle = introspect_postgres_schema(body.model_dump())
@@ -343,7 +427,7 @@ MCP_QA_INSTRUCTIONS = "\n".join(
         "1. 先调用 browse_semantics 或 resolve_semantics 检索授权术语、物理映射（mappings）、关联关系（relations）与口径/隐私约束（constraints）。",
         "2. 构造只读 SELECT SQL（禁止 SELECT *），严格遵循返回的所有 constraint 与 relation 连接条件；聚合统计优先下推到 SQL 执行。",
         "3. 调用 execute_sql 时务必同时传入用户的自然语言原问题（question 参数），以便审计与口径追溯。",
-        "4. 总结答案时，请明确引用返回的 provenance 中的本体版本、脱敏字段（masked_columns）与行数，不要编造未返回的数据。",
+        "4. 总结答案时，请明确引用返回的 provenance 中的本体版本、策略版本、脱敏字段（masked_columns）与行数，不要编造未返回的数据。",
     ]
 )
 
@@ -383,7 +467,7 @@ MCP_TOOLS = [
     },
     {
         "name": "execute_sql",
-        "description": "Execute a validated read-only SQL query via Dataphin JDBC Delegation (enforces column visibility, masking, and RLS). Always pass `question` and cite `provenance`.",
+        "description": "Execute a validated read-only SQL query via Dataphin JDBC Delegation (enforces column visibility, lineage masking, and RLS). Always pass `question` and cite `provenance`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -403,7 +487,7 @@ MCP_TOOLS = [
 
 @app.post("/mcp")
 async def mcp_endpoint(request: Request) -> dict[str, Any]:
-    caller = _authenticate(request)
+    caller = await _authenticate(request)
     payload = await request.json()
     rpc_id = payload.get("id")
     method = str(payload.get("method") or "")

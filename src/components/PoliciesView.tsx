@@ -10,7 +10,12 @@ import {
   UserProfile,
 } from '../types/governance';
 import { ACCESS_LABELS, ROLE_LABELS } from '../data/seed';
-import { api, type PolicyOntologyMeta } from '../lib/api';
+import {
+  api,
+  type PolicyChangeLogItem,
+  type PolicyOntologyMeta,
+  type PolicyVersionSummary,
+} from '../lib/api';
 import {
   EffectivePermissionPreview,
   SemanticPolicyPanel,
@@ -39,9 +44,15 @@ export function PoliciesView({
   const [selectedUserId, setSelectedUserId] = useState<string>(users[0]?.id ?? '');
   const [selectedTableId, setSelectedTableId] = useState<string>(tables[0]?.id ?? '');
   const [showAddForm, setShowAddForm] = useState(false);
-  const [rightTab, setRightTab] = useState<'semantic' | 'tables' | 'preview'>('tables');
+  const [rightTab, setRightTab] = useState<'semantic' | 'tables' | 'preview' | 'versions'>('tables');
   const [ontologyMeta, setOntologyMeta] = useState<PolicyOntologyMeta | null>(null);
   const [metaLoading, setMetaLoading] = useState(false);
+  const [activePolicyVersion, setActivePolicyVersion] = useState<string>('p0');
+  const [policyStorageBackend, setPolicyStorageBackend] = useState<string>('json_atomic');
+  const [versionHistory, setVersionHistory] = useState<PolicyVersionSummary[]>([]);
+  const [changeLogs, setChangeLogs] = useState<PolicyChangeLogItem[]>([]);
+  const [versionMsg, setVersionMsg] = useState<string | null>(null);
+  const [versionErr, setVersionErr] = useState<string | null>(null);
 
   const [newName, setNewName] = useState('');
   const [newTitle, setNewTitle] = useState('');
@@ -68,6 +79,49 @@ export function PoliciesView({
       cancelled = true;
     };
   }, [tables.length]);
+
+  const loadPolicyVersions = () => {
+    if (!isAdmin) return;
+    api
+      .getPolicyVersions()
+      .then((res) => {
+        setActivePolicyVersion(res.activeVersion);
+        setPolicyStorageBackend(res.storageBackend);
+        setVersionHistory(res.history || []);
+        setChangeLogs(res.changeLogs || []);
+      })
+      .catch((err) => setVersionErr((err as Error).message));
+  };
+
+  useEffect(() => {
+    if (rightTab === 'versions' && isAdmin) {
+      loadPolicyVersions();
+    }
+  }, [rightTab, isAdmin]);
+
+  const handleCreateSnapshot = async () => {
+    setVersionMsg(null);
+    setVersionErr(null);
+    try {
+      const res = await api.createPolicySnapshot(undefined, '管理员手动保存策略快照');
+      setVersionMsg(`已创建策略快照 ${res.snapshot.versionId}`);
+      loadPolicyVersions();
+    } catch (err) {
+      setVersionErr((err as Error).message);
+    }
+  };
+
+  const handleRollbackVersion = async (versionId: string) => {
+    setVersionMsg(null);
+    setVersionErr(null);
+    try {
+      const res = await api.rollbackPolicyVersion(versionId);
+      setVersionMsg(`已回滚至快照 ${res.rolledBackTo}（新版本 ${res.activeVersion}），请刷新页面查看最新策略。`);
+      loadPolicyVersions();
+    } catch (err) {
+      setVersionErr((err as Error).message);
+    }
+  };
 
   const activeUser = users.find((u) => u.id === selectedUserId) ?? users[0];
   const activeTable = tables.find((t) => t.id === selectedTableId) ?? tables[0];
@@ -199,7 +253,7 @@ export function PoliciesView({
     if (!activeUser) return;
     onUpdateUser(activeUser.id, (prev) => {
       const prevSem = prev.semanticPolicies || {};
-      const nextMap: Record<string, SemanticAccess> = { ...(prevSem[layer] || {}) };
+      const nextMap: Record<string, string> = { ...(prevSem[layer] || {}) };
       if (access === 'inherit') {
         delete nextMap[key];
       } else {
@@ -210,7 +264,7 @@ export function PoliciesView({
         semanticPolicies: {
           ...prevSem,
           [layer]: nextMap,
-        },
+        } as SemanticPolicies,
       };
     });
   };
@@ -458,6 +512,7 @@ export function PoliciesView({
                 { id: 'semantic', label: '业务域与语义（L1–L3）' },
                 { id: 'tables', label: '物理表与字段（L5）' },
                 { id: 'preview', label: '生效权限预览' },
+                ...(isAdmin ? [{ id: 'versions' as const, label: '策略版本与回滚' }] : []),
               ] as const
             ).map((tab) => {
               const active = rightTab === tab.id;
@@ -478,7 +533,88 @@ export function PoliciesView({
             })}
           </div>
 
-          {rightTab === 'semantic' && activeUser ? (
+          {rightTab === 'versions' && isAdmin ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    策略版本快照与变更追溯
+                  </h3>
+                  <p className="text-xs text-slate-500 font-mono">
+                    当前版本：{activePolicyVersion} · 存储模式：{policyStorageBackend === 'postgres' ? 'PostgreSQL' : 'JSON 原子写入'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleCreateSnapshot()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  创建手动快照
+                </button>
+              </div>
+
+              {versionMsg && (
+                <p className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+                  {versionMsg}
+                </p>
+              )}
+              {versionErr && (
+                <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                  {versionErr}
+                </p>
+              )}
+
+              <div className="space-y-2">
+                <h4 className="text-xs font-semibold text-slate-700">历史快照（支持一键回滚）</h4>
+                {versionHistory.length === 0 ? (
+                  <p className="text-xs text-slate-500">暂无快照，策略变更前会自动保存历史快照。</p>
+                ) : (
+                  <div className="divide-y divide-slate-200 border border-slate-200 rounded-lg text-xs">
+                    {versionHistory.map((snap) => (
+                      <div key={snap.versionId} className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <div className="space-y-0.5">
+                          <p className="font-medium text-slate-900">
+                            <span className="font-mono text-blue-700 mr-2">{snap.versionId}</span>
+                            {snap.label}
+                          </p>
+                          <p className="text-[11px] text-slate-500">
+                            {snap.createdAt.slice(0, 19).replace('T', ' ')} · {snap.createdBy} · {snap.reason}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleRollbackVersion(snap.versionId)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          回滚至此版本
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                <h4 className="text-xs font-semibold text-slate-700">近期策略变更记录</h4>
+                {changeLogs.length === 0 ? (
+                  <p className="text-xs text-slate-500">暂无变更记录。</p>
+                ) : (
+                  <div className="divide-y divide-slate-200 border border-slate-200 rounded-lg text-xs max-h-64 overflow-y-auto">
+                    {changeLogs.slice(0, 20).map((log) => (
+                      <div key={log.id} className="px-3.5 py-2 flex flex-wrap items-baseline justify-between gap-2">
+                        <span className="text-slate-800">{log.summary}</span>
+                        <span className="font-mono text-[11px] text-slate-500">
+                          {log.policyVersion} · {log.actorName} · {log.timestamp.slice(0, 16).replace('T', ' ')}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : rightTab === 'semantic' && activeUser ? (
             <SemanticPolicyPanel
               activeUser={activeUser}
               isAdmin={isAdmin}

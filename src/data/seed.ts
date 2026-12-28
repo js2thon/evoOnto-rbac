@@ -32,6 +32,8 @@ export const DEFAULT_SIMULATOR_OPTIONS: SimulatorOptions = {
   blockSelectStar: true,
   disableSensitiveSamples: true,
   enableJdbcDelegation: true,
+  enforceRlsPredicates: true,
+  defaultUnconfiguredColumnPolicy: 'deny',
   dataphinHost: 'dataphin-jdbc.internal.example.com',
   tenantId: 'tenant_demo_001',
   computeProject: 'dw_prod',

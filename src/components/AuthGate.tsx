@@ -173,7 +173,7 @@ export function AuthGate({ status, onAuthenticated }: AuthGateProps) {
               </p>
               {status.ssoEnabled && (
                 <a
-                  href="/api/auth/sso/callback"
+                  href="/api/auth/sso/login?redirect=1"
                   className="w-full inline-flex items-center justify-center px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors"
                 >
                   使用 {status.ssoProviderName} 登录

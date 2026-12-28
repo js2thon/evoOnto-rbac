@@ -5,16 +5,26 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import re
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence, Set
 
 ALLOWED_ACCOUNT_TYPES = frozenset({"SOURCE_USER_ID", "ACCOUNT_NAME", "USER_ID"})
 ALLOWED_ACCESS_MODES = frozenset({"allow", "mask", "deny"})
-ALLOWED_MASK_STRATEGIES = frozenset({"partial", "hash", "null"})
+ALLOWED_MASK_STRATEGIES = frozenset({"partial", "hash", "null", "redact_derived"})
 ALLOWED_RLS_OPERATORS = frozenset({"eq", "neq", "in"})
+MAX_SQL_LENGTH = 16_384
+MAX_JOIN_COUNT = 6
+MAX_SUBQUERY_DEPTH = 4
+_MAX_NONCE_CACHE_SIZE = 20_000
+
+_NONCE_LOCK = threading.Lock()
+_SEEN_NONCES: OrderedDict[str, float] = OrderedDict()
 
 _SENSITIVE_COL_PATTERNS = (
     "mobile",
@@ -41,6 +51,20 @@ _SENSITIVE_COL_PATTERNS = (
 )
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_.\-:@/]+$")
+
+_SQL_KEYWORDS = frozenset(
+    {
+        "select", "distinct", "all", "from", "where", "group", "by", "having", "order",
+        "asc", "desc", "limit", "offset", "join", "inner", "left", "right", "full",
+        "outer", "cross", "natural", "on", "using", "union", "intersect", "except",
+        "with", "recursive", "as", "and", "or", "not", "is", "null", "true", "false",
+        "in", "exists", "between", "like", "ilike", "case", "when", "then", "else",
+        "end", "cast", "count", "sum", "avg", "min", "max", "coalesce", "nullif",
+        "concat", "concat_ws", "lower", "upper", "substr", "substring", "replace",
+        "trim", "length", "round", "floor", "ceil", "abs", "text", "varchar", "int",
+        "integer", "bigint", "numeric", "decimal", "float", "double", "date", "timestamp",
+    }
+)
 
 
 def is_sensitive_column_name(column_name: str) -> bool:
@@ -107,10 +131,13 @@ class UserDataPolicy:
     domain_policies: Mapping[str, str] = field(default_factory=dict)
     entity_policies: Mapping[str, str] = field(default_factory=dict)
     relation_policies: Mapping[str, str] = field(default_factory=dict)
+    property_policies: Mapping[str, str] = field(default_factory=dict)
     table_domains: Mapping[str, str] = field(default_factory=dict)
     entity_domains: Mapping[str, str] = field(default_factory=dict)
     default_table_policy: str = "deny"
+    default_column_policy: str = "deny"
     is_admin_bypass: bool = False
+    policy_version: str = "p0"
 
     def _lookup_ci(self, mapping: Mapping[str, str], key: str) -> str | None:
         clean = key.strip().lower()
@@ -160,6 +187,14 @@ class UserDataPolicy:
             return False
         return self._lookup_ci(self.relation_policies, relation_id) == "deny"
 
+    def property_mode(self, property_key: str) -> str:
+        if self.is_admin_bypass or not property_key:
+            return "allow"
+        val = self._lookup_ci(self.property_policies, property_key)
+        if val in ALLOWED_ACCESS_MODES:
+            return val
+        return "allow"
+
     def is_table_allowed(self, full_table_name: str) -> bool:
         target = full_table_name.strip().lower()
         if not target:
@@ -193,7 +228,11 @@ class UserDataPolicy:
     def column_mode(self, table: str, column: str) -> str:
         if self.is_admin_bypass:
             return "allow"
-        return self._lookup_col(self.column_access, table, column) or "allow"
+        explicit = self._lookup_col(self.column_access, table, column)
+        if explicit in ALLOWED_ACCESS_MODES:
+            return explicit
+        fallback = (self.default_column_policy or "deny").strip().lower()
+        return fallback if fallback in ALLOWED_ACCESS_MODES else "deny"
 
     def mask_strategy_for(self, table: str, column: str) -> str:
         return self._lookup_col(self.mask_strategies, table, column) or "partial"
@@ -237,9 +276,66 @@ def validate_delegation_identity(account_type: str, delegation_uid: str) -> tupl
     return acct, uid
 
 
-def verify_proxy_headers(headers: Mapping[str, str], max_skew_sec: int = 60) -> CallerContext:
-    secret_raw = os.environ.get("AUTO_ONTOLOGY_INTERNAL_SIGNING_SECRET", "").strip()
-    if not secret_raw:
+def _load_signing_keys() -> dict[str, str]:
+    """Load rotating HMAC secrets from AUTO_ONTOLOGY_INTERNAL_SIGNING_KEYS or single legacy secret."""
+    keys: dict[str, str] = {}
+    multi_raw = os.environ.get("AUTO_ONTOLOGY_INTERNAL_SIGNING_KEYS", "").strip()
+    if multi_raw:
+        if multi_raw.startswith("{"):
+            try:
+                parsed = json.loads(multi_raw)
+                if isinstance(parsed, dict):
+                    for k, v in parsed.items():
+                        ks, vs = str(k).strip(), str(v).strip()
+                        if ks and vs:
+                            keys[ks] = vs
+            except json.JSONDecodeError:
+                pass
+        else:
+            for item in multi_raw.split(","):
+                if ":" in item:
+                    kid, secret = item.split(":", 1)
+                    if kid.strip() and secret.strip():
+                        keys[kid.strip()] = secret.strip()
+    single = os.environ.get("AUTO_ONTOLOGY_INTERNAL_SIGNING_SECRET", "").strip()
+    if single and "v1" not in keys:
+        keys["v1"] = single
+    if single and "__default__" not in keys:
+        keys["__default__"] = single
+    return keys
+
+
+def _check_and_remember_nonce(nonce: str, max_age_sec: int) -> None:
+    now = time.time()
+    cutoff = now - max(max_age_sec * 2, 120)
+    with _NONCE_LOCK:
+        while _SEEN_NONCES:
+            oldest_key, oldest_ts = next(iter(_SEEN_NONCES.items()))
+            if oldest_ts < cutoff or len(_SEEN_NONCES) >= _MAX_NONCE_CACHE_SIZE:
+                _SEEN_NONCES.popitem(last=False)
+            else:
+                break
+        if nonce in _SEEN_NONCES:
+            raise SecurityGuardError("Replayed proxy request nonce detected", code="REPLAY_DETECTED")
+        _SEEN_NONCES[nonce] = now
+
+
+def clear_nonce_cache_for_tests() -> None:
+    with _NONCE_LOCK:
+        _SEEN_NONCES.clear()
+
+
+def verify_proxy_headers(
+    headers: Mapping[str, str],
+    *,
+    method: str = "",
+    path: str = "",
+    body_bytes: bytes = b"",
+    max_skew_sec: int = 60,
+    allow_legacy_v1: bool | None = None,
+) -> CallerContext:
+    keys = _load_signing_keys()
+    if not keys:
         raise SecurityGuardError(
             "AUTO_ONTOLOGY_INTERNAL_SIGNING_SECRET is not configured",
             code="SIGNING_SECRET_MISSING",
@@ -251,6 +347,9 @@ def verify_proxy_headers(headers: Mapping[str, str], max_skew_sec: int = 60) -> 
     delegation_uid = (lower.get("x-dataphin-delegation-uid") or "").strip()
     ts_raw = (lower.get("x-proxy-timestamp") or "").strip()
     sig = (lower.get("x-proxy-signature") or "").strip()
+    nonce = (lower.get("x-proxy-nonce") or "").strip()
+    body_hash_hdr = (lower.get("x-proxy-body-sha256") or "").strip().lower()
+    key_id = (lower.get("x-proxy-key-id") or "").strip()
 
     if not all([user_id, role, account_type, delegation_uid, ts_raw, sig]):
         raise SecurityGuardError("Missing signed gateway headers", code="UNAUTHENTICATED")
@@ -265,10 +364,44 @@ def verify_proxy_headers(headers: Mapping[str, str], max_skew_sec: int = 60) -> 
     if abs(int(time.time()) - ts_int) > max_skew_sec:
         raise SecurityGuardError("Proxy identity signature expired", code="SIGNATURE_EXPIRED")
 
-    payload = f"{user_id}|{role}|{account_type}|{delegation_uid}|{ts_raw}".encode("utf-8")
-    expected = hmac.new(secret_raw.encode("utf-8"), payload, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, sig.lower()):
-        raise SecurityGuardError("Invalid proxy identity signature", code="INVALID_SIGNATURE")
+    # Select candidate secret by key_id (key rotation support)
+    if key_id:
+        secret_raw = keys.get(key_id)
+        if not secret_raw:
+            raise SecurityGuardError(f"Unknown signing key id: {key_id}", code="INVALID_SIGNATURE")
+        candidates = [secret_raw]
+    else:
+        candidates = list(dict.fromkeys(keys.values()))
+
+    is_v2 = bool(nonce)
+    if is_v2:
+        actual_body_sha = hashlib.sha256(body_bytes or b"").hexdigest()
+        if body_hash_hdr and not hmac.compare_digest(body_hash_hdr, actual_body_sha):
+            raise SecurityGuardError("Proxy request body digest mismatch", code="BODY_DIGEST_MISMATCH")
+        body_digest = body_hash_hdr or actual_body_sha
+        payload = (
+            f"{(method or '').upper()}|{path}|{body_digest}|"
+            f"{user_id}|{role}|{account_type}|{delegation_uid}|{ts_raw}|{nonce}"
+        ).encode("utf-8")
+        matched = any(
+            hmac.compare_digest(hmac.new(s.encode("utf-8"), payload, hashlib.sha256).hexdigest(), sig.lower())
+            for s in candidates
+        )
+        if not matched:
+            raise SecurityGuardError("Invalid proxy identity signature (v2)", code="INVALID_SIGNATURE")
+        _check_and_remember_nonce(nonce, max_skew_sec)
+    else:
+        if allow_legacy_v1 is None:
+            allow_legacy_v1 = os.environ.get("REQUIRE_V2_PROXY_SIGNATURE", "false").lower() != "true"
+        if not allow_legacy_v1:
+            raise SecurityGuardError("Missing X-Proxy-Nonce (v2 signature required)", code="NONCE_REQUIRED")
+        payload = f"{user_id}|{role}|{account_type}|{delegation_uid}|{ts_raw}".encode("utf-8")
+        matched = any(
+            hmac.compare_digest(hmac.new(s.encode("utf-8"), payload, hashlib.sha256).hexdigest(), sig.lower())
+            for s in candidates
+        )
+        if not matched:
+            raise SecurityGuardError("Invalid proxy identity signature", code="INVALID_SIGNATURE")
 
     return CallerContext(
         user_id=user_id,
@@ -299,6 +432,75 @@ def _build_rls_expression(pred: RlsPredicate, alias: str | None) -> Any:
     raise SecurityGuardError(f"Unsupported RLS operator: {pred.operator!r}", code="INVALID_RLS")
 
 
+def _split_top_level_csv(clause: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    in_sq = False
+    in_dq = False
+    start = 0
+    for i, ch in enumerate(clause):
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif not in_sq and not in_dq:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+            elif ch == "," and depth == 0:
+                parts.append(clause[start:i].strip())
+                start = i + 1
+    parts.append(clause[start:].strip())
+    return [p for p in parts if p]
+
+
+def extract_projection_lineage_fallback(
+    sql: str,
+    policy: UserDataPolicy,
+    referenced_tables: Sequence[str],
+) -> dict[str, dict[str, Any]]:
+    """Dependency-free projection lineage masker fallback for SELECT alias/expression queries."""
+    cleaned = re.sub(r"--[^\n]*", " ", sql or "")
+    cleaned = re.sub(r"/\*[\s\S]*?\*/", " ", cleaned)
+    cleaned = re.sub(r"'(?:''|[^'])*'", "''", cleaned)
+    m = re.search(r"\bselect\s+(?:distinct\s+)?([\s\S]+?)\s+\bfrom\b", cleaned, re.IGNORECASE)
+    if not m:
+        return {}
+    out_map: dict[str, dict[str, Any]] = {}
+    for item in _split_top_level_csv(m.group(1)):
+        as_match = re.search(r"\s+as\s+\"?([A-Za-z_][A-Za-z0-9_]*)\"?\s*$", item, re.IGNORECASE)
+        if as_match:
+            alias = as_match.group(1).lower()
+            expr_str = item[: as_match.start()].strip()
+        else:
+            alias = ""
+            expr_str = item.strip()
+
+        is_simple = bool(re.match(r"^(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?\.)*\"?[A-Za-z_][A-Za-z0-9_]*\"?$", expr_str))
+        # Find all column-like tokens inside expression
+        col_tokens = re.findall(r"(?:([A-Za-z_][A-Za-z0-9_]*)\.)?([A-Za-z_][A-Za-z0-9_]*)(?!\s*\()", expr_str)
+        output_name = alias or (col_tokens[-1][1].lower() if is_simple and col_tokens else expr_str.lower())
+        for _qual, col in col_tokens:
+            col_low = col.lower()
+            if col_low in _SQL_KEYWORDS:
+                continue
+            for tbl in referenced_tables:
+                if policy.column_mode(tbl, col_low) == "mask":
+                    strat = "redact_derived" if not is_simple else policy.mask_strategy_for(tbl, col_low)
+                    out_map[output_name] = {
+                        "output_column": output_name,
+                        "source_column": col_low,
+                        "table": tbl,
+                        "derived": not is_simple,
+                        "strategy": strat,
+                    }
+                    break
+            if output_name in out_map and out_map[output_name]["derived"]:
+                break
+    return out_map
+
+
 def validate_readonly_sql(
     sql: str,
     policy: UserDataPolicy,
@@ -306,7 +508,7 @@ def validate_readonly_sql(
     block_select_star: bool = True,
     enforce_rls: bool = True,
     dialect: str = "spark",
-) -> tuple[str, list[str], list[str]]:
+) -> tuple[str, list[str], list[str], dict[str, dict[str, Any]]]:
     import sqlglot
     from sqlglot import exp
     from sqlglot.errors import SqlglotError
@@ -314,6 +516,8 @@ def validate_readonly_sql(
     raw = (sql or "").strip()
     if not raw:
         raise SecurityGuardError("Empty SQL statement", code="EMPTY_SQL")
+    if len(raw) > MAX_SQL_LENGTH:
+        raise SecurityGuardError(f"SQL exceeds maximum length ({MAX_SQL_LENGTH})", code="SQL_TOO_LONG")
 
     try:
         expressions = sqlglot.parse(raw, read=dialect)
@@ -327,6 +531,26 @@ def validate_readonly_sql(
     ast = non_empty[0]
     if not isinstance(ast, (exp.Select, exp.Union, exp.Subquery, exp.Intersect, exp.Except)):
         raise SecurityGuardError("Only SELECT read-only queries are allowed", code="NON_READONLY_SQL")
+
+    # Complexity limits (JOIN count & subquery nesting depth)
+    join_count = len(list(ast.find_all(exp.Join)))
+    if join_count > MAX_JOIN_COUNT:
+        raise SecurityGuardError(f"Query exceeds max JOIN count ({MAX_JOIN_COUNT})", code="TOO_MANY_JOINS")
+    max_depth = 0
+    for sel in ast.find_all(exp.Select):
+        depth = 0
+        parent = sel.parent
+        while parent is not None:
+            if isinstance(parent, exp.Select):
+                depth += 1
+            parent = parent.parent
+        if depth > max_depth:
+            max_depth = depth
+    if max_depth > MAX_SUBQUERY_DEPTH:
+        raise SecurityGuardError(
+            f"Query exceeds max subquery depth ({MAX_SUBQUERY_DEPTH})",
+            code="SUBQUERY_TOO_DEEP",
+        )
 
     if block_select_star:
         for star in ast.find_all(exp.Star):
@@ -355,6 +579,15 @@ def validate_readonly_sql(
             code="UNVERIFIABLE_SOURCE",
         )
 
+    # Check SELECT * fail-closed even when block_select_star is off if default_column_policy is deny
+    if not block_select_star and not policy.is_admin_bypass:
+        for star in ast.find_all(exp.Star):
+            if not isinstance(star.parent, exp.Count) and policy.default_column_policy == "deny":
+                raise SecurityGuardError(
+                    "SELECT * is blocked under default-deny column policy",
+                    code="SELECT_STAR_FORBIDDEN",
+                )
+
     masked_columns: set[str] = set()
     for col in ast.find_all(exp.Column):
         col_name = (col.name or "").strip().lower()
@@ -366,12 +599,62 @@ def validate_readonly_sql(
             if qualifier and qualifier in alias_to_table
             else list(referenced_tables)
         )
+        explicit_modes: list[tuple[str, str]] = []
         for tbl in targets:
-            mode = policy.column_mode(tbl, col_name)
-            if mode == "deny":
-                raise SecurityGuardError(f"Column access denied: {tbl}.{col_name}", code="COLUMN_DENIED")
-            if mode == "mask":
-                masked_columns.add(f"{tbl}.{col_name}")
+            explicit = policy._lookup_col(policy.column_access, tbl, col_name)
+            if explicit in ALLOWED_ACCESS_MODES:
+                explicit_modes.append((tbl, explicit))
+        if explicit_modes:
+            for tbl, mode in explicit_modes:
+                if mode == "deny":
+                    raise SecurityGuardError(f"Column access denied: {tbl}.{col_name}", code="COLUMN_DENIED")
+                if mode == "mask":
+                    masked_columns.add(f"{tbl}.{col_name}")
+        else:
+            fallback_mode = policy.default_column_policy
+            if not policy.is_admin_bypass and fallback_mode == "deny":
+                raise SecurityGuardError(
+                    f"Unconfigured column denied by default policy: {col_name}",
+                    code="COLUMN_DENIED",
+                )
+            if not policy.is_admin_bypass and fallback_mode == "mask":
+                for tbl in targets:
+                    masked_columns.add(f"{tbl}.{col_name}")
+
+    # Build AST projection lineage map so aliases, CASE WHEN, CONCAT, aggregates cannot bypass masking
+    projection_mask_map: dict[str, dict[str, Any]] = {}
+    root_select = ast if isinstance(ast, exp.Select) else ast.find(exp.Select)
+    if root_select is not None and not policy.is_admin_bypass:
+        for proj in root_select.expressions:
+            out_name = (proj.alias_or_name or "").strip().lower()
+            if not out_name:
+                continue
+            unwrapped = proj.this if isinstance(proj, exp.Alias) else proj
+            is_derived = not isinstance(unwrapped, exp.Column)
+            for col in proj.find_all(exp.Column):
+                col_name = (col.name or "").strip().lower()
+                if not col_name or col_name == "*":
+                    continue
+                qualifier = (col.table or "").strip().lower()
+                targets = (
+                    [alias_to_table[qualifier]]
+                    if qualifier and qualifier in alias_to_table
+                    else list(referenced_tables)
+                )
+                for tbl in targets:
+                    mode = policy.column_mode(tbl, col_name)
+                    if mode == "mask":
+                        strat = "redact_derived" if is_derived else policy.mask_strategy_for(tbl, col_name)
+                        projection_mask_map[out_name] = {
+                            "output_column": out_name,
+                            "source_column": col_name,
+                            "table": tbl,
+                            "derived": is_derived,
+                            "strategy": strat,
+                        }
+                        break
+                if out_name in projection_mask_map and projection_mask_map[out_name]["derived"]:
+                    break
 
     if enforce_rls and not policy.is_admin_bypass:
         for select_node in ast.find_all(exp.Select):
@@ -389,12 +672,14 @@ def validate_readonly_sql(
             for clause in clauses:
                 select_node.where(clause, copy=False)
 
-    return ast.sql(dialect=dialect), sorted(referenced_tables), sorted(masked_columns)
+    return ast.sql(dialect=dialect), sorted(referenced_tables), sorted(masked_columns), projection_mask_map
 
 
 def mask_value(value: Any, strategy: str = "partial") -> Any:
     if value is None or strategy == "null":
         return None
+    if strategy == "redact_derived":
+        return "[MASKED_EXPR]"
     text = str(value)
     if strategy == "hash":
         return f"sha256:{hashlib.sha256(text.encode('utf-8')).hexdigest()[:12]}"
@@ -412,6 +697,7 @@ def mask_result_rows(
     rows: list[dict[str, Any]],
     policy: UserDataPolicy,
     referenced_tables: Sequence[str],
+    projection_mask_map: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     if policy.is_admin_bypass or not rows:
         return rows, []
@@ -419,7 +705,12 @@ def mask_result_rows(
     col_strategies: dict[str, str] = {}
     for col in rows[0].keys():
         col_str = str(col)
-        bare = col_str.rsplit(".", 1)[-1]
+        low_col = col_str.lower()
+        bare = low_col.rsplit(".", 1)[-1]
+        if projection_mask_map and (low_col in projection_mask_map or bare in projection_mask_map):
+            info = projection_mask_map.get(low_col) or projection_mask_map.get(bare)
+            col_strategies[col_str] = str(info.get("strategy") or "partial") if info else "partial"
+            continue
         for tbl in referenced_tables:
             if policy.column_mode(tbl, bare) == "mask":
                 col_strategies[col_str] = policy.mask_strategy_for(tbl, bare)

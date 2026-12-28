@@ -63,6 +63,8 @@ export interface SemanticPolicies {
   entities?: Record<string, SemanticAccess>;
   /** Layer 3: Relation / link traversal policies (key = relation.id). */
   relations?: Record<string, SemanticAccess>;
+  /** Layer 4: Ontology property-level policies (key = termId.propertyName or mapping.id). */
+  properties?: Record<string, ColumnAccess>;
 }
 
 export interface BusinessDomainDef {
@@ -105,14 +107,87 @@ export interface UserProfile {
   semanticPolicies?: SemanticPolicies;
 }
 
+export type UnconfiguredColumnPolicy = 'deny' | 'mask' | 'allow';
+
 export interface SimulatorOptions {
   enableMetadataPrefilter: boolean;
   blockSelectStar: boolean;
   disableSensitiveSamples: boolean;
   enableJdbcDelegation: boolean;
+  /** Independent from enableJdbcDelegation: turning off JDBC delegation never disables RLS enforcement. */
+  enforceRlsPredicates?: boolean;
+  /** Safe default for physical columns not explicitly listed in policy.columns. Defaults to 'deny'. */
+  defaultUnconfiguredColumnPolicy?: UnconfiguredColumnPolicy;
   dataphinHost: string;
   tenantId: string;
   computeProject: string;
+}
+
+export type PolicyRuleEffect = 'allow' | 'mask' | 'deny';
+
+export interface StandardizedPolicyRule {
+  id: string;
+  subject: {
+    role?: AutoOntologyRole;
+    userId?: string;
+    department?: string;
+    region?: string;
+  };
+  resource: {
+    domain?: string;
+    entity?: string;
+    relation?: string;
+    property?: string;
+    table?: string;
+    column?: string;
+  };
+  action: 'read' | 'browse' | 'execute_sql' | 'query_metric' | 'traverse' | '*';
+  condition?: Record<string, string | string[]>;
+  effect: PolicyRuleEffect;
+  priority?: number;
+  description?: string;
+}
+
+export interface ProjectionMaskTrace {
+  outputColumn: string;
+  sourceColumn: string;
+  table?: string;
+  derived: boolean;
+  strategy: string;
+}
+
+export interface PolicyDecisionTrace {
+  policyVersion: string;
+  engine: 'node_pdp' | 'python_gateway_pdp';
+  decision: DecisionStatus;
+  reasonCode: string;
+  matchedRules: string[];
+  evaluatedLayers: string[];
+  projectionMasks?: ProjectionMaskTrace[];
+  effectiveAt: string;
+}
+
+export interface PolicyVersionSnapshot {
+  versionId: string;
+  label: string;
+  createdAt: string;
+  createdBy: string;
+  reason: string;
+  userPolicies: Record<string, { policies: Record<string, TablePolicy>; semanticPolicies?: SemanticPolicies }>;
+  options?: Pick<SimulatorOptions, 'enforceRlsPredicates' | 'defaultUnconfiguredColumnPolicy' | 'blockSelectStar'>;
+}
+
+export interface PolicyChangeRecord {
+  id: string;
+  policyVersion: string;
+  timestamp: string;
+  actorId: string;
+  actorName: string;
+  targetType: 'table_policy' | 'semantic_policy' | 'options' | 'rollback' | 'snapshot' | 'token' | 'user';
+  targetId: string;
+  summary: string;
+  before?: unknown;
+  after?: unknown;
 }
 
 export type DecisionStatus = 'allow' | 'filtered' | 'deny';
@@ -139,6 +214,10 @@ export interface EvaluationTrace {
   referencedColumns: string[];
   jdbcUrlMasked: string;
   delegationEnabled: boolean;
+  rlsEnforced?: boolean;
+  policyVersion?: string;
+  projectionMasks?: ProjectionMaskTrace[];
+  decisionTrace?: PolicyDecisionTrace;
   accountType: DataphinAccountType;
   delegationUid: string;
   decision: DecisionStatus;
@@ -170,6 +249,8 @@ export interface AuditLogEntry {
   question: string;
   sql: string;
   delegationEnabled: boolean;
+  policyVersion?: string;
+  reasonCode?: string;
   decision: DecisionStatus;
   httpStatus: 200 | 403;
   returnedRows: number;
