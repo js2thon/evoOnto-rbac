@@ -82,6 +82,11 @@ import {
   syncTrajectoriesFromAuditLogs,
 } from './server/evolutionEngine.ts';
 import { handleAdminMcpRpc, handleUserMcpRpc } from './server/mcpHandlers.ts';
+import {
+  executeDeterministicMetricQuery,
+  listAuthorizedMetrics,
+  type MetricQueryInput,
+} from './server/metricQuery.ts';
 
 dotenv.config();
 
@@ -1578,6 +1583,36 @@ async function startServer(): Promise<void> {
       );
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/evo/metrics', requireAuth, (req, res) => {
+    try {
+      res.json(listAuthorizedMetrics(req.caller!.user, getEvoOptions()));
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message || '读取指标列表失败。' });
+    }
+  });
+
+  app.post('/api/evo/metrics/query', requireAuth, async (req, res) => {
+    try {
+      const state = loadState();
+      const opts = getEvoOptions();
+      const result = await executeDeterministicMetricQuery(
+        (req.body || {}) as MetricQueryInput,
+        req.caller!.user,
+        {
+          hideDeniedColumns: opts.hideDeniedColumns,
+          disableSensitiveSamples: opts.disableSensitiveSamples,
+          blockSelectStar: state.simulatorOptions.blockSelectStar,
+          authMethod: req.caller!.authMethod,
+          enableJdbcDelegation: state.simulatorOptions.enableJdbcDelegation,
+        }
+      );
+      res.json(result);
+    } catch (err) {
+      const status = (err as Error & { status?: number }).status || 500;
+      res.status(status).json({ error: (err as Error).message || '指标查询失败。' });
     }
   });
 

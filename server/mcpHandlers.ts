@@ -21,6 +21,11 @@ import { loadState, saveState, type ServerUserRecord } from './store.ts';
 import { resolveTableDomain } from './semanticPolicy.ts';
 import { ONTOLOGY_TABLES } from '../src/data/seed.ts';
 import { evaluateMcpRequest } from '../src/engine/policyEngine.ts';
+import {
+  executeDeterministicMetricQuery,
+  listAuthorizedMetrics,
+  type MetricFilterInput,
+} from './metricQuery.ts';
 import type { AuditLogEntry, AuthMethod, DecisionStatus } from '../src/types/governance.ts';
 
 interface JsonRpcRequest {
@@ -38,10 +43,11 @@ interface McpToolDef {
 
 const USER_MCP_INSTRUCTIONS = [
   '你已接入 EvoOntology RBAC 本体语义与受控查询服务。为保证与 Web 管控台口径一致，请严格遵循以下流程：',
-  '1. 先调用 browse_semantics 或 resolve_semantics 检索授权术语、物理映射（mappings）、关联关系（relations）与口径/隐私约束（constraints）。',
-  '2. 构造只读 SELECT SQL（禁止 SELECT *），严格遵循返回的所有 constraint 与 relation 连接条件；聚合统计（SUM/COUNT/AVG/GROUP BY）优先下推到 SQL 执行。',
-  '3. 调用 execute_sql 时务必同时传入用户的自然语言原问题（question 参数），以便审计与口径追溯。',
-  '4. 总结答案时，请明确引用返回的 provenance 字段中的本体版本、行级过滤（applied_row_filters）、脱敏字段（masked_columns）及是否截断（truncated），不要编造未返回的数据。',
+  '1. 若问题是核心指标统计，优先调用 list_metrics + query_metric（由服务端确定性编译 SQL，口径 100% 一致、零幻觉）。',
+  '2. 否则先调用 browse_semantics 或 resolve_semantics 检索授权术语、物理映射（mappings）、关联关系（relations）与口径/隐私约束（constraints）。',
+  '3. 构造只读 SELECT SQL（禁止 SELECT *），严格遵循返回的所有 constraint 与 relation 连接条件；聚合统计（SUM/COUNT/AVG/GROUP BY）优先下推到 SQL 执行。',
+  '4. 调用 query_metric 或 execute_sql 时务必同时传入用户的自然语言原问题（question 参数），以便审计与口径追溯。',
+  '5. 总结答案时，请明确引用返回的 provenance 字段中的本体版本、行级过滤（applied_row_filters）、脱敏字段（masked_columns）及是否截断（truncated），不要编造未返回的数据。',
 ].join('\n');
 
 export const USER_MCP_PROMPTS = [
@@ -108,6 +114,44 @@ export const USER_MCP_TOOLS: McpToolDef[] = [
         },
       },
       required: ['sql'],
+    },
+  },
+  {
+    name: 'list_metrics',
+    description:
+      'List authorized deterministic business metrics (id, name, table, aggregation, and visible dimensions) derived from the active ontology.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'query_metric',
+    description:
+      'Execute a deterministic metric query compiled server-side from the ontology (guarantees consistent calculation across Web console and MCP Agents). Prefer this over raw execute_sql for metric questions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        metric_id: { type: 'string', description: 'Metric term id, name, or alias from list_metrics' },
+        group_by: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional authorized dimension columns to group by',
+        },
+        filters: {
+          type: 'array',
+          description: 'Optional structured WHERE filters',
+          items: {
+            type: 'object',
+            properties: {
+              column: { type: 'string' },
+              operator: { type: 'string', enum: ['=', '!=', 'IN', '>=', '<=', '>', '<'] },
+              value: {},
+            },
+            required: ['column', 'operator', 'value'],
+          },
+        },
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+        question: { type: 'string', description: 'Original natural-language question for audit logs' },
+      },
+      required: ['metric_id'],
     },
   },
   {
@@ -395,6 +439,26 @@ export async function handleUserMcpRpc(
         context: typeof args.context === 'string' ? args.context : '',
       });
       return wrapToolResult(rpcId, result);
+    }
+    if (name === 'list_metrics') {
+      const result = listAuthorizedMetrics(caller, options);
+      return wrapToolResult(rpcId, result);
+    }
+    if (name === 'query_metric') {
+      const res = await executeDeterministicMetricQuery(
+        {
+          metric_id: String(args.metric_id || ''),
+          group_by: Array.isArray(args.group_by) ? args.group_by.map(String) : undefined,
+          filters: Array.isArray(args.filters)
+            ? (args.filters as MetricFilterInput[])
+            : undefined,
+          limit: args.limit !== undefined ? Number(args.limit) : undefined,
+          question: typeof args.question === 'string' ? args.question : undefined,
+        },
+        caller,
+        options
+      );
+      return wrapToolResult(rpcId, res);
     }
     if (name === 'execute_sql') {
       const sql = String(args.sql || '').trim();
