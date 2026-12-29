@@ -768,6 +768,40 @@ export function TermsVisualView({
                         别名：{term.aliases.join(' / ')}
                       </p>
                     )}
+                    {term.type === 'entity' &&
+                      (term.object_kind ||
+                        (term.source_tables && term.source_tables.length > 0) ||
+                        (term.identity?.business_keys && term.identity.business_keys.length > 0) ||
+                        (term.business_lifecycle?.states && term.business_lifecycle.states.length > 0)) && (
+                        <p className="text-[11px] text-slate-500 flex flex-wrap gap-x-2.5 gap-y-0.5">
+                          {term.object_kind && (
+                            <span>
+                              角色：
+                              {term.object_kind === 'event_fact'
+                                ? '事实表'
+                                : term.object_kind === 'dimension'
+                                  ? '维度表'
+                                  : term.object_kind === 'bridge'
+                                    ? '关联表'
+                                    : term.object_kind === 'summary'
+                                      ? '汇总表'
+                                      : '业务实体'}
+                            </span>
+                          )}
+                          {term.boundary?.role === 'sub_entity' && (
+                            <span>边界：子实体</span>
+                          )}
+                          {term.identity?.business_keys && term.identity.business_keys.length > 0 && (
+                            <span>业务键：{term.identity.business_keys.join(', ')}</span>
+                          )}
+                          {term.business_lifecycle?.states && term.business_lifecycle.states.length > 0 && (
+                            <span>生命周期：{term.business_lifecycle.states.slice(0, 6).join(' → ')}</span>
+                          )}
+                          {term.source_tables && term.source_tables.length > 1 && (
+                            <span>聚类表：{term.source_tables.length} 张</span>
+                          )}
+                        </p>
+                      )}
                   </button>
                 );
               })}

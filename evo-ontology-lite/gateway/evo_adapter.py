@@ -242,6 +242,16 @@ class GuardedEvoOntology:
 
         blocked_term_ids = all_term_ids_with_mapping - allowed_term_ids
 
+        # Allow unmapped ObjectType entity nodes ONLY when at least one of their
+        # has_property targets is authorized (fail-closed: zero visible columns => hidden).
+        entities_with_visible_props: set[str] = set()
+        for r in records.get("relations", []):
+            rtype = str(r.get("relation_type") or "").strip().lower()
+            src = str(r.get("source") or r.get("from_term") or "").strip()
+            dst = str(r.get("target") or r.get("to_term") or "").strip()
+            if rtype == "has_property" and src and dst in allowed_term_ids:
+                entities_with_visible_props.add(src)
+
         allowed_terms: list[dict[str, Any]] = []
         allowed_evidence_refs: set[str] = set()
         for t in records.get("terms", []):
@@ -249,12 +259,16 @@ class GuardedEvoOntology:
             scope = str(t.get("scope") or "").strip()
             is_unmapped = tid not in all_term_ids_with_mapping
             is_global = scope.lower() == "global"
+            is_visible_entity = (
+                str(t.get("type") or "").strip().lower() == "entity"
+                and tid in entities_with_visible_props
+            )
             eff_term_dom = term_domain_by_id.get(tid) or ("" if is_global else scope)
             if (
                 (eff_term_dom and policy.is_domain_denied(eff_term_dom))
                 or (tid and policy.is_entity_denied(tid))
                 or tid in blocked_term_ids
-                or (is_unmapped and not is_global)
+                or (is_unmapped and not is_global and not is_visible_entity)
             ):
                 hidden_count += 1
                 continue
@@ -797,6 +811,8 @@ class GuardedEvoOntology:
             existing_records=raw,
             source_name=source_name,
             min_confidence=min_confidence,
+            document_text=str(schema_bundle.get("document_text") or ""),
+            join_hints=schema_bundle.get("join_hints"),
         )
         committed = None
         staged_ids: list[str] = []

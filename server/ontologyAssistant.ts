@@ -238,6 +238,7 @@ export async function runOntologyAssistant(params: {
         existingTerms: params.records.terms,
         sourceName: params.documentName || 'ddl_upload',
         minConfidence: 0.5,
+        documentText: combinedSourceText,
       });
       const rawChanges: {
         family: 'terms' | 'mappings' | 'relations' | 'constraints';

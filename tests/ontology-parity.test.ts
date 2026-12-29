@@ -13,9 +13,11 @@ import { analyzeOntologyImpact } from '../server/ontologyImpact.ts';
 import { addGoldenEvalCase, runEvalRegression } from '../server/evalSuite.ts';
 import { parseExternalOntology } from '../server/ontologyImporter.ts';
 import { checkConsistency, findOntologyPaths } from '../server/reasoningEngine.ts';
+import { buildOntologyFromSchema } from '../server/constructionEngine.ts';
 import {
   browseLocalSemantics,
   commitLocalBundle,
+  getLocalWorkspaceSnapshot,
   publishLocalProposal,
   resolveLocalSemantics,
   stageLocalProposal,
@@ -509,8 +511,227 @@ semantic_models:
     assert.ok(parsed.terms.some((t) => String(t.name || '').includes('total_revenue') || String(t.definition || '').includes('总营收')));
     assert.ok(parsed.mappings.some((m) => String(m.aggregation_semantics || '').toUpperCase().includes('SUM')));
   } finally {
-    if (prevWs === undefined) delete process.env.EVO_WORKSPACE_DIR;
-    else process.env.EVO_WORKSPACE_DIR = prevWs;
+    if (prevWs === undefined) delete process.env.EVO_WORKSPACE_PATH;
+    else process.env.EVO_WORKSPACE_PATH = prevWs;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('P0-P2 Object Semantics: FK lifting, table roles, bridge N:M, clustering, doc+sample, disambiguation, and RBAC entity visibility', () => {
+  const prevWs = process.env.EVO_WORKSPACE_PATH;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evo-obj-'));
+  process.env.EVO_WORKSPACE_PATH = tmpDir;
+  try {
+    const built = buildOntologyFromSchema(
+      {
+        schema: 'public',
+        document_text: '订单（又称 交易单）\n订单状态：待支付 -> 已支付 -> 已发货 -> 已完成\n唯一标识：order_no',
+        tables: [
+          {
+            name: 'customer',
+            comment: '客户',
+            columns: [
+              { name: 'customer_id', type: 'bigint', is_pk: true, sample_values: ['C1', 'C2', 'C3'] },
+              { name: 'customer_code', type: 'varchar', is_unique: true },
+            ],
+          },
+          {
+            name: 'orders_2024',
+            comment: '订单',
+            columns: [
+              { name: 'order_id', type: 'bigint', is_pk: true },
+              { name: 'order_no', type: 'varchar' },
+              { name: 'customer_id', type: 'bigint', sample_values: ['C1', 'C2'] },
+              { name: 'order_status', type: 'varchar', enum_values: ['待支付', '已支付'] },
+              { name: 'amount', type: 'numeric' },
+              { name: 'created_at', type: 'timestamp' },
+            ],
+          },
+          {
+            name: 'orders_2025',
+            comment: '订单',
+            columns: [
+              { name: 'order_id', type: 'bigint', is_pk: true },
+              { name: 'order_no', type: 'varchar' },
+              { name: 'customer_id', type: 'bigint', sample_values: ['C2', 'C3'] },
+            ],
+          },
+          {
+            name: 'order_item',
+            comment: '订单明细',
+            columns: [
+              { name: 'item_id', type: 'bigint', is_pk: true },
+              { name: 'order_id', type: 'bigint' },
+              { name: 'sku_code', type: 'varchar' },
+            ],
+          },
+          {
+            name: 'tag',
+            comment: '标签',
+            columns: [
+              { name: 'tag_id', type: 'bigint', is_pk: true },
+              { name: 'tag_name', type: 'varchar' },
+            ],
+          },
+          {
+            name: 'rel_order_tag',
+            comment: '订单标签关联',
+            columns: [
+              { name: 'order_id', type: 'bigint', is_pk: true },
+              { name: 'tag_id', type: 'bigint', is_pk: true },
+            ],
+          },
+          {
+            name: 'dim_region',
+            comment: '地区维度',
+            columns: [
+              { name: 'region_code', type: 'varchar', is_pk: true },
+              { name: 'region_name', type: 'varchar' },
+            ],
+          },
+          {
+            name: 'dws_order_daily',
+            comment: '订单日汇总',
+            columns: [
+              { name: 'dt', type: 'date' },
+              { name: 'gmv_amount', type: 'numeric' },
+              { name: 'order_cnt', type: 'bigint' },
+            ],
+          },
+          {
+            schema: 'crm',
+            system_source: 'crm_sys',
+            name: 'account',
+            comment: 'CRM账户',
+            columns: [
+              { name: 'acct_id', type: 'bigint', is_pk: true, sample_values: ['A1', 'A2'] },
+              { name: 'owner_name', type: 'varchar' },
+              { name: 'lead_stage', type: 'varchar' },
+            ],
+          },
+          {
+            schema: 'fin',
+            system_source: 'fin_sys',
+            name: 'account',
+            comment: '财务科目',
+            columns: [
+              { name: 'gl_code', type: 'varchar', is_pk: true, sample_values: ['6001', '6002'] },
+              { name: 'debit_flag', type: 'varchar' },
+              { name: 'ledger_level', type: 'int' },
+            ],
+          },
+        ],
+        foreign_keys: [
+          { source_table: 'order_item', source_column: 'order_id', target_table: 'orders_2024', target_column: 'order_id' },
+          { source_table: 'rel_order_tag', source_column: 'order_id', target_table: 'orders_2024', target_column: 'order_id' },
+          { source_table: 'rel_order_tag', source_column: 'tag_id', target_table: 'tag', target_column: 'tag_id' },
+        ],
+      },
+      { sourceName: 'dw_test' }
+    );
+
+    const btRels = built.relations.filter((r) => r.relation_type === 'belongs_to');
+    assert.ok(btRels.length > 0);
+    for (const r of btRels) {
+      assert.ok(String(r.source).startsWith('obj_'), `Expected obj_ source, got ${r.source}`);
+      assert.ok(String(r.target).startsWith('obj_'), `Expected obj_ target, got ${r.target}`);
+      assert.equal(r.domain, 'entity');
+      assert.equal(r.range, 'entity');
+      assert.ok(Array.isArray(r.join_keys) && r.join_keys.length > 0);
+    }
+
+    assert.ok(btRels.some((r) => String(r.target).includes('customer') && r.source_kind === 'inferred_fk_sample'));
+
+    const orderObj = built.terms.find((t) => t.id === 'obj_public_order') as Record<string, any>;
+    assert.ok(orderObj);
+    assert.equal(orderObj.source_tables.length, 2);
+    assert.ok(orderObj.aliases.includes('交易单'));
+    assert.ok(orderObj.identity.business_keys.includes('order_no'));
+    assert.ok(orderObj.business_lifecycle.states.includes('已完成'));
+
+    const rolesByTbl = new Map(
+      built.terms.filter((t) => t.type === 'entity').map((t) => [t.canonical_table, t.object_kind])
+    );
+    assert.equal(rolesByTbl.get('public.rel_order_tag'), 'bridge');
+    assert.equal(rolesByTbl.get('public.dim_region'), 'dimension');
+    assert.equal(rolesByTbl.get('public.dws_order_daily'), 'summary');
+
+    assert.ok(built.relations.some((r) => r.relation_type === 'contains' && r.source === 'obj_public_order' && r.target === 'obj_public_order_item'));
+    assert.ok(built.relations.some((r) => r.relation_type === 'associated_with' && r.cardinality === 'N:M' && r.via_table === 'public.rel_order_tag'));
+    assert.ok(built.disambiguation_candidates.some((d) => d.classification === 'homonym_conflict'));
+
+    // Verify Node RBAC preserves obj_* and lifted relation only when both endpoints have allowed properties
+    commitLocalBundle(
+      {
+        terms: built.terms,
+        mappings: built.mappings,
+        relations: built.relations,
+        constraints: built.constraints,
+        evidence: built.evidence,
+      },
+      'admin'
+    );
+    const ordOnlyUser = {
+      id: 'u_ord_only',
+      name: 'OrdOnly',
+      role: 'analyst',
+      email: 'o@x.com',
+      delegationUid: 'ord',
+      accountType: 'personal',
+      policies: {
+        'public.orders_2024': {
+          visible: true,
+          allowSampleValues: false,
+          rowRule: null,
+          columns: { order_id: 'allow', customer_id: 'allow', order_no: 'allow', order_status: 'allow', amount: 'allow', created_at: 'allow' },
+        },
+        'public.customer': {
+          visible: false,
+          allowSampleValues: false,
+          rowRule: null,
+          columns: { customer_id: 'deny' },
+        },
+      },
+    } as unknown as ServerUserRecord;
+    const bothUser = {
+      id: 'u_both',
+      name: 'Both',
+      role: 'analyst',
+      email: 'b@x.com',
+      delegationUid: 'both',
+      accountType: 'personal',
+      policies: {
+        'public.orders_2024': {
+          visible: true,
+          allowSampleValues: false,
+          rowRule: null,
+          columns: { order_id: 'allow', customer_id: 'allow', order_no: 'allow', order_status: 'allow', amount: 'allow', created_at: 'allow' },
+        },
+        'public.customer': {
+          visible: true,
+          allowSampleValues: false,
+          rowRule: null,
+          columns: { customer_id: 'allow', customer_code: 'allow' },
+        },
+      },
+    } as unknown as ServerUserRecord;
+    const bothView = getLocalWorkspaceSnapshot(bothUser, { hideDeniedColumns: true, disableSensitiveSamples: true });
+    assert.ok(bothView.terms.some((t) => t.id === 'obj_public_order'));
+    assert.ok(bothView.terms.some((t) => t.id === 'obj_public_customer'));
+    assert.ok(
+      bothView.relations.some(
+        (r) => r.source === 'obj_public_order' && r.target === 'obj_public_customer' && r.relation_type === 'belongs_to'
+      )
+    );
+
+    const ordView = getLocalWorkspaceSnapshot(ordOnlyUser, { hideDeniedColumns: true, disableSensitiveSamples: true });
+    assert.ok(ordView.terms.some((t) => t.id === 'obj_public_order'));
+    assert.ok(!ordView.terms.some((t) => t.id === 'obj_public_customer'));
+    assert.ok(!ordView.relations.some((r) => r.target === 'obj_public_customer'));
+  } finally {
+    if (prevWs === undefined) delete process.env.EVO_WORKSPACE_PATH;
+    else process.env.EVO_WORKSPACE_PATH = prevWs;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

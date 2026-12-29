@@ -983,6 +983,33 @@ export function RelationsGraphView({
                   />
                 </label>
 
+                {selection.kind === 'relation' && (() => {
+                  const curRel = relations.find((r) => r.id === selection.id);
+                  if (!curRel || (!curRel.via_table && !curRel.source_kind && !(curRel.join_keys && curRel.join_keys.length))) {
+                    return null;
+                  }
+                  return (
+                    <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600 space-y-1">
+                      {curRel.source_kind && (
+                        <div>来源类型：<span className="font-mono">{curRel.source_kind}</span></div>
+                      )}
+                      {curRel.via_table && (
+                        <div>关联中转表：<span className="font-mono">{curRel.via_table}</span></div>
+                      )}
+                      {curRel.join_keys && curRel.join_keys.length > 0 && (
+                        <div>
+                          映射键：
+                          <span className="font-mono">
+                            {curRel.join_keys
+                              .map((jk) => `${jk.source_column || '?'} = ${jk.target_column || '?'}`)
+                              .join(' · ')}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 <div className="grid grid-cols-2 gap-2.5 items-center">
                   <label className="block space-y-1">
                     <span className="text-slate-600 font-medium">关系基数</span>

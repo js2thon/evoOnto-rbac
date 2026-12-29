@@ -208,6 +208,9 @@ def introspect_postgres_schema(params: dict[str, Any]) -> dict[str, Any]:
         def _term_id(tbl: str, col: str) -> str:
             return f"term_pg_{_slug(schema)}_{_slug(tbl)}_{_slug(col)}"
 
+        def _obj_id(tbl: str) -> str:
+            return f"obj_pg_{_slug(schema)}_{_slug(tbl)}"
+
         terms: list[dict[str, Any]] = []
         mappings: list[dict[str, Any]] = []
         relations: list[dict[str, Any]] = []
@@ -230,6 +233,24 @@ def introspect_postgres_schema(params: dict[str, Any]) -> dict[str, Any]:
                     "result": f"{len(cols)} columns discovered",
                     "validation_method": "information_schema_scan",
                     "timestamp": now_iso,
+                }
+            )
+            obj_tid = _obj_id(tbl)
+            terms.append(
+                {
+                    "id": obj_tid,
+                    "name": tbl_comment or tbl,
+                    "type": "entity",
+                    "object_kind": "entity",
+                    "definition": tbl_comment or f"PostgreSQL 业务实体 {schema}.{tbl}",
+                    "scope": schema,
+                    "aliases": [tbl, f"{schema}.{tbl}"],
+                    "source_tables": [f"{schema}.{tbl}"],
+                    "canonical_table": f"{schema}.{tbl}",
+                    "identity": {"primary_keys": pk_cols, "business_keys": [], "surrogate_keys": [c for c in pk_cols if c.lower() == "id"]},
+                    "boundary": {"role": "aggregate_root", "physical_tables": [f"{schema}.{tbl}"], "system_source": "postgresql"},
+                    "evidence_refs": [ev_id],
+                    "lifecycle": {"state": "active"},
                 }
             )
             for _, col_name, data_type, col_comment, is_pk in cols:
@@ -272,6 +293,17 @@ def introspect_postgres_schema(params: dict[str, Any]) -> dict[str, Any]:
                         "lifecycle": {"state": "active"},
                     }
                 )
+                relations.append(
+                    {
+                        "id": f"rel_pg_has_{_slug(schema)}_{_slug(tbl)}_{_slug(col_name)}",
+                        "source": obj_tid,
+                        "relation_type": "has_property",
+                        "target": t_id,
+                        "description": f"{schema}.{tbl} 包含属性 {col_name}",
+                        "evidence_refs": [ev_id],
+                        "lifecycle": {"state": "active"},
+                    }
+                )
                 if pii:
                     constraints.append(
                         {
@@ -297,15 +329,35 @@ def introspect_postgres_schema(params: dict[str, Any]) -> dict[str, Any]:
                 }
             )
 
+        pk_by_table = {
+            tbl: {c[1].lower() for c in cols_by_table.get(tbl, []) if c[4]}
+            for tbl in table_names
+        }
         for con_name, src_tbl, src_col, dst_tbl, dst_col in fk_rows:
+            src_oid = _obj_id(src_tbl)
+            dst_oid = _obj_id(dst_tbl)
+            src_pks = pk_by_table.get(src_tbl, set())
+            cardinality = "1:1" if (len(src_pks) == 1 and src_col.lower() in src_pks) else "N:1"
             relations.append(
                 {
                     "id": f"rel_pg_{_slug(con_name)}_{_slug(src_col)}",
-                    "source": _term_id(src_tbl, src_col),
+                    "source": src_oid,
                     "relation_type": "belongs_to",
-                    "target": _term_id(dst_tbl, dst_col),
+                    "target": dst_oid,
+                    "domain": "entity",
+                    "range": "entity",
+                    "cardinality": cardinality,
+                    "join_keys": [
+                        {
+                            "source_table": f"{schema}.{src_tbl}",
+                            "source_column": src_col,
+                            "target_table": f"{schema}.{dst_tbl}",
+                            "target_column": dst_col,
+                        }
+                    ],
                     "connection_condition": f"{schema}.{src_tbl}.{src_col} = {schema}.{dst_tbl}.{dst_col}",
-                    "description": f"由 PostgreSQL 外键约束 {con_name} 自动识别。",
+                    "description": f"由 PostgreSQL 外键约束 {con_name} 自动提升为业务对象关系（映射键: {src_tbl}.{src_col} -> {dst_tbl}.{dst_col}）。",
+                    "source_kind": "schema_fk",
                     "evidence_refs": [f"ev_pg_{_slug(schema)}_{_slug(src_tbl)}"],
                     "lifecycle": {"state": "active"},
                 }

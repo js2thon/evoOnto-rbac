@@ -355,6 +355,7 @@ export async function introspectPostgresSchema(
 
     const colTermId = (table: string, col: string) =>
       `term_pg_${slug(schema)}_${slug(table)}_${slug(col)}`;
+    const objTermId = (table: string) => `obj_pg_${slug(schema)}_${slug(table)}`;
 
     const tableCommentMap = new Map(
       tablesRes.rows.map((r) => [r.table_name, r.table_comment || ''])
@@ -374,6 +375,31 @@ export async function introspectPostgresSchema(
         result: `${cols.length} columns discovered${tableComment ? ` · ${tableComment}` : ''}`,
         validation_method: 'information_schema_scan',
         timestamp: nowIso,
+      });
+
+      const objTid = objTermId(table);
+      terms.push({
+        id: objTid,
+        name: tableComment || table,
+        type: 'entity',
+        object_kind: 'entity',
+        definition: tableComment || `PostgreSQL 业务实体 ${schema}.${table}`,
+        scope: schema,
+        aliases: [table, `${schema}.${table}`],
+        source_tables: [`${schema}.${table}`],
+        canonical_table: `${schema}.${table}`,
+        identity: {
+          primary_keys: pkCols,
+          business_keys: [],
+          surrogate_keys: pkCols.filter((c) => c.toLowerCase() === 'id'),
+        },
+        boundary: {
+          role: 'aggregate_root',
+          physical_tables: [`${schema}.${table}`],
+          system_source: 'postgresql',
+        },
+        evidence_refs: [evId],
+        lifecycle: { state: 'active' },
       });
 
       for (const col of cols) {
@@ -409,6 +435,16 @@ export async function introspectPostgresSchema(
           lifecycle: { state: 'active' },
         });
 
+        relations.push({
+          id: `rel_pg_has_${slug(schema)}_${slug(table)}_${slug(col.column_name)}`,
+          source: objTid,
+          relation_type: 'has_property',
+          target: tId,
+          description: `${schema}.${table} 包含属性 ${col.column_name}`,
+          evidence_refs: [evId],
+          lifecycle: { state: 'active' },
+        });
+
         if (pii) {
           constraints.push({
             id: `cst_pg_pii_${slug(schema)}_${slug(table)}_${slug(col.column_name)}`,
@@ -433,16 +469,37 @@ export async function introspectPostgresSchema(
       });
     }
 
+    const pkByTable = new Map<string, Set<string>>();
+    for (const tbl of tableNames) {
+      pkByTable.set(
+        tbl,
+        new Set((colsByTable.get(tbl) || []).filter((c) => c.is_primary_key).map((c) => c.column_name.toLowerCase()))
+      );
+    }
     for (const fk of fkRes.rows) {
-      const srcId = colTermId(fk.source_table, fk.source_column);
-      const dstId = colTermId(fk.target_table, fk.target_column);
+      const srcId = objTermId(fk.source_table);
+      const dstId = objTermId(fk.target_table);
+      const srcPks = pkByTable.get(fk.source_table) || new Set<string>();
+      const cardinality = srcPks.size === 1 && srcPks.has(fk.source_column.toLowerCase()) ? '1:1' : 'N:1';
       relations.push({
         id: `rel_pg_${slug(fk.constraint_name)}_${slug(fk.source_column)}`,
         source: srcId,
         relation_type: 'belongs_to',
         target: dstId,
+        domain: 'entity',
+        range: 'entity',
+        cardinality,
+        join_keys: [
+          {
+            source_table: `${schema}.${fk.source_table}`,
+            source_column: fk.source_column,
+            target_table: `${schema}.${fk.target_table}`,
+            target_column: fk.target_column,
+          },
+        ],
         connection_condition: `${schema}.${fk.source_table}.${fk.source_column} = ${schema}.${fk.target_table}.${fk.target_column}`,
-        description: `由 PostgreSQL 外键约束 ${fk.constraint_name} 自动识别。`,
+        description: `由 PostgreSQL 外键约束 ${fk.constraint_name} 自动提升为业务对象关系（映射键: ${fk.source_table}.${fk.source_column} -> ${fk.target_table}.${fk.target_column}）。`,
+        source_kind: 'schema_fk',
         evidence_refs: [`ev_pg_${slug(schema)}_${slug(fk.source_table)}`],
         lifecycle: { state: 'active' },
       });

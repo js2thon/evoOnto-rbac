@@ -1028,12 +1028,32 @@ export interface EvoTerm {
   id: string;
   name?: string;
   type?: string;
+  object_kind?: 'entity' | 'event_fact' | 'dimension' | 'bridge' | 'summary' | string;
+  object_kind_reasons?: string[];
   definition?: string;
   scope?: string;
   formula?: string;
   derived_formula?: string;
   time_column?: string;
   aliases?: string[];
+  source_tables?: string[];
+  canonical_table?: string;
+  identity?: {
+    primary_keys?: string[];
+    business_keys?: string[];
+    surrogate_keys?: string[];
+  };
+  business_lifecycle?: {
+    status_column?: string | null;
+    states?: string[];
+    source?: string;
+  };
+  boundary?: {
+    role?: string;
+    physical_tables?: string[];
+    system_source?: string;
+    aggregate_root?: string;
+  };
   evidence_refs?: string[];
   lifecycle?: { state?: string };
 }
@@ -1059,8 +1079,19 @@ export interface EvoRelation {
   source?: string;
   relation_type?: string;
   target?: string;
+  domain?: string;
+  range?: string;
   connection_condition?: string;
   cardinality?: string;
+  join_keys?: {
+    source_table?: string;
+    source_column?: string;
+    target_table?: string;
+    target_column?: string;
+  }[];
+  via_table?: string;
+  source_kind?: string;
+  boundary_relation?: string;
   is_default?: boolean;
   description?: string;
   evidence_refs?: string[];

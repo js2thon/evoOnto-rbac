@@ -381,6 +381,16 @@ function filterRecordsForUser(
     if (!allowedTermIds.has(tid)) blockedTermIds.add(tid);
   }
 
+  const entitiesWithVisibleProps = new Set<string>();
+  for (const r of records.relations) {
+    const rtype = String(r.relation_type || '').trim().toLowerCase();
+    const src = String(r.source || r.from_term || '').trim();
+    const dst = String(r.target || r.to_term || '').trim();
+    if (rtype === 'has_property' && src && allowedTermIds.has(dst)) {
+      entitiesWithVisibleProps.add(src);
+    }
+  }
+
   const allowedEvidenceRefs = new Set<string>();
   const allowedTerms: Record<string, unknown>[] = [];
   for (const t of records.terms) {
@@ -388,13 +398,16 @@ function filterRecordsForUser(
     const scope = String(t.scope || '').trim();
     const isUnmapped = !allTermIdsWithMapping.has(tid);
     const isGlobalScope = scope.toLowerCase() === 'global';
+    const isVisibleEntity =
+      String(t.type || '').trim().toLowerCase() === 'entity' &&
+      entitiesWithVisibleProps.has(tid);
     const effectiveTermDomain = termDomainById.get(tid) || (isGlobalScope ? '' : scope);
 
     if (
       (effectiveTermDomain && isDomainDenied(user, effectiveTermDomain)) ||
       (tid && isEntityDenied(user, tid)) ||
       blockedTermIds.has(tid) ||
-      (isUnmapped && !isGlobalScope)
+      (isUnmapped && !isGlobalScope && !isVisibleEntity)
     ) {
       hiddenCount += 1;
       continue;
@@ -1250,6 +1263,8 @@ export function buildLocalFromSchema(
     existingTerms: records.terms,
     sourceName: opts.sourceName,
     minConfidence: opts.minConfidence,
+    documentText: schemaBundle.document_text,
+    joinHints: schemaBundle.join_hints,
   });
 
   const stagedProposals: EvoProposal[] = [];

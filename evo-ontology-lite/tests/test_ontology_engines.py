@@ -428,7 +428,204 @@ class TestOntologyEngines(unittest.TestCase):
             with self.assertRaises(ValueError):
                 adapter.publish_proposal(bad_prop["id"], admin_uid="admin", enforce_eval_gate=True)
 
+    def test_object_level_fk_lifting_semantics_and_rbac(self):
+        schema_bundle = {
+            "schema": "public",
+            "document_text": "订单（又称 交易单）\n订单状态：待支付 -> 已支付 -> 已发货 -> 已完成\n唯一标识：order_no",
+            "tables": [
+                {
+                    "name": "customer",
+                    "comment": "客户",
+                    "columns": [
+                        {"name": "customer_id", "type": "bigint", "is_pk": True, "sample_values": ["C1", "C2", "C3"]},
+                        {"name": "customer_code", "type": "varchar", "is_unique": True},
+                    ],
+                },
+                {
+                    "name": "orders_2024",
+                    "comment": "订单",
+                    "columns": [
+                        {"name": "order_id", "type": "bigint", "is_pk": True},
+                        {"name": "order_no", "type": "varchar"},
+                        {"name": "customer_id", "type": "bigint", "sample_values": ["C1", "C2"]},
+                        {"name": "order_status", "type": "varchar", "enum_values": ["待支付", "已支付"]},
+                        {"name": "amount", "type": "numeric"},
+                        {"name": "created_at", "type": "timestamp"},
+                    ],
+                },
+                {
+                    "name": "orders_2025",
+                    "comment": "订单",
+                    "columns": [
+                        {"name": "order_id", "type": "bigint", "is_pk": True},
+                        {"name": "order_no", "type": "varchar"},
+                        {"name": "customer_id", "type": "bigint", "sample_values": ["C2", "C3"]},
+                    ],
+                },
+                {
+                    "name": "order_item",
+                    "comment": "订单明细",
+                    "columns": [
+                        {"name": "item_id", "type": "bigint", "is_pk": True},
+                        {"name": "order_id", "type": "bigint"},
+                        {"name": "sku_code", "type": "varchar"},
+                    ],
+                },
+                {
+                    "name": "tag",
+                    "comment": "标签",
+                    "columns": [
+                        {"name": "tag_id", "type": "bigint", "is_pk": True},
+                        {"name": "tag_name", "type": "varchar"},
+                    ],
+                },
+                {
+                    "name": "rel_order_tag",
+                    "comment": "订单标签关联",
+                    "columns": [
+                        {"name": "order_id", "type": "bigint", "is_pk": True},
+                        {"name": "tag_id", "type": "bigint", "is_pk": True},
+                    ],
+                },
+                {
+                    "name": "dim_region",
+                    "comment": "地区维度",
+                    "columns": [
+                        {"name": "region_code", "type": "varchar", "is_pk": True},
+                        {"name": "region_name", "type": "varchar"},
+                    ],
+                },
+                {
+                    "name": "dws_order_daily",
+                    "comment": "订单日汇总",
+                    "columns": [
+                        {"name": "dt", "type": "date"},
+                        {"name": "gmv_amount", "type": "numeric"},
+                        {"name": "order_cnt", "type": "bigint"},
+                    ],
+                },
+                {
+                    "schema": "crm",
+                    "system_source": "crm_sys",
+                    "name": "account",
+                    "comment": "CRM账户",
+                    "columns": [
+                        {"name": "acct_id", "type": "bigint", "is_pk": True, "sample_values": ["A1", "A2"]},
+                        {"name": "owner_name", "type": "varchar"},
+                        {"name": "lead_stage", "type": "varchar"},
+                    ],
+                },
+                {
+                    "schema": "fin",
+                    "system_source": "fin_sys",
+                    "name": "account",
+                    "comment": "财务科目",
+                    "columns": [
+                        {"name": "gl_code", "type": "varchar", "is_pk": True, "sample_values": ["6001", "6002"]},
+                        {"name": "debit_flag", "type": "varchar"},
+                        {"name": "ledger_level", "type": "int"},
+                    ],
+                },
+            ],
+            "foreign_keys": [
+                {"source_table": "order_item", "source_column": "order_id", "target_table": "orders_2024", "target_column": "order_id"},
+                {"source_table": "rel_order_tag", "source_column": "order_id", "target_table": "orders_2024", "target_column": "order_id"},
+                {"source_table": "rel_order_tag", "source_column": "tag_id", "target_table": "tag", "target_column": "tag_id"},
+            ],
+        }
+        built = build_ontology_from_schema(schema_bundle, source_name="dw_test")
+
+        # P0: FK lifted to ObjectType (obj_*) rather than column term_*
+        bt_rels = [r for r in built["relations"] if r["relation_type"] == "belongs_to"]
+        self.assertTrue(bt_rels)
+        for r in bt_rels:
+            self.assertTrue(r["source"].startswith("obj_"), f"Expected obj_ source, got {r['source']}")
+            self.assertTrue(r["target"].startswith("obj_"), f"Expected obj_ target, got {r['target']}")
+            self.assertEqual(r.get("domain"), "entity")
+            self.assertEqual(r.get("range"), "entity")
+            self.assertTrue(r.get("join_keys"))
+
+        # P1: Logical FK inferred from naming + sample value containment (orders -> customer)
+        inferred_cust_rel = next(
+            (r for r in bt_rels if "customer" in r["target"] and r.get("source_kind") == "inferred_fk_sample"),
+            None,
+        )
+        self.assertIsNotNone(inferred_cust_rel)
+
+        # P1: Multi-table clustering (orders_2024 + orders_2025 -> single obj_public_order)
+        order_obj = next(t for t in built["terms"] if t["id"] == "obj_public_order")
+        self.assertEqual(len(order_obj["source_tables"]), 2)
+        self.assertIn("交易单", order_obj["aliases"])
+        self.assertIn("order_no", order_obj["identity"]["business_keys"])
+        self.assertIn("已完成", order_obj["business_lifecycle"]["states"])
+
+        # P1: Table role classification & sub-entity containment & N:M bridge lifting
+        roles_by_tbl = {t.get("canonical_table"): t.get("object_kind") for t in built["terms"] if t.get("type") == "entity"}
+        self.assertEqual(roles_by_tbl.get("public.rel_order_tag"), "bridge")
+        self.assertEqual(roles_by_tbl.get("public.dim_region"), "dimension")
+        self.assertEqual(roles_by_tbl.get("public.dws_order_daily"), "summary")
+
+        contains_rel = next((r for r in built["relations"] if r["relation_type"] == "contains"), None)
+        self.assertIsNotNone(contains_rel)
+        self.assertEqual(contains_rel["source"], "obj_public_order")
+        self.assertEqual(contains_rel["target"], "obj_public_order_item")
+
+        nm_rel = next((r for r in built["relations"] if r["relation_type"] == "associated_with" and r.get("cardinality") == "N:M"), None)
+        self.assertIsNotNone(nm_rel)
+        self.assertEqual(nm_rel["via_table"], "public.rel_order_tag")
+
+        # P2: Cross-system homonym conflict detection (crm.account vs fin.account)
+        homonyms = [d for d in built["disambiguation_candidates"] if d["classification"] == "homonym_conflict"]
+        self.assertTrue(homonyms)
+
+        # P0: RBAC visibility keeps allowed obj_* + lifted relation, hides denied obj_* + edge
+        with tempfile.TemporaryDirectory() as tmp:
+            policy_file = Path(tmp) / "policy.json"
+            policy_file.write_text(
+                """{
+  "users": [
+    {
+      "id": "u_both", "delegationUid": "both", "role": "analyst", "email": "b@x.com",
+      "policies": {
+        "public.orders_2024": {"visible": true, "columns": {"order_id": "allow", "customer_id": "allow", "order_no": "allow", "order_status": "allow", "amount": "allow", "created_at": "allow"}},
+        "public.customer": {"visible": true, "columns": {"customer_id": "allow", "customer_code": "allow"}}
+      }
+    },
+    {
+      "id": "u_ord_only", "delegationUid": "ord", "role": "analyst", "email": "o@x.com",
+      "policies": {
+        "public.orders_2024": {"visible": true, "columns": {"order_id": "allow", "customer_id": "allow", "order_no": "allow", "order_status": "allow", "amount": "allow", "created_at": "allow"}},
+        "public.customer": {"visible": false, "columns": {"customer_id": "deny"}}
+      }
+    }
+  ]
+}""",
+                encoding="utf-8",
+            )
+            store = GovernancePolicyStore(policy_file)
+            adapter = GuardedEvoOntology(tmp)
+            adapter.commit_bundle(built, admin_uid="admin")
+
+            p_both = store.resolve_policy(CallerContext("u_both", "analyst", "personal", "both"))
+            f_both, _ = adapter._filter_records(built, p_both)
+            both_tids = {t["id"] for t in f_both["terms"]}
+            self.assertIn("obj_public_order", both_tids)
+            self.assertIn("obj_public_customer", both_tids)
+            self.assertTrue(
+                any(r["source"] == "obj_public_order" and r["target"] == "obj_public_customer" and r["relation_type"] == "belongs_to" for r in f_both["relations"])
+            )
+
+            p_ord = store.resolve_policy(CallerContext("u_ord_only", "analyst", "personal", "ord"))
+            f_ord, _ = adapter._filter_records(built, p_ord)
+            ord_tids = {t["id"] for t in f_ord["terms"]}
+            self.assertIn("obj_public_order", ord_tids)
+            self.assertNotIn("obj_public_customer", ord_tids)
+            self.assertFalse(
+                any(r["target"] == "obj_public_customer" for r in f_ord["relations"])
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
