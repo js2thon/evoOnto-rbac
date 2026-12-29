@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import pg from 'pg';
 import type {
   DomainConfig,
@@ -8,7 +9,7 @@ import type {
 import { loadState, type ServerUserRecord } from './store.ts';
 import { isValidSqlIdentifier, lookupTablePolicy } from './policyMatch.ts';
 import { isDomainDenied, resolveTableDomain } from './semanticPolicy.ts';
-import { analyzeSqlLineage } from './sqlLineage.ts';
+import { analyzeSqlLineage, tokenizeSql } from './sqlLineage.ts';
 
 const { Client } = pg;
 
@@ -177,17 +178,254 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function inferMaskStrategy(colName: string): string {
-  const low = colName.toLowerCase();
+export type MaskStrategy =
+  | 'none'
+  | 'partial'
+  | 'phone'
+  | 'email'
+  | 'id_card'
+  | 'currency'
+  | 'hash'
+  | 'null'
+  | 'redact_derived';
+
+export interface MaskDecision {
+  mode: 'allow' | 'mask' | 'deny';
+  strategy: MaskStrategy;
+  execution: 'none' | 'sql_pushdown' | 'post_query';
+  sqlPushable: boolean;
+  reason: string;
+}
+
+const ALLOWED_MASK_STRATEGIES = new Set<string>([
+  'partial',
+  'phone',
+  'email',
+  'id_card',
+  'currency',
+  'hash',
+  'null',
+  'redact_derived',
+]);
+
+export function inferMaskStrategy(colName: string): Exclude<MaskStrategy, 'none' | 'redact_derived'> {
+  const low = String(colName || '').toLowerCase();
   if (low.includes('phone') || low.includes('mobile') || low.includes('tel')) return 'phone';
   if (low.includes('email') || low.includes('mail')) return 'email';
-  if (low.includes('id_card') || low.includes('idcard') || low.includes('ssn')) return 'id_card';
+  if (low.includes('id_card') || low.includes('idcard') || low.includes('ssn') || low.includes('passport')) return 'id_card';
   if (low.includes('salary') || low.includes('payroll') || low.includes('wage')) return 'currency';
   return 'partial';
 }
 
 /**
- * Pure, testable SQL policy guard + projection-lineage masker + parameterized PostgreSQL RLS rewriter.
+ * Single unified masking decision function shared by SQL pushdown, lineage tracing, and post-query fallback.
+ */
+export function decideMaskingAction(
+  mode: 'allow' | 'mask' | 'deny',
+  colName: string,
+  options: { isDerived?: boolean; explicitStrategy?: string } = {}
+): MaskDecision {
+  if (mode !== 'mask') {
+    return {
+      mode,
+      strategy: 'none',
+      execution: 'none',
+      sqlPushable: false,
+      reason: mode === 'allow' ? 'column_allowed' : 'column_denied',
+    };
+  }
+  if (options.isDerived) {
+    return {
+      mode: 'mask',
+      strategy: 'redact_derived',
+      execution: 'post_query',
+      sqlPushable: false,
+      reason: 'derived_expression_redacted',
+    };
+  }
+  const rawStrat = String(options.explicitStrategy || '').trim().toLowerCase();
+  const strategy = (
+    ALLOWED_MASK_STRATEGIES.has(rawStrat) && rawStrat !== 'partial'
+      ? rawStrat
+      : inferMaskStrategy(colName)
+  ) as MaskStrategy;
+  const sqlPushable = ['phone', 'email', 'id_card', 'currency', 'partial', 'null', 'hash'].includes(strategy);
+  return {
+    mode: 'mask',
+    strategy,
+    execution: sqlPushable ? 'sql_pushdown' : 'post_query',
+    sqlPushable,
+    reason: `strategy=${strategy}`,
+  };
+}
+
+export function isAlreadyMaskedValue(val: unknown, strategy: string): boolean {
+  if (val === null || val === undefined) return true;
+  const s = String(val);
+  if (s === '***' || s === '[MASKED_EXPR]') return true;
+  if (strategy === 'hash' && /^sha256:[0-9a-f]{12}$/.test(s)) return true;
+  if (strategy === 'phone' && /^.{1,3}\*{4}.{0,4}$/.test(s)) return true;
+  if (strategy === 'email' && /^.{1,2}\*{3}@.+$/.test(s)) return true;
+  if (strategy === 'id_card' && /^.{1,4}\*{8}.{0,4}$/.test(s)) return true;
+  if (strategy === 'partial' && /^.{1,2}\*{3}.{0,2}$/.test(s)) return true;
+  return false;
+}
+
+export function buildSqlMaskExpr(colSql: string, strategy: MaskStrategy): string | null {
+  switch (strategy) {
+    case 'null':
+      return 'NULL';
+    case 'currency':
+      return `CASE WHEN ${colSql} IS NULL THEN NULL ELSE '***' END`;
+    case 'hash':
+      return `CASE WHEN ${colSql} IS NULL THEN NULL ELSE CONCAT('sha256:', LEFT(ENCODE(SHA256(CAST(${colSql} AS BYTEA)), 'hex'), 12)) END`;
+    case 'phone':
+      return `CASE WHEN ${colSql} IS NULL THEN NULL WHEN LENGTH(CAST(${colSql} AS TEXT)) >= 7 THEN CONCAT(SUBSTR(CAST(${colSql} AS TEXT), 1, 3), '****', SUBSTR(CAST(${colSql} AS TEXT), LENGTH(CAST(${colSql} AS TEXT)) - 3, 4)) ELSE '***' END`;
+    case 'id_card':
+      return `CASE WHEN ${colSql} IS NULL THEN NULL WHEN LENGTH(CAST(${colSql} AS TEXT)) >= 8 THEN CONCAT(SUBSTR(CAST(${colSql} AS TEXT), 1, 4), '********', SUBSTR(CAST(${colSql} AS TEXT), LENGTH(CAST(${colSql} AS TEXT)) - 3, 4)) ELSE '***' END`;
+    case 'email':
+      return `CASE WHEN ${colSql} IS NULL THEN NULL WHEN STRPOS(CAST(${colSql} AS TEXT), '@') > 2 THEN CONCAT(LEFT(CAST(${colSql} AS TEXT), 2), '***', SUBSTR(CAST(${colSql} AS TEXT), STRPOS(CAST(${colSql} AS TEXT), '@'))) ELSE '***' END`;
+    case 'partial':
+      return `CASE WHEN ${colSql} IS NULL THEN NULL WHEN LENGTH(CAST(${colSql} AS TEXT)) >= 5 THEN CONCAT(SUBSTR(CAST(${colSql} AS TEXT), 1, 2), '***', SUBSTR(CAST(${colSql} AS TEXT), LENGTH(CAST(${colSql} AS TEXT)) - 1, 2)) ELSE '***' END`;
+    default:
+      return null;
+  }
+}
+
+/**
+ * Push simple masked column projections directly into the outermost SELECT list
+ * so raw PII never leaves PostgreSQL. Skips set operations (UNION/INTERSECT/EXCEPT),
+ * derived expressions, and aliases referenced in GROUP BY / HAVING / ORDER BY.
+ */
+function pushdownSimpleMasksInSelect(
+  bodySql: string,
+  projectionMaskMap: Map<string, ProjectionMaskTrace>
+): { sql: string; pushedOutputs: Set<string> } {
+  const pushedOutputs = new Set<string>();
+  const tokens = tokenizeSql(bodySql);
+  let depth = 0;
+  let selectIdx = -1;
+  let fromIdx = -1;
+  let hasSetOp = false;
+  const blockedClauseCols = new Set<string>();
+  let inBlockingClause = false;
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tk = tokens[i];
+    if (tk.type === 'lparen') {
+      depth += 1;
+      continue;
+    }
+    if (tk.type === 'rparen') {
+      depth = Math.max(0, depth - 1);
+      continue;
+    }
+    if (depth !== 0 || tk.type !== 'ident') continue;
+    const low = tk.value.toLowerCase();
+    if (selectIdx === -1 && low === 'select') {
+      selectIdx = i;
+      continue;
+    }
+    if (selectIdx !== -1 && fromIdx === -1 && low === 'from') {
+      fromIdx = i;
+      continue;
+    }
+    if (fromIdx !== -1) {
+      if (low === 'union' || low === 'intersect' || low === 'except') {
+        hasSetOp = true;
+      } else if (low === 'group' || low === 'having' || low === 'order') {
+        inBlockingClause = true;
+      } else if (low === 'limit' || low === 'offset' || low === 'fetch') {
+        inBlockingClause = false;
+      } else if (inBlockingClause && low !== 'by' && low !== 'asc' && low !== 'desc' && low !== 'nulls' && low !== 'first' && low !== 'last') {
+        blockedClauseCols.add(low.replace(/^"|"$/g, ''));
+      }
+    }
+  }
+
+  if (selectIdx === -1 || fromIdx === -1 || hasSetOp) {
+    return { sql: bodySql, pushedOutputs };
+  }
+
+  // Skip leading DISTINCT / ALL
+  let projStartTok = selectIdx + 1;
+  while (
+    projStartTok < fromIdx &&
+    tokens[projStartTok].type === 'ident' &&
+    (tokens[projStartTok].value.toLowerCase() === 'distinct' ||
+      tokens[projStartTok].value.toLowerCase() === 'all')
+  ) {
+    projStartTok += 1;
+  }
+
+  // Group top-level projection token spans separated by commas
+  const spans: { startTok: number; endTok: number }[] = [];
+  let curStart = projStartTok;
+  let pDepth = 0;
+  for (let i = projStartTok; i < fromIdx; i++) {
+    const tk = tokens[i];
+    if (tk.type === 'lparen') pDepth += 1;
+    else if (tk.type === 'rparen') pDepth = Math.max(0, pDepth - 1);
+    else if (tk.type === 'comma' && pDepth === 0) {
+      if (i > curStart) spans.push({ startTok: curStart, endTok: i - 1 });
+      curStart = i + 1;
+    }
+  }
+  if (fromIdx > curStart) spans.push({ startTok: curStart, endTok: fromIdx - 1 });
+
+  const replacements: { start: number; end: number; text: string; outKey: string }[] = [];
+  for (const sp of spans) {
+    const slice = tokens.slice(sp.startTok, sp.endTok + 1);
+    // Match optional AS <alias> at the end
+    let aliasName: string | null = null;
+    let exprSlice = slice;
+    if (
+      slice.length >= 3 &&
+      slice[slice.length - 2].type === 'ident' &&
+      slice[slice.length - 2].value.toLowerCase() === 'as' &&
+      slice[slice.length - 1].type === 'ident'
+    ) {
+      aliasName = slice[slice.length - 1].value.replace(/^"|"$/g, '');
+      exprSlice = slice.slice(0, slice.length - 2);
+    }
+
+    // Only push down pure simple column references: col OR qual.col
+    const isBareCol = exprSlice.length === 1 && exprSlice[0].type === 'ident';
+    const isQualCol =
+      exprSlice.length === 3 &&
+      exprSlice[0].type === 'ident' &&
+      exprSlice[1].type === 'dot' &&
+      exprSlice[2].type === 'ident';
+    if (!isBareCol && !isQualCol) continue;
+
+    const bareCol = (isQualCol ? exprSlice[2].value : exprSlice[0].value).replace(/^"|"$/g, '');
+    const outName = aliasName || bareCol;
+    const outKey = outName.toLowerCase();
+    const trace = projectionMaskMap.get(outKey);
+    if (!trace || !trace.sqlPushable || trace.derived || blockedClauseCols.has(outKey)) continue;
+
+    const colSql = bodySql.slice(exprSlice[0].start, exprSlice[exprSlice.length - 1].end);
+    const expr = buildSqlMaskExpr(colSql, trace.strategy as MaskStrategy);
+    if (!expr) continue;
+
+    replacements.push({
+      start: slice[0].start,
+      end: slice[slice.length - 1].end,
+      text: `${expr} AS ${quoteIdent(outName)}`,
+      outKey,
+    });
+  }
+
+  let nextSql = bodySql;
+  for (const rep of replacements.sort((a, b) => b.start - a.start)) {
+    nextSql = nextSql.slice(0, rep.start) + rep.text + nextSql.slice(rep.end);
+    pushedOutputs.add(rep.outKey);
+  }
+  return { sql: nextSql, pushedOutputs };
+}
+
+/**
+ * Pure, testable SQL policy guard + projection-lineage masker + SQL pushdown + parameterized PostgreSQL RLS rewriter.
  */
 export function buildGuardedPgQueryPlan(
   rawSql: string,
@@ -197,6 +435,7 @@ export function buildGuardedPgQueryPlan(
     maxRows?: number;
     domainConfig?: DomainConfig | null;
     enforceRlsPredicates?: boolean;
+    pushdownMasking?: boolean;
     defaultUnconfiguredColumnPolicy?: UnconfiguredColumnPolicy;
   }
 ): PgGuardPlan {
@@ -415,12 +654,17 @@ export function buildGuardedPgQueryPlan(
       if (maskedMatch) {
         const existing = projectionMaskMap.get(outKey);
         const isDerived = Boolean(proj.isDerived || existing?.derived);
+        const decision = decideMaskingAction('mask', sc.column, { isDerived });
         projectionMaskMap.set(outKey, {
           outputColumn: outKey,
           sourceColumn: sc.column,
           table: maskedMatch.tbl,
           derived: isDerived,
-          strategy: isDerived ? 'redact_derived' : inferMaskStrategy(sc.column),
+          strategy: decision.strategy,
+          execution: 'post_query',
+          sqlPushable: decision.sqlPushable,
+          pushedToSql: false,
+          reason: decision.reason,
         });
         maskedColumns.add(sc.column);
         if (maskedMatch.tbl) {
@@ -516,12 +760,31 @@ export function buildGuardedPgQueryPlan(
     }
   }
 
+  const shouldPushdown = options.pushdownMasking !== false;
+  const pushedLabels: string[] = [];
+  if (shouldPushdown && projectionMaskMap.size > 0) {
+    const pushed = pushdownSimpleMasksInSelect(bodySql, projectionMaskMap);
+    bodySql = pushed.sql;
+    for (const outKey of pushed.pushedOutputs) {
+      const trace = projectionMaskMap.get(outKey);
+      if (trace) {
+        trace.execution = 'sql_pushdown';
+        trace.pushedToSql = true;
+        pushedLabels.push(`${trace.outputColumn}(${trace.strategy})`);
+      }
+    }
+  }
+
   const maxRows = Math.max(1, Math.min(Number(options.maxRows || 100), 200));
   const rewrittenSql = `SELECT * FROM (${bodySql}) AS _evo_ro_q LIMIT ${maxRows + 1}`;
-  const displaySql =
-    appliedRowFilters.length > 0
-      ? `${sql}\n/* 行级权限 (RLS) 已强制注入: ${appliedRowFilters.join(' AND ')} */`
-      : sql;
+  const notes: string[] = [];
+  if (appliedRowFilters.length > 0) {
+    notes.push(`/* 行级权限 (RLS) 已强制注入: ${appliedRowFilters.join(' AND ')} */`);
+  }
+  if (pushedLabels.length > 0) {
+    notes.push(`/* SQL 下推简单脱敏: ${pushedLabels.join(', ')} */`);
+  }
+  const displaySql = notes.length > 0 ? `${sql}\n${notes.join('\n')}` : sql;
 
   return {
     rewrittenSql,
@@ -537,9 +800,14 @@ export function buildGuardedPgQueryPlan(
 
 export function maskCellValue(colName: string, val: unknown, strategy?: string): unknown {
   if (val === null || val === undefined) return val;
+  if (strategy === 'null') return null;
   if (strategy === 'redact_derived') return '[MASKED_EXPR]';
-  const s = String(val);
   const effectiveStrategy = strategy || inferMaskStrategy(colName);
+  if (isAlreadyMaskedValue(val, effectiveStrategy)) return val;
+  const s = String(val);
+  if (effectiveStrategy === 'hash') {
+    return `sha256:${crypto.createHash('sha256').update(s, 'utf8').digest('hex').slice(0, 12)}`;
+  }
   if (effectiveStrategy === 'phone') {
     return s.length >= 7 ? `${s.slice(0, 3)}****${s.slice(-4)}` : '***';
   }
@@ -553,7 +821,7 @@ export function maskCellValue(colName: string, val: unknown, strategy?: string):
   if (effectiveStrategy === 'currency') {
     return '***';
   }
-  return s.length > 4 ? `${s.slice(0, 2)}***` : '***';
+  return s.length >= 5 ? `${s.slice(0, 2)}***${s.slice(-2)}` : '***';
 }
 
 export function applyProjectionMasking(

@@ -386,8 +386,33 @@ class TestPolicyStoreAndSqliteExecutor(unittest.TestCase):
         )
         self.assertIn("contact", masked_cols)
         self.assertIn("phone_tag", masked_cols)
-        self.assertNotEqual(masked_rows[0]["contact"], "13812345678")
+        self.assertEqual(masked_rows[0]["contact"], "138****5678")
         self.assertEqual(masked_rows[0]["phone_tag"], "[MASKED_EXPR]")
+
+        # Unified decision + SQL pushdown expressions + idempotency parity
+        from gateway.ontology_guard import build_sql_mask_expr, decide_masking_action, mask_value
+
+        d_phone = decide_masking_action(pol, "dw_sales.dim_customer_profile", "mobile", dialect="postgres")
+        self.assertEqual(d_phone["strategy"], "phone")
+        self.assertEqual(d_phone["execution"], "sql_pushdown")
+        self.assertTrue(d_phone["sql_pushable"])
+
+        d_deriv = decide_masking_action(pol, "dw_sales.dim_customer_profile", "mobile", is_derived=True)
+        self.assertEqual(d_deriv["strategy"], "redact_derived")
+        self.assertEqual(d_deriv["execution"], "post_query")
+        self.assertFalse(d_deriv["sql_pushable"])
+
+        self.assertIn("****", build_sql_mask_expr("mobile", "phone", dialect="postgres") or "")
+        self.assertIn("SHA256", build_sql_mask_expr("mobile", "hash", dialect="postgres") or "")
+        self.assertIsNone(build_sql_mask_expr("mobile", "hash", dialect="sqlite"))
+
+        # Idempotent: already-masked values stay unchanged
+        self.assertEqual(mask_value("138****5678", "phone"), "138****5678")
+        self.assertEqual(mask_value("alice@example.com", "email"), "al***@example.com")
+        self.assertEqual(mask_value("al***@example.com", "email"), "al***@example.com")
+        h1 = mask_value("13812345678", "hash")
+        self.assertTrue(str(h1).startswith("sha256:"))
+        self.assertEqual(mask_value(h1, "hash"), h1)
 
     def test_audit_redaction_and_write_failure_counter_and_sqlite_truncation(self) -> None:
         audit_file = self.tmpdir / "redact-audit.jsonl"

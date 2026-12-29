@@ -5,6 +5,8 @@ import { analyzeSqlLineage } from '../server/sqlLineage.ts';
 import {
   applyProjectionMasking,
   buildGuardedPgQueryPlan,
+  decideMaskingAction,
+  maskCellValue,
 } from '../server/pgQueryExecutor.ts';
 import {
   consumeOidcState,
@@ -118,6 +120,65 @@ describe('SQL projection lineage & fail-closed masking', () => {
     );
     assert.ok(plan.appliedRowFilters.length >= 1);
     assert.match(plan.displaySql, /region/i);
+  });
+
+  it('unifies masking decision, pushes simple masks to SQL, skips ORDER BY alias, and stays idempotent', () => {
+    assert.deepEqual(
+      {
+        strategy: decideMaskingAction('mask', 'mobile').strategy,
+        execution: decideMaskingAction('mask', 'mobile').execution,
+      },
+      { strategy: 'phone', execution: 'sql_pushdown' }
+    );
+    assert.deepEqual(
+      {
+        strategy: decideMaskingAction('mask', 'mobile', { isDerived: true }).strategy,
+        execution: decideMaskingAction('mask', 'mobile', { isDerived: true }).execution,
+      },
+      { strategy: 'redact_derived', execution: 'post_query' }
+    );
+
+    const pushed = buildGuardedPgQueryPlan(
+      'SELECT customer_id, mobile AS contact FROM dw_sales.customer',
+      baseViewer,
+      { blockSelectStar: true, defaultUnconfiguredColumnPolicy: 'deny', enforceRlsPredicates: true }
+    );
+    const contactTrace = pushed.projectionMaskMap.get('contact');
+    assert.equal(contactTrace?.strategy, 'phone');
+    assert.equal(contactTrace?.execution, 'sql_pushdown');
+    assert.equal(contactTrace?.pushedToSql, true);
+    assert.match(pushed.rewrittenSql, /\*\*\*\*/);
+    assert.match(pushed.rewrittenSql, /AS "contact"/);
+    assert.match(pushed.displaySql, /SQL 下推简单脱敏/);
+
+    // Derived expression must NOT be pushed down as simple mask
+    const derivedPlan = buildGuardedPgQueryPlan(
+      "SELECT customer_id, CONCAT(mobile, '-x') AS phone_tag FROM dw_sales.customer",
+      baseViewer,
+      { blockSelectStar: true, defaultUnconfiguredColumnPolicy: 'deny', enforceRlsPredicates: true }
+    );
+    assert.equal(derivedPlan.projectionMaskMap.get('phone_tag')?.execution, 'post_query');
+    assert.equal(derivedPlan.projectionMaskMap.get('phone_tag')?.pushedToSql, false);
+
+    // Alias referenced in ORDER BY skips pushdown and falls back to post_query
+    const ordPlan = buildGuardedPgQueryPlan(
+      'SELECT customer_id, mobile AS contact FROM dw_sales.customer ORDER BY contact',
+      baseViewer,
+      { blockSelectStar: true, defaultUnconfiguredColumnPolicy: 'deny', enforceRlsPredicates: true }
+    );
+    assert.equal(ordPlan.projectionMaskMap.get('contact')?.execution, 'post_query');
+    assert.equal(ordPlan.projectionMaskMap.get('contact')?.pushedToSql, false);
+
+    // Idempotent post-query masking never double-masks pushed-down output
+    const once = maskCellValue('mobile', '13812345678', 'phone');
+    assert.equal(once, '138****5678');
+    assert.equal(maskCellValue('mobile', once, 'phone'), '138****5678');
+    const emOnce = maskCellValue('email', 'alice@example.com', 'email');
+    assert.equal(emOnce, 'al***@example.com');
+    assert.equal(maskCellValue('email', emOnce, 'email'), 'al***@example.com');
+    const hOnce = maskCellValue('mobile', '13812345678', 'hash');
+    assert.match(String(hOnce), /^sha256:[0-9a-f]{12}$/);
+    assert.equal(maskCellValue('mobile', hOnce, 'hash'), hOnce);
   });
 
   it('blocks excessive JOIN count and deep subqueries', () => {

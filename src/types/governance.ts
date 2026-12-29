@@ -154,6 +154,10 @@ export interface ProjectionMaskTrace {
   table?: string;
   derived: boolean;
   strategy: string;
+  execution?: 'sql_pushdown' | 'post_query';
+  sqlPushable?: boolean;
+  pushedToSql?: boolean;
+  reason?: string;
 }
 
 export interface PolicyDecisionTrace {

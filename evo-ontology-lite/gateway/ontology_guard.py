@@ -16,7 +16,7 @@ from typing import Any, Mapping, Sequence, Set
 
 ALLOWED_ACCOUNT_TYPES = frozenset({"SOURCE_USER_ID", "ACCOUNT_NAME", "USER_ID"})
 ALLOWED_ACCESS_MODES = frozenset({"allow", "mask", "deny"})
-ALLOWED_MASK_STRATEGIES = frozenset({"partial", "hash", "null", "redact_derived"})
+ALLOWED_MASK_STRATEGIES = frozenset({"partial", "phone", "email", "id_card", "currency", "hash", "null", "redact_derived"})
 ALLOWED_RLS_OPERATORS = frozenset({"eq", "neq", "in"})
 MAX_SQL_LENGTH = 16_384
 MAX_JOIN_COUNT = 6
@@ -235,7 +235,11 @@ class UserDataPolicy:
         return fallback if fallback in ALLOWED_ACCESS_MODES else "deny"
 
     def mask_strategy_for(self, table: str, column: str) -> str:
-        return self._lookup_col(self.mask_strategies, table, column) or "partial"
+        strat = self._lookup_col(self.mask_strategies, table, column)
+        if strat in ALLOWED_MASK_STRATEGIES and strat != "partial":
+            return strat
+        inferred = infer_mask_strategy(column)
+        return inferred if inferred != "partial" else (strat if strat in ALLOWED_MASK_STRATEGIES else "partial")
 
     def hidden_columns_for_table(self, table: str) -> Set[str]:
         if self.is_admin_bypass:
@@ -455,12 +459,126 @@ def _split_top_level_csv(clause: str) -> list[str]:
     return [p for p in parts if p]
 
 
+def infer_mask_strategy(column_name: str) -> str:
+    low = (column_name or "").strip().lower()
+    if any(k in low for k in ("phone", "mobile", "tel")):
+        return "phone"
+    if "email" in low or "mail" in low:
+        return "email"
+    if any(k in low for k in ("id_card", "idcard", "ssn", "passport")):
+        return "id_card"
+    if any(k in low for k in ("salary", "payroll", "wage")):
+        return "currency"
+    return "partial"
+
+
+def decide_masking_action(
+    policy: UserDataPolicy,
+    table: str,
+    column: str,
+    *,
+    is_derived: bool = False,
+    explicit_strategy: str | None = None,
+    dialect: str = "postgres",
+) -> dict[str, Any]:
+    """Single unified masking decision function shared by SQL pushdown, lineage, and result fallback."""
+    mode = policy.column_mode(table, column)
+    if mode != "mask":
+        return {
+            "mode": mode,
+            "strategy": "none",
+            "execution": "none",
+            "sql_pushable": False,
+            "reason": "column_allowed" if mode == "allow" else "column_denied",
+        }
+    if is_derived:
+        return {
+            "mode": "mask",
+            "strategy": "redact_derived",
+            "execution": "post_query",
+            "sql_pushable": False,
+            "reason": "derived_expression_redacted",
+        }
+    raw_strat = (explicit_strategy or "").strip().lower()
+    strategy = raw_strat if raw_strat in ALLOWED_MASK_STRATEGIES else policy.mask_strategy_for(table, column)
+    dialect_low = (dialect or "postgres").strip().lower()
+    # hash pushdown is avoided on sqlite where built-in sha256 may be unavailable
+    sql_pushable = strategy in ("phone", "email", "id_card", "currency", "partial", "null", "hash") and not (
+        strategy == "hash" and dialect_low == "sqlite"
+    )
+    return {
+        "mode": "mask",
+        "strategy": strategy,
+        "execution": "sql_pushdown" if sql_pushable else "post_query",
+        "sql_pushable": sql_pushable,
+        "reason": f"strategy={strategy}",
+    }
+
+
+def is_already_masked_value(value: Any, strategy: str) -> bool:
+    """Prevent double-masking when a column was already masked by SQL pushdown."""
+    if value is None:
+        return True
+    s = str(value)
+    if s in ("***", "[MASKED_EXPR]"):
+        return True
+    if strategy == "hash" and re.match(r"^sha256:[0-9a-f]{12}$", s):
+        return True
+    if strategy == "phone" and re.match(r"^.{1,3}\*{4}.{0,4}$", s):
+        return True
+    if strategy == "email" and re.match(r"^.{1,2}\*{3}@.+$", s):
+        return True
+    if strategy == "id_card" and re.match(r"^.{1,4}\*{8}.{0,4}$", s):
+        return True
+    if strategy == "partial" and re.match(r"^.{1,2}\*{3}.{0,2}$", s):
+        return True
+    return False
+
+
+def build_sql_mask_expr(col_sql: str, strategy: str, dialect: str = "postgres") -> str | None:
+    """Build a safe dialect-aware SQL expression for simple column masking."""
+    d = (dialect or "postgres").strip().lower()
+    if strategy == "null":
+        return "NULL"
+    if strategy == "currency":
+        return f"CASE WHEN {col_sql} IS NULL THEN NULL ELSE '***' END"
+    if strategy == "hash":
+        if d == "sqlite":
+            return None
+        if d in ("postgres", "postgresql"):
+            return f"CASE WHEN {col_sql} IS NULL THEN NULL ELSE CONCAT('sha256:', LEFT(ENCODE(SHA256(CAST({col_sql} AS BYTEA)), 'hex'), 12)) END"
+        return f"CASE WHEN {col_sql} IS NULL THEN NULL ELSE CONCAT('sha256:', SUBSTR(SHA2(CAST({col_sql} AS STRING), 256), 1, 12)) END"
+
+    txt = f"CAST({col_sql} AS TEXT)" if d in ("postgres", "postgresql", "sqlite") else f"CAST({col_sql} AS STRING)"
+    if strategy == "phone":
+        if d == "sqlite":
+            return f"CASE WHEN {col_sql} IS NULL THEN NULL WHEN LENGTH({txt}) >= 7 THEN SUBSTR({txt}, 1, 3) || '****' || SUBSTR({txt}, -4) ELSE '***' END"
+        return f"CASE WHEN {col_sql} IS NULL THEN NULL WHEN LENGTH({txt}) >= 7 THEN CONCAT(SUBSTR({txt}, 1, 3), '****', SUBSTR({txt}, LENGTH({txt}) - 3, 4)) ELSE '***' END"
+    if strategy == "id_card":
+        if d == "sqlite":
+            return f"CASE WHEN {col_sql} IS NULL THEN NULL WHEN LENGTH({txt}) >= 8 THEN SUBSTR({txt}, 1, 4) || '********' || SUBSTR({txt}, -4) ELSE '***' END"
+        return f"CASE WHEN {col_sql} IS NULL THEN NULL WHEN LENGTH({txt}) >= 8 THEN CONCAT(SUBSTR({txt}, 1, 4), '********', SUBSTR({txt}, LENGTH({txt}) - 3, 4)) ELSE '***' END"
+    if strategy == "email":
+        if d in ("postgres", "postgresql"):
+            return f"CASE WHEN {col_sql} IS NULL THEN NULL WHEN STRPOS({txt}, '@') > 2 THEN CONCAT(LEFT({txt}, 2), '***', SUBSTR({txt}, STRPOS({txt}, '@'))) ELSE '***' END"
+        if d == "sqlite":
+            return f"CASE WHEN {col_sql} IS NULL THEN NULL WHEN INSTR({txt}, '@') > 2 THEN SUBSTR({txt}, 1, 2) || '***' || SUBSTR({txt}, INSTR({txt}, '@')) ELSE '***' END"
+        return f"CASE WHEN {col_sql} IS NULL THEN NULL WHEN INSTR({txt}, '@') > 2 THEN CONCAT(SUBSTR({txt}, 1, 2), '***', SUBSTR({txt}, INSTR({txt}, '@'))) ELSE '***' END"
+    if strategy == "partial":
+        if d == "sqlite":
+            return f"CASE WHEN {col_sql} IS NULL THEN NULL WHEN LENGTH({txt}) >= 5 THEN SUBSTR({txt}, 1, 2) || '***' || SUBSTR({txt}, -2) ELSE '***' END"
+        return f"CASE WHEN {col_sql} IS NULL THEN NULL WHEN LENGTH({txt}) >= 5 THEN CONCAT(SUBSTR({txt}, 1, 2), '***', SUBSTR({txt}, LENGTH({txt}) - 1, 2)) ELSE '***' END"
+    return None
+
+
 def extract_projection_lineage_fallback(
     sql: str,
     policy: UserDataPolicy,
     referenced_tables: Sequence[str],
+    *,
+    dialect: str = "postgres",
 ) -> dict[str, dict[str, Any]]:
-    """Dependency-free projection lineage masker fallback for SELECT alias/expression queries."""
+    """Dependency-free projection lineage masker fallback routed through decide_masking_action."""
     cleaned = re.sub(r"--[^\n]*", " ", sql or "")
     cleaned = re.sub(r"/\*[\s\S]*?\*/", " ", cleaned)
     cleaned = re.sub(r"'(?:''|[^'])*'", "''", cleaned)
@@ -478,7 +596,6 @@ def extract_projection_lineage_fallback(
             expr_str = item.strip()
 
         is_simple = bool(re.match(r"^(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?\.)*\"?[A-Za-z_][A-Za-z0-9_]*\"?$", expr_str))
-        # Find all column-like tokens inside expression
         col_tokens = re.findall(r"(?:([A-Za-z_][A-Za-z0-9_]*)\.)?([A-Za-z_][A-Za-z0-9_]*)(?!\s*\()", expr_str)
         output_name = alias or (col_tokens[-1][1].lower() if is_simple and col_tokens else expr_str.lower())
         for _qual, col in col_tokens:
@@ -486,14 +603,24 @@ def extract_projection_lineage_fallback(
             if col_low in _SQL_KEYWORDS:
                 continue
             for tbl in referenced_tables:
-                if policy.column_mode(tbl, col_low) == "mask":
-                    strat = "redact_derived" if not is_simple else policy.mask_strategy_for(tbl, col_low)
+                decision = decide_masking_action(
+                    policy,
+                    tbl,
+                    col_low,
+                    is_derived=not is_simple,
+                    dialect=dialect,
+                )
+                if decision["mode"] == "mask":
                     out_map[output_name] = {
                         "output_column": output_name,
                         "source_column": col_low,
                         "table": tbl,
                         "derived": not is_simple,
-                        "strategy": strat,
+                        "strategy": decision["strategy"],
+                        "execution": "post_query",
+                        "sql_pushable": decision["sql_pushable"],
+                        "pushed_to_sql": False,
+                        "reason": decision["reason"],
                     }
                     break
             if output_name in out_map and out_map[output_name]["derived"]:
@@ -507,6 +634,7 @@ def validate_readonly_sql(
     *,
     block_select_star: bool = True,
     enforce_rls: bool = True,
+    pushdown_masking: bool = True,
     dialect: str = "spark",
 ) -> tuple[str, list[str], list[str], dict[str, dict[str, Any]]]:
     import sqlglot
@@ -621,16 +749,28 @@ def validate_readonly_sql(
                 for tbl in targets:
                     masked_columns.add(f"{tbl}.{col_name}")
 
-    # Build AST projection lineage map so aliases, CASE WHEN, CONCAT, aggregates cannot bypass masking
+    # Build AST projection lineage map via unified decide_masking_action and push down simple masks
     projection_mask_map: dict[str, dict[str, Any]] = {}
     root_select = ast if isinstance(ast, exp.Select) else ast.find(exp.Select)
+    is_set_op = isinstance(ast, (exp.Union, exp.Intersect, exp.Except))
     if root_select is not None and not policy.is_admin_bypass:
+        clause_refs: set[str] = set()
+        for clause_key in ("group", "having", "order"):
+            clause_node = root_select.args.get(clause_key)
+            if clause_node is not None:
+                for col_ref in clause_node.find_all(exp.Column):
+                    if col_ref.name:
+                        clause_refs.add(col_ref.name.strip().lower())
+
+        new_projections: list[Any] = []
         for proj in root_select.expressions:
             out_name = (proj.alias_or_name or "").strip().lower()
             if not out_name:
+                new_projections.append(proj)
                 continue
             unwrapped = proj.this if isinstance(proj, exp.Alias) else proj
             is_derived = not isinstance(unwrapped, exp.Column)
+            chosen_info: dict[str, Any] | None = None
             for col in proj.find_all(exp.Column):
                 col_name = (col.name or "").strip().lower()
                 if not col_name or col_name == "*":
@@ -642,19 +782,51 @@ def validate_readonly_sql(
                     else list(referenced_tables)
                 )
                 for tbl in targets:
-                    mode = policy.column_mode(tbl, col_name)
-                    if mode == "mask":
-                        strat = "redact_derived" if is_derived else policy.mask_strategy_for(tbl, col_name)
-                        projection_mask_map[out_name] = {
+                    decision = decide_masking_action(
+                        policy,
+                        tbl,
+                        col_name,
+                        is_derived=is_derived,
+                        dialect=dialect,
+                    )
+                    if decision["mode"] == "mask":
+                        chosen_info = {
                             "output_column": out_name,
                             "source_column": col_name,
                             "table": tbl,
                             "derived": is_derived,
-                            "strategy": strat,
+                            "strategy": decision["strategy"],
+                            "execution": "post_query",
+                            "sql_pushable": decision["sql_pushable"],
+                            "pushed_to_sql": False,
+                            "reason": decision["reason"],
                         }
                         break
-                if out_name in projection_mask_map and projection_mask_map[out_name]["derived"]:
+                if chosen_info and chosen_info["derived"]:
                     break
+
+            if chosen_info:
+                if (
+                    pushdown_masking
+                    and not is_set_op
+                    and chosen_info["sql_pushable"]
+                    and not chosen_info["derived"]
+                    and out_name not in clause_refs
+                ):
+                    col_sql = unwrapped.sql(dialect=dialect)
+                    mask_sql = build_sql_mask_expr(col_sql, chosen_info["strategy"], dialect=dialect)
+                    if mask_sql:
+                        try:
+                            masked_node = sqlglot.parse_one(mask_sql, read=dialect)
+                            proj = exp.alias_(masked_node, proj.alias_or_name, quoted=True)
+                            chosen_info["execution"] = "sql_pushdown"
+                            chosen_info["pushed_to_sql"] = True
+                        except (SqlglotError, ValueError):
+                            pass
+                projection_mask_map[out_name] = chosen_info
+            new_projections.append(proj)
+        if pushdown_masking and not is_set_op:
+            root_select.set("expressions", new_projections)
 
     if enforce_rls and not policy.is_admin_bypass:
         for select_node in ast.find_all(exp.Select):
@@ -680,17 +852,23 @@ def mask_value(value: Any, strategy: str = "partial") -> Any:
         return None
     if strategy == "redact_derived":
         return "[MASKED_EXPR]"
+    if is_already_masked_value(value, strategy):
+        return value
     text = str(value)
     if strategy == "hash":
         return f"sha256:{hashlib.sha256(text.encode('utf-8')).hexdigest()[:12]}"
-    if len(text) <= 2:
-        return "**"
-    if len(text) <= 4:
-        return f"{text[0]}**{text[-1]}"
-    if "@" in text:
-        local, _, domain = text.partition("@")
-        return f"{local[:1]}***@{domain}"
-    return f"{text[:3]}****{text[-2:]}"
+    if strategy == "currency":
+        return "***"
+    if strategy == "phone":
+        return f"{text[:3]}****{text[-4:]}" if len(text) >= 7 else "***"
+    if strategy == "id_card":
+        return f"{text[:4]}********{text[-4:]}" if len(text) >= 8 else "***"
+    if strategy == "email":
+        local, sep, domain = text.partition("@")
+        if sep and len(local) > 1:
+            return f"{local[:2]}***@{domain}"
+        return "***"
+    return f"{text[:2]}***{text[-2:]}" if len(text) >= 5 else "***"
 
 
 def mask_result_rows(
@@ -712,8 +890,9 @@ def mask_result_rows(
             col_strategies[col_str] = str(info.get("strategy") or "partial") if info else "partial"
             continue
         for tbl in referenced_tables:
-            if policy.column_mode(tbl, bare) == "mask":
-                col_strategies[col_str] = policy.mask_strategy_for(tbl, bare)
+            decision = decide_masking_action(policy, tbl, bare)
+            if decision["mode"] == "mask":
+                col_strategies[col_str] = decision["strategy"]
                 break
 
     if not col_strategies:
