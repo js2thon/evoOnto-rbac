@@ -649,16 +649,14 @@ async def project_abox_endpoint(request: Request) -> dict[str, Any]:
     body = await request.json() if (await request.body()) else {}
     if not isinstance(body, dict) or not (body.get("objectId") or body.get("object_id")):
         raise HTTPException(status_code=400, detail="请提供目标业务对象 objectId")
-    policy_version = str(
-        body.get("policyVersion")
-        or body.get("policy_version")
-        or request.headers.get("x-policy-version")
-        or "p0"
-    ).strip()
+    # Never trust client-supplied policy_version — always bind to server-authoritative version
+    policy_version = str(getattr(policy, "policy_version", None) or policy_store.get_policy_version() or "p0").strip()
     try:
         res = ontology.project_objects(
             body,
             policy,
+            user_id=caller.delegation_uid or caller.user_id,
+            role=caller.role,
             policy_version=policy_version,
             version=str(body.get("version") or "").strip() or None,
             hide_denied_columns=opts["hide_denied_columns"],
@@ -677,7 +675,7 @@ async def project_abox_endpoint(request: Request) -> dict[str, Any]:
 async def abox_cache_stats_endpoint(request: Request) -> dict[str, Any]:
     caller = await _authenticate(request)
     _require_admin(caller)
-    return {"stats": ontology.abox_cache.stats()}
+    return {"policy_version": policy_store.get_policy_version(), "stats": ontology.abox_cache.stats()}
 
 
 @app.post("/api/evo/import")

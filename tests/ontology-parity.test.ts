@@ -12,12 +12,13 @@ import { diffOntologyVersions } from '../server/ontologyDiff.ts';
 import { analyzeOntologyImpact } from '../server/ontologyImpact.ts';
 import { addGoldenEvalCase, runEvalRegression } from '../server/evalSuite.ts';
 import { parseExternalOntology } from '../server/ontologyImporter.ts';
-import { checkConsistency, findOntologyPaths } from '../server/reasoningEngine.ts';
+import { checkConsistency, findOntologyPaths, inferAxioms, reasonOverOntology } from '../server/reasoningEngine.ts';
 import { buildOntologyFromSchema } from '../server/constructionEngine.ts';
 import {
   browseLocalSemantics,
   commitLocalBundle,
   getLocalWorkspaceSnapshot,
+  loadLocalDisambiguationCandidates,
   publishLocalProposal,
   resolveLocalSemantics,
   stageLocalProposal,
@@ -242,6 +243,267 @@ test('commitLocalBundle enforces unified consistency validation gate', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('OBDA 3-Step: projection compiler (1:N + N:M + parameterized IN + raw constraints + budget + RLS baseParams), profile_summary, and policy-bound cache', () => {
+  // Step 2: profile_summary emitted without raw sample_values by default (and no plaintext PII)
+  const built = buildOntologyFromSchema(
+    {
+      schema: 'public',
+      tables: [
+        {
+          name: 'customer',
+          comment: '客户',
+          columns: [
+            { name: 'customer_id', type: 'bigint', is_pk: true, sample_values: ['C1', 'C2', 'C3'] },
+            { name: 'phone', type: 'varchar', sample_values: ['13800138000', '13900139000'] },
+            { name: 'segment', type: 'varchar', sample_values: ['VIP', 'VIP', 'SMB'] },
+          ],
+        },
+        {
+          name: 'orders',
+          comment: '订单',
+          columns: [
+            { name: 'order_id', type: 'bigint', is_pk: true },
+            { name: 'customer_id', type: 'bigint', sample_values: ['C1', 'C2'] },
+            { name: 'amount', type: 'numeric' },
+            { name: 'status', type: 'varchar', sample_values: ['paid', 'pending'] },
+            { name: 'is_deleted', type: 'int' },
+          ],
+        },
+        {
+          name: 'tag',
+          comment: '标签',
+          columns: [
+            { name: 'tag_id', type: 'bigint', is_pk: true },
+            { name: 'tag_name', type: 'varchar', sample_values: ['VIP', 'NEW'] },
+          ],
+        },
+        {
+          name: 'rel_order_tag',
+          comment: '订单标签关联',
+          columns: [
+            { name: 'order_id', type: 'bigint', is_pk: true },
+            { name: 'tag_id', type: 'bigint', is_pk: true },
+          ],
+        },
+      ],
+      foreign_keys: [
+        { source_table: 'orders', source_column: 'customer_id', target_table: 'customer', target_column: 'customer_id' },
+        { source_table: 'rel_order_tag', source_column: 'order_id', target_table: 'orders', target_column: 'order_id' },
+        { source_table: 'rel_order_tag', source_column: 'tag_id', target_table: 'tag', target_column: 'tag_id' },
+      ],
+    },
+    { sourceName: 'obda_test' }
+  );
+
+  for (const m of built.mappings) {
+    assert.equal(m.sample_values, undefined, `Raw sample_values should not be persisted on ${m.column}`);
+  }
+  const phoneMap = built.mappings.find((m) => m.column === 'phone') as Record<string, any>;
+  assert.ok(phoneMap?.profile_summary);
+  assert.equal(phoneMap.profile_summary.has_pii_pattern, true);
+  assert.equal(phoneMap.profile_summary.value_fingerprints, undefined);
+  assert.ok(!JSON.stringify(phoneMap).includes('13800138000'));
+
+  const segMap = built.mappings.find((m) => m.column === 'segment') as Record<string, any>;
+  assert.ok(segMap?.profile_summary);
+  assert.equal(segMap.profile_summary.sample_count, 3);
+  assert.equal(segMap.profile_summary.distinct_count, 2);
+  assert.ok(Array.isArray(segMap.profile_summary.value_fingerprints) && segMap.profile_summary.value_fingerprints.length > 0);
+  assert.ok(!JSON.stringify(segMap.profile_summary).includes('VIP'));
+
+  // Explicit opt-in keeps sample_values for non-PII columns only
+  const optIn = buildOntologyFromSchema(
+    {
+      schema: 'public',
+      tables: [
+        {
+          name: 'customer',
+          columns: [
+            { name: 'segment', type: 'varchar', sample_values: ['VIP', 'SMB'] },
+            { name: 'phone', type: 'varchar', sample_values: ['13800138000'] },
+          ],
+        },
+      ],
+    },
+    { sourceName: 'opt_in_test', persistRawSamples: true }
+  );
+  const optSeg = optIn.mappings.find((m) => m.column === 'segment') as Record<string, any>;
+  const optPhone = optIn.mappings.find((m) => m.column === 'phone') as Record<string, any>;
+  assert.deepEqual(optSeg.sample_values, ['VIP', 'SMB']);
+  assert.equal(optPhone.sample_values, undefined);
+
+  // Step 1: Mapping-driven object projection with belongs_to + N:M bridge + parameterized IN + mandatory raw sql_filter
+  const rawConstraints = [
+    {
+      id: 'c_active_only',
+      table: 'public.orders',
+      sql_filter: 'is_deleted = 0',
+      scope: 'orders',
+    },
+  ];
+  // Filtered view intentionally omits is_deleted property and raw constraint to simulate denied filter column
+  const filteredRecords = {
+    terms: built.terms,
+    mappings: built.mappings.filter((m) => m.column !== 'is_deleted'),
+    relations: built.relations,
+    constraints: [],
+  };
+
+  const nmRel = built.relations.find(
+    (r) => r.relation_type === 'associated_with' && r.cardinality === 'N:M'
+  );
+  assert.ok(nmRel);
+
+  const orderObj = built.terms.find((t) => t.type === 'entity' && t.canonical_table === 'public.orders');
+  const customerObj = built.terms.find((t) => t.type === 'entity' && t.canonical_table === 'public.customer');
+  assert.ok(orderObj && customerObj);
+
+  const compiled = compileObjectProjection(
+    filteredRecords,
+    {
+      objectId: String(orderObj.id),
+      properties: ['order_id', 'amount', 'status'],
+      filters: [
+        { property: 'status', operator: 'IN', value: ['paid', 'pending'] },
+        { property: 'amount', operator: '>=', value: 100 },
+      ],
+      traverse: [
+        { targetObjectId: String(customerObj.id), properties: ['customer_id', 'segment'], joinType: 'INNER' },
+        { relationId: String(nmRel.id), properties: ['tag_name'], joinType: 'LEFT' },
+      ],
+      orderBy: [{ property: 'amount', direction: 'DESC' }],
+      limit: 500, // should be clamped to budget.maxRows (100 default, 200 hard cap)
+    },
+    { rawConstraints }
+  );
+
+  assert.equal(compiled.limit, 100);
+  assert.equal(compiled.estimatedJoins, 3); // 1 for customer + 2 for N:M bridge
+  assert.ok(compiled.sql.includes('"public"."rel_order_tag"'));
+  assert.ok(compiled.sql.includes('is_deleted = 0'));
+  assert.ok(compiled.sql.includes('ANY($1::text[])') && compiled.sql.includes('$2'));
+  assert.ok(!compiled.sql.includes('paid'));
+  assert.deepEqual(compiled.params, [['paid', 'pending'], 100]);
+
+  // Budget enforcement rejects excessive joins
+  assert.throws(
+    () =>
+      compileObjectProjection(
+        filteredRecords,
+        {
+          objectId: String(orderObj.id),
+          properties: ['order_id'],
+          traverse: [
+            { targetObjectId: String(customerObj.id), properties: ['customer_id'] },
+            { relationId: String(nmRel.id), properties: ['tag_name'] },
+          ],
+          budget: { maxJoins: 2 },
+        },
+        { rawConstraints }
+      ),
+    /JOIN|预算|budget/i
+  );
+
+  // Verify buildGuardedPgQueryPlan keeps baseParams without colliding with RLS placeholders
+  const rlsUser = {
+    id: 'u_rls_obda',
+    name: 'RLS User',
+    role: 'analyst',
+    email: 'rls@x.com',
+    delegationUid: 'rls_obda',
+    accountType: 'personal',
+    policies: {
+      'public.orders': {
+        visible: true,
+        allowSampleValues: false,
+        rowRule: { column: 'status', values: ['paid'] },
+        columns: { order_id: 'allow', amount: 'allow', status: 'allow', customer_id: 'allow', is_deleted: 'allow' },
+      },
+      'public.customer': {
+        visible: true,
+        allowSampleValues: false,
+        rowRule: null,
+        columns: { customer_id: 'allow', segment: 'allow' },
+      },
+      'public.rel_order_tag': {
+        visible: true,
+        allowSampleValues: false,
+        rowRule: null,
+        columns: { order_id: 'allow', tag_id: 'allow' },
+      },
+      'public.tag': {
+        visible: true,
+        allowSampleValues: false,
+        rowRule: null,
+        columns: { tag_id: 'allow', tag_name: 'allow' },
+      },
+    },
+  } as unknown as ServerUserRecord;
+
+  const plan = buildGuardedPgQueryPlan(compiled.sql, rlsUser, {
+    blockSelectStar: true,
+    maxRows: compiled.limit,
+    enforceRlsPredicates: true,
+    baseParams: compiled.params,
+  });
+  assert.equal(plan.params.length, 3); // 2 baseParams (array + scalar) + 1 RLS param
+  assert.deepEqual(plan.params[0], ['paid', 'pending']);
+  assert.equal(plan.params[1], 100);
+  assert.equal(plan.params[2], 'paid');
+  assert.ok(plan.rewrittenSql.includes('$3'));
+
+  // Step 3: Policy-version-bound LRU+TTL cache + budget clamping
+  const clamped = clampQueryBudget({ maxRows: 9999, maxJoins: 99, maxExecutionMs: 999999, ttlMs: 10 });
+  assert.equal(clamped.maxRows, 200);
+  assert.equal(clamped.maxJoins, 6);
+  assert.equal(clamped.maxExecutionMs, 8000);
+  assert.equal(clamped.ttlMs, 1000);
+
+  const cache = new PolicyBoundAboxCache<string>(16, 2000);
+  const k1 = buildPolicyBoundCacheKey({
+    userId: 'u1',
+    role: 'analyst',
+    policyVersion: 'p1',
+    ontologyVersion: 'v1',
+    requestPayload: { objectId: 'obj_public_order', limit: 10 },
+  });
+  const kPolicyBump = buildPolicyBoundCacheKey({
+    userId: 'u1',
+    role: 'analyst',
+    policyVersion: 'p2',
+    ontologyVersion: 'v1',
+    requestPayload: { objectId: 'obj_public_order', limit: 10 },
+  });
+  const kOntBump = buildPolicyBoundCacheKey({
+    userId: 'u1',
+    role: 'analyst',
+    policyVersion: 'p1',
+    ontologyVersion: 'v2',
+    requestPayload: { objectId: 'obj_public_order', limit: 10 },
+  });
+  const kOtherUser = buildPolicyBoundCacheKey({
+    userId: 'u2',
+    role: 'analyst',
+    policyVersion: 'p1',
+    ontologyVersion: 'v1',
+    requestPayload: { objectId: 'obj_public_order', limit: 10 },
+  });
+  assert.notEqual(k1.key, kPolicyBump.key);
+  assert.notEqual(k1.key, kOntBump.key);
+  assert.notEqual(k1.key, kOtherUser.key);
+
+  cache.set(k1.key, 'rows_v1_p1', { policyVersion: 'p1', ontologyVersion: 'v1', ttlMs: 2000 }, 1000);
+  assert.equal(cache.get(k1.key, 1500), 'rows_v1_p1');
+  assert.equal(cache.get(kPolicyBump.key, 1500), undefined);
+  assert.equal(cache.get(kOntBump.key, 1500), undefined);
+  assert.equal(cache.get(kOtherUser.key, 1500), undefined);
+  assert.equal(cache.get(k1.key, 3500), undefined); // expired
+  const stats = cache.stats();
+  assert.equal(stats.hits, 1);
+  assert.equal(stats.misses, 4);
+});
+
 
 test('P0: listAuthorizedMetrics keeps mandatory default_filters when filter column is denied & evaluates derived formula locally', () => {
   const prevWs = process.env.EVO_WORKSPACE_PATH;
@@ -1001,5 +1263,258 @@ test('OBDA 3-Step: projection compiler (1:N + N:M + parameterized IN + raw const
   assert.equal(stats.hits, 1);
   assert.equal(stats.misses, 4);
 });
+
+test('P0-P2 Audit Fixes: multi-hop traversal, aggregates, dialects, tightened constraint scoping, trusted CTE filter, disambiguation persistence, and OWL axioms', () => {
+  // 1) Multi-hop OBDA (Order -> OrderItem -> Product) + cross-object filter + aggregates + dialects + trusted CTE without column grant
+  const built = buildOntologyFromSchema(
+    {
+      schema: 'public',
+      tables: [
+        {
+          name: 'orders',
+          comment: '订单',
+          columns: [
+            { name: 'order_id', type: 'bigint', is_pk: true },
+            { name: 'status', type: 'varchar' },
+            { name: 'is_deleted', type: 'int' },
+          ],
+        },
+        {
+          name: 'order_item',
+          comment: '订单明细',
+          columns: [
+            { name: 'item_id', type: 'bigint', is_pk: true },
+            { name: 'order_id', type: 'bigint' },
+            { name: 'product_id', type: 'bigint' },
+            { name: 'line_amount', type: 'numeric' },
+          ],
+        },
+        {
+          name: 'product',
+          comment: '商品',
+          columns: [
+            { name: 'product_id', type: 'bigint', is_pk: true },
+            { name: 'category', type: 'varchar' },
+          ],
+        },
+      ],
+      foreign_keys: [
+        { source_table: 'order_item', source_column: 'order_id', target_table: 'orders', target_column: 'order_id' },
+        { source_table: 'order_item', source_column: 'product_id', target_table: 'product', target_column: 'product_id' },
+      ],
+    },
+    { sourceName: 'multihop_test' }
+  );
+
+  const ordObj = built.terms.find((t) => t.type === 'entity' && t.canonical_table === 'public.orders')!;
+  const itemObj = built.terms.find((t) => t.type === 'entity' && t.canonical_table === 'public.order_item')!;
+  const prodObj = built.terms.find((t) => t.type === 'entity' && t.canonical_table === 'public.product')!;
+
+  const rawConstraints = [
+    { id: 'c_orders_active', table: 'public.orders', sql_filter: 'is_deleted = 0' },
+    // Unscoped constraint (no target, no table) MUST NOT be broadcast globally
+    { id: 'c_unscoped', sql_filter: 'tenant_id = 999' },
+  ];
+  const filteredRecords = {
+    terms: built.terms,
+    mappings: built.mappings.filter((m) => m.column !== 'is_deleted'),
+    relations: built.relations,
+    constraints: [],
+  };
+
+  const compiledAgg = compileObjectProjection(
+    filteredRecords,
+    {
+      objectId: String(ordObj.id),
+      properties: [],
+      traverse: [
+        { targetObjectId: String(itemObj.id), properties: [], joinType: 'INNER' },
+        { fromObjectId: String(itemObj.id), targetObjectId: String(prodObj.id), properties: ['category'], joinType: 'INNER' },
+      ],
+      filters: [
+        { objectId: String(prodObj.id), property: 'category', operator: 'IN', value: ['books', 'electronics'] },
+      ],
+      aggregates: [
+        { function: 'SUM', objectId: String(itemObj.id), property: 'line_amount', alias: 'total_sales' },
+        { function: 'COUNT', alias: 'row_cnt' },
+      ],
+      groupBy: [{ objectId: String(prodObj.id), property: 'category' }],
+      orderBy: [{ objectId: String(prodObj.id), property: 'category', direction: 'ASC' }],
+      dialect: 'postgres',
+      limit: 50,
+    },
+    { rawConstraints }
+  );
+
+  assert.equal(compiledAgg.estimatedJoins, 2);
+  assert.ok(compiledAgg.sql.includes('SUM(') && compiledAgg.sql.includes('GROUP BY'));
+  assert.ok(compiledAgg.sql.includes('is_deleted = 0'));
+  assert.ok(!compiledAgg.sql.includes('tenant_id = 999'), 'Unscoped constraint must not broadcast globally');
+  assert.ok(!compiledAgg.guardSql.includes('is_deleted = 0'), 'guardSql should omit raw TBox sql_filter');
+  assert.equal(compiledAgg.appliedConstraints.length, 1);
+  assert.equal(compiledAgg.appliedConstraints[0].table, 'public.orders');
+
+  // Verify sqlite and pyformat dialects
+  const compiledSqlite = compileObjectProjection(
+    filteredRecords,
+    {
+      objectId: String(ordObj.id),
+      properties: ['order_id'],
+      filters: [{ property: 'status', operator: 'IN', value: ['paid', 'shipped'] }],
+      dialect: 'sqlite',
+      limit: 10,
+    },
+    { rawConstraints }
+  );
+  assert.ok(compiledSqlite.sql.includes('IN (?, ?)'));
+  assert.deepEqual(compiledSqlite.params, ['paid', 'shipped']);
+
+  const compiledPy = compileObjectProjection(
+    filteredRecords,
+    {
+      objectId: String(ordObj.id),
+      properties: ['order_id'],
+      filters: [{ property: 'status', operator: '=', value: 'paid' }],
+      dialect: 'pyformat',
+      limit: 10,
+    },
+    { rawConstraints }
+  );
+  assert.ok(compiledPy.sql.includes('%s'));
+
+  // Unsafe SQL filter must be rejected
+  assert.throws(
+    () =>
+      compileObjectProjection(
+        filteredRecords,
+        { objectId: String(ordObj.id), properties: ['order_id'] },
+        { rawConstraints: [{ id: 'c_evil', table: 'public.orders', sql_filter: '1=1; DROP TABLE orders' }] }
+      ),
+    /不安全|unsafe|拒绝/i
+  );
+
+  // Trusted TBox filter injected inside CTE even when is_deleted is DENIED to the user (zero false 403!)
+  const restrictedUser = {
+    id: 'u_no_del',
+    name: 'NoDel',
+    role: 'analyst',
+    email: 'n@x.com',
+    delegationUid: 'nodel',
+    accountType: 'personal',
+    policies: {
+      'public.orders': {
+        visible: true,
+        allowSampleValues: false,
+        rowRule: { column: 'status', values: ['paid'] },
+        columns: { order_id: 'allow', status: 'allow', is_deleted: 'deny' },
+      },
+      'public.order_item': {
+        visible: true,
+        allowSampleValues: false,
+        rowRule: null,
+        columns: { item_id: 'allow', order_id: 'allow', product_id: 'allow', line_amount: 'allow' },
+      },
+      'public.product': {
+        visible: true,
+        allowSampleValues: false,
+        rowRule: null,
+        columns: { product_id: 'allow', category: 'allow' },
+      },
+    },
+  } as unknown as ServerUserRecord;
+
+  const plan = buildGuardedPgQueryPlan(compiledAgg.guardSql, restrictedUser, {
+    blockSelectStar: true,
+    maxRows: compiledAgg.limit,
+    enforceRlsPredicates: true,
+    baseParams: compiledAgg.params,
+    trustedConstraints: compiledAgg.appliedConstraints,
+  });
+  assert.ok(plan.rewrittenSql.includes('(is_deleted = 0)'), 'Trusted filter must be injected into table CTE');
+  assert.equal(plan.params.length, 2); // array filter + RLS status param
+
+  // 2) Disambiguation candidates persistence roundtrip
+  const prevWs = process.env.EVO_WORKSPACE_PATH;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evo-disambig-'));
+  process.env.EVO_WORKSPACE_PATH = tmpDir;
+  try {
+    const disambigList = [{ left_id: 'obj_crm_account', right_id: 'obj_fin_account', classification: 'homonym_conflict' }];
+    const committed = commitLocalBundle(
+      {
+        terms: built.terms,
+        mappings: built.mappings,
+        relations: built.relations,
+        constraints: built.constraints,
+        evidence: built.evidence,
+        disambiguation_candidates: disambigList,
+      },
+      'admin'
+    );
+    assert.equal(committed.disambiguation_candidates_saved, 1);
+    const loadedDisambig = loadLocalDisambiguationCandidates(committed.published_version);
+    assert.equal(loadedDisambig.candidates.length, 1);
+    assert.equal(loadedDisambig.candidates[0].classification, 'homonym_conflict');
+  } finally {
+    if (prevWs === undefined) delete process.env.EVO_WORKSPACE_PATH;
+    else process.env.EVO_WORKSPACE_PATH = prevWs;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3) OWL/RDFS axiom reasoning: inverse_of, symmetric, transitive, equivalent_class, property_chain, disjoint_with
+  const axiomRecords = {
+    terms: [
+      { id: 'c_dog', name: '犬类', type: 'entity' },
+      { id: 'c_mammal', name: '哺乳动物', type: 'entity' },
+      { id: 'c_animal', name: '动物', type: 'entity' },
+      { id: 'c_plant', name: '植物', type: 'entity' },
+      { id: 'c_canine', name: '犬科别名', type: 'entity' },
+      { id: 'c_order', name: '订单', type: 'entity' },
+      { id: 'c_warehouse', name: '仓库', type: 'entity' },
+      { id: 'c_city', name: '城市', type: 'entity' },
+    ],
+    mappings: [],
+    relations: [
+      { id: 'r1', source: 'c_dog', relation_type: 'subclass_of', target: 'c_mammal' },
+      { id: 'r2', source: 'c_mammal', relation_type: 'subclass_of', target: 'c_animal' },
+      { id: 'r3', source: 'c_animal', relation_type: 'disjoint_with', target: 'c_plant' },
+      { id: 'r4', source: 'c_dog', relation_type: 'equivalent_class', target: 'c_canine' },
+      { id: 'r5', source: 'c_order', relation_type: 'stored_in', target: 'c_warehouse', inverse_of: 'stores' },
+      { id: 'r6', source: 'c_warehouse', relation_type: 'located_in', target: 'c_city' },
+    ],
+    constraints: [
+      {
+        id: 'pc_order_city',
+        property_chain: { first: 'stored_in', second: 'located_in', implies: 'ships_from' },
+      },
+    ],
+  };
+
+  const okRep = checkConsistency(axiomRecords);
+  assert.equal(okRep.consistent, true);
+  assert.ok(okRep.issues.some((i) => i.code === 'INVERSE_RELATION_HINT'));
+
+  const axioms = inferAxioms(axiomRecords);
+  assert.ok(axioms.some((a) => a.axiom === 'transitive' && a.source === 'c_dog' && a.target === 'c_animal'));
+  assert.ok(axioms.some((a) => a.axiom === 'symmetric' && a.source === 'c_plant' && a.relation_type === 'disjoint_with' && a.target === 'c_animal'));
+  assert.ok(axioms.some((a) => a.axiom === 'inverse_of' && a.source === 'c_warehouse' && a.relation_type === 'stores' && a.target === 'c_order'));
+  assert.ok(axioms.some((a) => a.axiom === 'equivalent_class' && a.source === 'c_canine' && a.relation_type === 'subclass_of' && a.target === 'c_mammal'));
+  assert.ok(axioms.some((a) => a.axiom === 'property_chain' && a.source === 'c_order' && a.relation_type === 'ships_from' && a.target === 'c_city'));
+
+  const reasonRes = reasonOverOntology(axiomRecords, { ontologyVersion: 'v1', query: '订单' });
+  assert.ok(reasonRes.axiom_inferences.length >= 5);
+
+  // Disjoint conflict: c_dog subclass_of c_plant contradicts c_animal disjoint_with c_plant
+  const conflictRecords = {
+    ...axiomRecords,
+    relations: [
+      ...axiomRecords.relations,
+      { id: 'r_bad', source: 'c_dog', relation_type: 'subclass_of', target: 'c_plant' },
+    ],
+  };
+  const badRep = checkConsistency(conflictRecords);
+  assert.equal(badRep.consistent, false);
+  assert.ok(badRep.issues.some((i) => i.code === 'DISJOINT_CONFLICT'));
+});
+
 
 

@@ -6,6 +6,7 @@ import {
   exportRawVersion,
   findLocalOntologyPaths,
   getLocalManifest,
+  getLocalWorkspaceSnapshot,
   listLocalProposals,
   proposeLocalFromTrajectories,
   publishLocalProposal,
@@ -14,6 +15,12 @@ import {
   resolveLocalSemantics,
   stageLocalProposal,
 } from './evoWorkspace.ts';
+import {
+  buildPolicyBoundCacheKey,
+  clampQueryBudget,
+  sharedAboxCache,
+} from './aboxCache.ts';
+import { compileObjectProjection, type AboxProjectRequest } from './aboxProjector.ts';
 import {
   computeTrajectoryStats,
   listEvolutionRuns,
@@ -211,6 +218,26 @@ export const USER_MCP_TOOLS: McpToolDef[] = [
         question: { type: 'string', description: 'Original natural-language question for audit logs' },
       },
       required: ['metric_id'],
+    },
+  },
+  {
+    name: 'project_objects',
+    description:
+      'Execute or compile a mapping-driven object-level ABox projection (supports multi-hop traversal, N:M bridge tables, parameterized filters, declarative aggregates, and policy-version-bound caching). Prefer this over raw execute_sql.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        objectId: { type: 'string', description: 'Root business object id, name, or alias' },
+        properties: { type: 'array', items: { type: 'string' } },
+        filters: { type: 'array', items: { type: 'object' } },
+        traverse: { type: 'array', items: { type: 'object' } },
+        aggregates: { type: 'array', items: { type: 'object' } },
+        groupBy: { type: 'array', items: { type: 'object' } },
+        orderBy: { type: 'array', items: { type: 'object' } },
+        limit: { type: 'integer', minimum: 1, maximum: 200 },
+        execute: { type: 'boolean', description: 'If true and PG_ONTOLOGY_URL is configured, run read-only query' },
+      },
+      required: ['objectId'],
     },
   },
   {
@@ -815,6 +842,84 @@ export async function handleUserMcpRpc(
         column_access: columnAccess,
         row_rules: rowRules,
         is_admin_bypass: caller.role === 'admin',
+      });
+    }
+    if (name === 'project_objects') {
+      const reqPayload = args as unknown as AboxProjectRequest & { execute?: boolean };
+      const objectId = String(reqPayload.objectId || '').trim();
+      if (!objectId) {
+        return wrapToolResult(rpcId, { error: 'objectId is required', status_code: 400 }, true);
+      }
+      const state = loadState();
+      const policyVersion = state.policyVersion || 'p0';
+      const snap = getLocalWorkspaceSnapshot(caller, options);
+      const rawVer = exportRawVersion(snap.version);
+      const budget = clampQueryBudget(reqPayload.budget);
+      const compiled = compileObjectProjection(
+        {
+          terms: snap.terms,
+          mappings: snap.mappings,
+          relations: snap.relations,
+          constraints: snap.constraints,
+        },
+        { ...reqPayload, objectId, budget, dialect: reqPayload.dialect || 'postgres' },
+        { rawConstraints: rawVer.constraints }
+      );
+      const { key: cacheKey, scope: cacheScope } = buildPolicyBoundCacheKey({
+        userId: caller.id,
+        role: caller.role,
+        policyVersion,
+        ontologyVersion: snap.version,
+        requestPayload: {
+          objectId,
+          properties: reqPayload.properties || [],
+          filters: reqPayload.filters || [],
+          traverse: reqPayload.traverse || [],
+          aggregates: reqPayload.aggregates || [],
+          groupBy: reqPayload.groupBy || [],
+          orderBy: reqPayload.orderBy || [],
+          limit: compiled.limit,
+        },
+      });
+      if (reqPayload.execute && isPgEnvConfigured()) {
+        const cached = sharedAboxCache.get(cacheKey);
+        if (cached) {
+          return wrapToolResult(rpcId, {
+            ...(cached as Record<string, unknown>),
+            cache: { hit: true, scope: cacheScope, policy_version: policyVersion, ontology_version: snap.version },
+          });
+        }
+        const pgRes = await executeGuardedPostgresQuery(compiled.guardSql, caller, {
+          blockSelectStar: options.blockSelectStar,
+          maxRows: compiled.limit,
+          baseParams: compiled.params,
+          trustedConstraints: compiled.appliedConstraints,
+        });
+        const payload = {
+          mode: 'execute',
+          dry_run: false,
+          version: snap.version,
+          policy_version: policyVersion,
+          projection: compiled,
+          result: pgRes,
+        };
+        sharedAboxCache.set(cacheKey, payload, {
+          policyVersion,
+          ontologyVersion: snap.version,
+          ttlMs: budget.ttlMs,
+        });
+        return wrapToolResult(rpcId, {
+          ...payload,
+          cache: { hit: false, scope: cacheScope, policy_version: policyVersion, ontology_version: snap.version },
+        });
+      }
+      return wrapToolResult(rpcId, {
+        mode: 'compile',
+        dry_run: true,
+        version: snap.version,
+        policy_version: policyVersion,
+        projection: compiled,
+        cache: { hit: false, scope: cacheScope, policy_version: policyVersion, ontology_version: snap.version },
       });
     }
     return wrapToolResult(rpcId, { error: `Unknown tool: ${name}` }, true);

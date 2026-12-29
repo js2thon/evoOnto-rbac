@@ -265,6 +265,16 @@ export function saveState(next: PersistedState): void {
   const tmpFile = ensureSafeDataPath(path.resolve(DATA_DIR, `governance-state.${suffix}.tmp`));
   fs.writeFileSync(tmpFile, JSON.stringify(next, null, 2), 'utf-8');
   fs.renameSync(tmpFile, safeFile);
+  if (
+    String(process.env.GOVERNANCE_STORAGE_BACKEND || '').trim().toLowerCase() === 'postgres' &&
+    Boolean(String(process.env.GOVERNANCE_PG_URL || '').trim())
+  ) {
+    import('./pgGovernanceStore.ts')
+      .then((m) => m.saveStateToPg(next))
+      .catch(() => {
+        // Non-blocking write-through fallback to atomic JSON
+      });
+  }
 }
 
 export function sanitizeUser(user: ServerUserRecord) {

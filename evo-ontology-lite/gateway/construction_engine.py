@@ -17,6 +17,7 @@ business requirement documents) into a versionable EvoOntology bundle featuring:
 from __future__ import annotations
 
 import hashlib
+import hashlib
 import re
 import time
 from typing import Any

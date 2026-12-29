@@ -9,6 +9,7 @@ import type {
 import { loadState, type ServerUserRecord } from './store.ts';
 import { isValidSqlIdentifier, lookupTablePolicy } from './policyMatch.ts';
 import { isDomainDenied, resolveTableDomain } from './semanticPolicy.ts';
+import { evaluateUnifiedSemanticPolicy } from './policyDecisionEngine.ts';
 import { analyzeSqlLineage, tokenizeSql } from './sqlLineage.ts';
 
 const { Client } = pg;
@@ -438,6 +439,7 @@ export function buildGuardedPgQueryPlan(
     pushdownMasking?: boolean;
     defaultUnconfiguredColumnPolicy?: UnconfiguredColumnPolicy;
     baseParams?: unknown[];
+    trustedConstraints?: { id: string; table?: string; sql_filter: string }[];
   }
 ): PgGuardPlan {
   const sql = String(rawSql || '').trim().replace(/;+\s*$/, '');
@@ -530,11 +532,20 @@ export function buildGuardedPgQueryPlan(
 
   for (const tbl of referencedTables) {
     const tblDomain = resolveTableDomain(tbl, effectiveDomainConfig).domain;
-    if (tblDomain && isDomainDenied(user, tblDomain)) {
-      throw createGuardError(
-        `权限拒绝 (403)：当前用户被 L1 业务域策略禁止访问「${tblDomain}」（表 ${tbl}）。`,
-        403
-      );
+    if (tblDomain) {
+      const pdpTrace = evaluateUnifiedSemanticPolicy({
+        user,
+        action: 'execute_sql',
+        domain: tblDomain,
+        table: tbl,
+        policyVersion: loadState().policyVersion || 'p0',
+      });
+      if (pdpTrace.reasonCode === 'EXPLICIT_DENY' || isDomainDenied(user, tblDomain)) {
+        throw createGuardError(
+          `权限拒绝 (403)：当前用户被 L1 业务域策略禁止访问「${tblDomain}」（表 ${tbl}）。`,
+          403
+        );
+      }
     }
     const policy = lookupTablePolicy(user.policies, tbl);
     if (!policy || !policy.visible) {
@@ -678,45 +689,66 @@ export function buildGuardedPgQueryPlan(
     }
   }
 
-  // 3) Build parameterized RLS CTEs for every referenced table that has a rowRule (independent of JDBC delegation!)
+  // 3) Build parameterized RLS + trusted TBox constraint CTEs for referenced tables
   const rlsCtes: string[] = [];
   const cteByTable = new Map<string, string>();
+  const trustedByTable = new Map<string, { id: string; sql_filter: string }[]>();
+  for (const tc of options.trustedConstraints || []) {
+    const filter = String(tc.sql_filter || '').trim();
+    if (!filter || /[;]|--|\/\*/.test(filter)) continue;
+    const rawTbl = String(tc.table || '').trim().toLowerCase();
+    const matchedTbl = rawTbl
+      ? referencedTables.find((rt) => rt === rawTbl || rt.endsWith(`.${rawTbl}`) || rawTbl.endsWith(`.${rt}`))
+      : referencedTables[0];
+    if (!matchedTbl) continue;
+    const arr = trustedByTable.get(matchedTbl) || [];
+    arr.push({ id: String(tc.id || 'tbox_constraint'), sql_filter: filter });
+    trustedByTable.set(matchedTbl, arr);
+  }
   let cteIdx = 0;
 
-  if (enforceRls) {
-    for (const tbl of referencedTables) {
+  for (const tbl of referencedTables) {
+    const predicates: string[] = [];
+    const displayPredicates: string[] = [];
+
+    if (enforceRls) {
       const policy = policyByTable.get(tbl);
       const rule = policy?.rowRule;
-      if (!rule || !Array.isArray(rule.values) || rule.values.length === 0) continue;
-
-      const colName = String(rule.column || '').trim();
-      if (!isValidSqlIdentifier(colName)) {
-        throw createGuardError(`安全拦截：表 ${tbl} 的行级权限字段名非法。`, 403);
+      if (rule && Array.isArray(rule.values) && rule.values.length > 0) {
+        const colName = String(rule.column || '').trim();
+        if (!isValidSqlIdentifier(colName)) {
+          throw createGuardError(`安全拦截：表 ${tbl} 的行级权限字段名非法。`, 403);
+        }
+        const op = String(rule.operator || '=').toUpperCase();
+        if (op === 'IN') {
+          params.push(rule.values.map((v) => String(v)));
+          predicates.push(`${quoteIdent(colName)}::text = ANY($${params.length}::text[])`);
+          displayPredicates.push(`${colName} IN (${rule.values.map((v) => `'${String(v).replace(/'/g, "''")}'`).join(', ')})`);
+        } else {
+          params.push(String(rule.values[0]));
+          predicates.push(`${quoteIdent(colName)}::text = $${params.length}`);
+          displayPredicates.push(`${colName} = '${String(rule.values[0]).replace(/'/g, "''")}'`);
+        }
       }
+    }
 
-      const occ = occurrences.find((o) => o.lowFull === tbl)!;
-      const qualifiedSource = occ.schema
-        ? `${quoteIdent(occ.schema)}.${quoteIdent(occ.table)}`
-        : quoteIdent(occ.table);
+    const tcList = trustedByTable.get(tbl) || [];
+    for (const tc of tcList) {
+      predicates.push(`(${tc.sql_filter})`);
+      appliedRowFilters.push(`${tbl}[TBox:${tc.id}]`);
+    }
 
-      let predicateSql: string;
-      let displayPredicate: string;
-      const op = String(rule.operator || '=').toUpperCase();
+    if (predicates.length === 0) continue;
 
-      if (op === 'IN') {
-        params.push(rule.values.map((v) => String(v)));
-        predicateSql = `${quoteIdent(colName)}::text = ANY($${params.length}::text[])`;
-        displayPredicate = `${colName} IN (${rule.values.map((v) => `'${String(v).replace(/'/g, "''")}'`).join(', ')})`;
-      } else {
-        params.push(String(rule.values[0]));
-        predicateSql = `${quoteIdent(colName)}::text = $${params.length}`;
-        displayPredicate = `${colName} = '${String(rule.values[0]).replace(/'/g, "''")}'`;
-      }
-
-      const cteName = `_evo_rls_${cteIdx++}`;
-      cteByTable.set(tbl, cteName);
-      rlsCtes.push(`${quoteIdent(cteName)} AS (SELECT * FROM ${qualifiedSource} WHERE ${predicateSql})`);
-      appliedRowFilters.push(`${tbl}.${displayPredicate}`);
+    const occ = occurrences.find((o) => o.lowFull === tbl)!;
+    const qualifiedSource = occ.schema
+      ? `${quoteIdent(occ.schema)}.${quoteIdent(occ.table)}`
+      : quoteIdent(occ.table);
+    const cteName = `_evo_rls_${cteIdx++}`;
+    cteByTable.set(tbl, cteName);
+    rlsCtes.push(`${quoteIdent(cteName)} AS (SELECT * FROM ${qualifiedSource} WHERE ${predicates.join(' AND ')})`);
+    for (const dp of displayPredicates) {
+      appliedRowFilters.push(`${tbl}.${dp}`);
     }
   }
 
@@ -861,6 +893,7 @@ export async function executeGuardedPostgresQuery(
     pushdownMasking?: boolean;
     defaultUnconfiguredColumnPolicy?: UnconfiguredColumnPolicy;
     baseParams?: unknown[];
+    trustedConstraints?: { id: string; table?: string; sql_filter: string }[];
   }
 ): Promise<GuardedPgQueryResult> {
   const connUrl = (process.env.PG_ONTOLOGY_URL || '').trim();

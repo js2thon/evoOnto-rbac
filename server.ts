@@ -1329,6 +1329,9 @@ async function startServer(): Promise<void> {
         state.sessions = state.sessions.filter((s) => s.userId !== user.id);
       }
     }
+    const prevRole = user.role;
+    const prevBanned = user.banned;
+    const prevDelegation = user.delegationUid;
     if (typeof body.password === 'string' && body.password.length > 0) {
       if (body.password.length < 8) {
         res.status(400).json({ error: '新密码长度至少 8 位。' });
@@ -1339,7 +1342,21 @@ async function startServer(): Promise<void> {
       user.passwordHash = hash;
     }
 
+    const identityChanged =
+      user.role !== prevRole || user.banned !== prevBanned || user.delegationUid !== prevDelegation;
+    if (identityChanged) {
+      recordPolicyChange(state, req.caller!.user, {
+        targetType: 'table_policy',
+        targetId: user.id,
+        summary: `变更用户 ${user.name} 身份或访问状态（role=${user.role}, banned=${Boolean(user.banned)}）`,
+        before: { role: prevRole, banned: prevBanned, delegationUid: prevDelegation },
+        after: { role: user.role, banned: user.banned, delegationUid: user.delegationUid },
+      });
+    }
     saveState(state);
+    if (identityChanged) {
+      sharedAboxCache.clear();
+    }
     res.json({ user: sanitizeUser(user) });
   });
 
@@ -1371,6 +1388,7 @@ async function startServer(): Promise<void> {
       after: policy,
     });
     saveState(state);
+    sharedAboxCache.clear();
     res.json({ user: sanitizeUser(user), policyVersion });
   });
 
@@ -1407,6 +1425,7 @@ async function startServer(): Promise<void> {
       after: normalized,
     });
     saveState(state);
+    sharedAboxCache.clear();
     res.json({ user: sanitizeUser(user), policyVersion });
   });
 
@@ -1415,7 +1434,7 @@ async function startServer(): Promise<void> {
     const state = loadState();
     res.json({
       activeVersion: state.policyVersion || 'p0',
-      storageBackend: isPgGovernanceEnabled() ? 'postgres' : 'json_atomic',
+      storageBackend: isPgGovernanceEnabled() ? 'json_atomic+pg_write_through' : 'json_atomic',
       history: (state.policyHistory || []).map((s) => ({
         versionId: s.versionId,
         label: s.label,
@@ -1588,7 +1607,14 @@ async function startServer(): Promise<void> {
     const description = String(req.body?.description || '').trim().slice(0, 240);
     cfg.domains.push(description ? { id, label, description } : { id, label });
     state.domainConfig = cfg;
+    recordPolicyChange(state, req.caller!.user, {
+      targetType: 'semantic_policy',
+      targetId: `domain:${id}`,
+      summary: `新增业务域 ${id}（${label}）`,
+      after: { id, label, description },
+    });
     saveState(state);
+    sharedAboxCache.clear();
     res.status(201).json({
       domainConfig: cfg,
       meta: getPolicyOntologyMeta(req.caller!.user, getEvoOptions(), cfg),
@@ -1638,7 +1664,17 @@ async function startServer(): Promise<void> {
     }
 
     state.domainConfig = cfg;
+    recordPolicyChange(state, req.caller!.user, {
+      targetType: 'semantic_policy',
+      targetId: 'domain:bindings',
+      summary: '更新业务域表/实体绑定关系',
+      after: {
+        tableBindings: Object.keys(cfg.tableBindings).length,
+        entityBindings: Object.keys(cfg.entityBindings).length,
+      },
+    });
     saveState(state);
+    sharedAboxCache.clear();
     res.json({
       domainConfig: cfg,
       meta: getPolicyOntologyMeta(req.caller!.user, getEvoOptions(), cfg),
@@ -1661,7 +1697,14 @@ async function startServer(): Promise<void> {
     if (description) target.description = description;
     else delete target.description;
     state.domainConfig = cfg;
+    recordPolicyChange(state, req.caller!.user, {
+      targetType: 'semantic_policy',
+      targetId: `domain:${target.id}`,
+      summary: `更新业务域 ${target.id} 配置`,
+      after: { label, description },
+    });
     saveState(state);
+    sharedAboxCache.clear();
     res.json({
       domainConfig: cfg,
       meta: getPolicyOntologyMeta(req.caller!.user, getEvoOptions(), cfg),
@@ -1692,7 +1735,13 @@ async function startServer(): Promise<void> {
       }
     }
     state.domainConfig = cfg;
+    recordPolicyChange(state, req.caller!.user, {
+      targetType: 'semantic_policy',
+      targetId: `domain:${targetLow}`,
+      summary: `删除业务域 ${targetLow} 并清理关联绑定与授权`,
+    });
     saveState(state);
+    sharedAboxCache.clear();
     res.json({
       domainConfig: cfg,
       meta: getPolicyOntologyMeta(req.caller!.user, getEvoOptions(), cfg),
@@ -1709,7 +1758,7 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/policies/reset', requireAuth, requireRole('admin'), (_req, res) => {
+  app.post('/api/policies/reset', requireAuth, requireRole('admin'), (req, res) => {
     const state = loadState();
     for (const seedUser of INITIAL_USERS) {
       const existing = state.users.find((u) => u.id === seedUser.id);
@@ -1721,10 +1770,17 @@ async function startServer(): Promise<void> {
       }
     }
     state.simulatorOptions = { ...DEFAULT_SIMULATOR_OPTIONS };
+    const policyVersion = recordPolicyChange(state, req.caller!.user, {
+      targetType: 'rollback',
+      targetId: 'policies_reset',
+      summary: '重置所有示例用户权限与安全守卫选项至默认值',
+    });
     saveState(state);
+    sharedAboxCache.clear();
     res.json({
       users: state.users.map(sanitizeUser),
       options: state.simulatorOptions,
+      policyVersion,
     });
   });
 
@@ -2256,17 +2312,19 @@ async function startServer(): Promise<void> {
       return;
     }
     try {
-      res.json(
-        buildLocalFromSchema(body.schema_bundle, req.caller!.user, {
-          mode,
-          sourceName:
-            typeof body.source_name === 'string' && body.source_name.trim()
-              ? body.source_name.trim()
-              : undefined,
-          minConfidence:
-            body.min_confidence !== undefined ? Number(body.min_confidence) : undefined,
-        })
-      );
+      const built = buildLocalFromSchema(body.schema_bundle, req.caller!.user, {
+        mode,
+        sourceName:
+          typeof body.source_name === 'string' && body.source_name.trim()
+            ? body.source_name.trim()
+            : undefined,
+        minConfidence:
+          body.min_confidence !== undefined ? Number(body.min_confidence) : undefined,
+      });
+      if (mode === 'commit') {
+        sharedAboxCache.clear();
+      }
+      res.json(built);
     } catch (err) {
       const status = (err as Error & { status?: number }).status || 400;
       res.status(status).json({ error: (err as Error).message });
@@ -2686,6 +2744,7 @@ async function startServer(): Promise<void> {
           req.caller!.user.delegationUid
         );
         sharedAboxCache.clear();
+        sharedAboxCache.clear();
         try {
           const state = loadState();
           const auditEntry: AuditLogEntry = {
@@ -2822,9 +2881,12 @@ async function startServer(): Promise<void> {
           properties: body.properties,
           filters: body.filters,
           traverse: body.traverse,
+          aggregates: body.aggregates,
+          groupBy: body.groupBy,
           orderBy: body.orderBy,
           limit: body.limit,
           budget,
+          dialect: body.dialect || 'postgres',
         },
         { rawConstraints: rawVersion.constraints }
       );
@@ -2839,8 +2901,11 @@ async function startServer(): Promise<void> {
           properties: body.properties || [],
           filters: body.filters || [],
           traverse: body.traverse || [],
+          aggregates: body.aggregates || [],
+          groupBy: body.groupBy || [],
           orderBy: body.orderBy || [],
           limit: compiled.limit,
+          dialect: compiled.dialect,
         },
       });
 
@@ -2854,12 +2919,13 @@ async function startServer(): Promise<void> {
           });
           return;
         }
-        const execResult = await executeGuardedPostgresQuery(compiled.sql, user, {
+        const execResult = await executeGuardedPostgresQuery(compiled.guardSql, user, {
           blockSelectStar: state.simulatorOptions.blockSelectStar,
           maxRows: compiled.limit,
           enforceRlsPredicates: state.simulatorOptions.enforceRlsPredicates ?? true,
           defaultUnconfiguredColumnPolicy: state.simulatorOptions.defaultUnconfiguredColumnPolicy ?? 'deny',
           baseParams: compiled.params,
+          trustedConstraints: compiled.appliedConstraints,
         });
         const payload = {
           mode: 'execute',
@@ -2881,7 +2947,6 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      // Dry-run plan (also when PG_ONTOLOGY_URL is not configured)
       res.json({
         mode: 'compile',
         dry_run: true,

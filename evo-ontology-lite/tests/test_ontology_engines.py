@@ -24,6 +24,7 @@ from gateway.reasoning_engine import (  # noqa: E402
     check_consistency,
     evaluate_if_then_rules,
     find_paths,
+    infer_axioms,
     reason_over_ontology,
 )
 
@@ -765,9 +766,172 @@ class TestOntologyEngines(unittest.TestCase):
         self.assertIsNone(cache.get(k4, now_ms=1500))
         self.assertIsNone(cache.get(k1, now_ms=3500))
 
+    def test_audit_p0_p1_p2_fixes(self):
+        # 1) Multi-hop OBDA + cross-object filter + aggregates + dialects + tightened constraints
+        built = build_ontology_from_schema(
+            {
+                "schema": "public",
+                "tables": [
+                    {
+                        "name": "orders",
+                        "comment": "订单",
+                        "columns": [
+                            {"name": "order_id", "type": "bigint", "is_pk": True},
+                            {"name": "status", "type": "varchar"},
+                            {"name": "is_deleted", "type": "int"},
+                        ],
+                    },
+                    {
+                        "name": "order_item",
+                        "comment": "订单明细",
+                        "columns": [
+                            {"name": "item_id", "type": "bigint", "is_pk": True},
+                            {"name": "order_id", "type": "bigint"},
+                            {"name": "product_id", "type": "bigint"},
+                            {"name": "line_amount", "type": "numeric"},
+                        ],
+                    },
+                    {
+                        "name": "product",
+                        "comment": "商品",
+                        "columns": [
+                            {"name": "product_id", "type": "bigint", "is_pk": True},
+                            {"name": "category", "type": "varchar"},
+                        ],
+                    },
+                ],
+                "foreign_keys": [
+                    {"source_table": "order_item", "source_column": "order_id", "target_table": "orders", "target_column": "order_id"},
+                    {"source_table": "order_item", "source_column": "product_id", "target_table": "product", "target_column": "product_id"},
+                ],
+            },
+            source_name="multihop_py",
+        )
+        ord_obj = next(t for t in built["terms"] if t.get("type") == "entity" and t.get("canonical_table") == "public.orders")
+        item_obj = next(t for t in built["terms"] if t.get("type") == "entity" and t.get("canonical_table") == "public.order_item")
+        prod_obj = next(t for t in built["terms"] if t.get("type") == "entity" and t.get("canonical_table") == "public.product")
+
+        raw_constraints = [
+            {"id": "c_orders_active", "table": "public.orders", "sql_filter": "is_deleted = 0"},
+            {"id": "c_unscoped", "sql_filter": "tenant_id = 999"},
+        ]
+        filtered = {
+            "terms": built["terms"],
+            "mappings": [m for m in built["mappings"] if m["column"] != "is_deleted"],
+            "relations": built["relations"],
+            "constraints": [],
+        }
+        compiled = compile_object_projection(
+            filtered,
+            {
+                "objectId": ord_obj["id"],
+                "properties": [],
+                "traverse": [
+                    {"targetObjectId": item_obj["id"], "properties": [], "joinType": "INNER"},
+                    {"fromObjectId": item_obj["id"], "targetObjectId": prod_obj["id"], "properties": ["category"], "joinType": "INNER"},
+                ],
+                "filters": [
+                    {"objectId": prod_obj["id"], "property": "category", "operator": "IN", "value": ["books", "toys"]},
+                ],
+                "aggregates": [
+                    {"function": "SUM", "objectId": item_obj["id"], "property": "line_amount", "alias": "total_sales"},
+                    {"function": "COUNT", "alias": "row_cnt"},
+                ],
+                "groupBy": [{"objectId": prod_obj["id"], "property": "category"}],
+                "dialect": "postgres",
+                "limit": 20,
+            },
+            raw_constraints=raw_constraints,
+        )
+        self.assertEqual(compiled["estimated_joins"], 2)
+        self.assertIn("SUM(", compiled["sql"])
+        self.assertIn("GROUP BY", compiled["sql"])
+        self.assertIn("is_deleted = 0", compiled["sql"])
+        self.assertNotIn("tenant_id = 999", compiled["sql"])
+        self.assertNotIn("is_deleted = 0", compiled["guard_sql"])
+        self.assertEqual(compiled["applied_constraints"][0]["table"], "public.orders")
+
+        # 2) Adapter cache hit/miss + policy_version invalidation + disambiguation.json persistence
+        with tempfile.TemporaryDirectory() as tmp:
+            policy_file = Path(tmp) / "policy.json"
+            policy_file.write_text(
+                """{
+  "users": [
+    {
+      "id": "u_admin", "delegationUid": "admin", "role": "admin", "email": "a@x.com",
+      "policies": {
+        "public.orders": {"visible": true, "columns": {"order_id": "allow", "status": "allow", "is_deleted": "allow"}}
+      }
+    }
+  ]
+}""",
+                encoding="utf-8",
+            )
+            store = GovernancePolicyStore(policy_file)
+            adapter = GuardedEvoOntology(tmp)
+            disambig_list = [{"left_id": "obj_crm_account", "right_id": "obj_fin_account", "classification": "homonym_conflict"}]
+            built_with_disambig = {**built, "disambiguation_candidates": disambig_list}
+            committed = adapter.commit_bundle(built_with_disambig, admin_uid="admin")
+            self.assertEqual(committed["disambiguation_candidates_saved"], 1)
+            loaded_disambig = adapter.load_disambiguation_candidates(committed["published_version"])
+            self.assertEqual(len(loaded_disambig), 1)
+            self.assertEqual(loaded_disambig[0]["classification"], "homonym_conflict")
+
+            pol = store.resolve_policy(CallerContext("u_admin", "admin", "personal", "admin"))
+            res1 = adapter.project_objects({"objectId": ord_obj["id"], "properties": ["order_id"], "limit": 10}, pol, policy_version="pv1")
+            self.assertFalse(res1["cache"]["hit"])
+            res2 = adapter.project_objects({"objectId": ord_obj["id"], "properties": ["order_id"], "limit": 10}, pol, policy_version="pv1")
+            self.assertTrue(res2["cache"]["hit"])
+            res3 = adapter.project_objects({"objectId": ord_obj["id"], "properties": ["order_id"], "limit": 10}, pol, policy_version="pv2")
+            self.assertFalse(res3["cache"]["hit"])
+
+        # 3) OWL/RDFS axiom reasoning parity
+        axiom_records = {
+            "terms": [
+                {"id": "c_dog", "name": "犬类", "type": "entity"},
+                {"id": "c_mammal", "name": "哺乳动物", "type": "entity"},
+                {"id": "c_animal", "name": "动物", "type": "entity"},
+                {"id": "c_plant", "name": "植物", "type": "entity"},
+                {"id": "c_canine", "name": "犬科别名", "type": "entity"},
+                {"id": "c_order", "name": "订单", "type": "entity"},
+                {"id": "c_warehouse", "name": "仓库", "type": "entity"},
+                {"id": "c_city", "name": "城市", "type": "entity"},
+            ],
+            "mappings": [],
+            "relations": [
+                {"id": "r1", "source": "c_dog", "relation_type": "subclass_of", "target": "c_mammal"},
+                {"id": "r2", "source": "c_mammal", "relation_type": "subclass_of", "target": "c_animal"},
+                {"id": "r3", "source": "c_animal", "relation_type": "disjoint_with", "target": "c_plant"},
+                {"id": "r4", "source": "c_dog", "relation_type": "equivalent_class", "target": "c_canine"},
+                {"id": "r5", "source": "c_order", "relation_type": "stored_in", "target": "c_warehouse", "inverse_of": "stores"},
+                {"id": "r6", "source": "c_warehouse", "relation_type": "located_in", "target": "c_city"},
+            ],
+            "constraints": [
+                {"id": "pc_order_city", "property_chain": {"first": "stored_in", "second": "located_in", "implies": "ships_from"}},
+            ],
+        }
+        ok = check_consistency(axiom_records)
+        self.assertTrue(ok["consistent"])
+        self.assertTrue(any(i["code"] == "INVERSE_RELATION_HINT" for i in ok["issues"]))
+
+        axioms = infer_axioms(axiom_records)
+        self.assertTrue(any(a["axiom"] == "transitive" and a["source"] == "c_dog" and a["target"] == "c_animal" for a in axioms))
+        self.assertTrue(any(a["axiom"] == "symmetric" and a["source"] == "c_plant" and a["target"] == "c_animal" for a in axioms))
+        self.assertTrue(any(a["axiom"] == "inverse_of" and a["source"] == "c_warehouse" and a["relation_type"] == "stores" for a in axioms))
+        self.assertTrue(any(a["axiom"] == "equivalent_class" and a["source"] == "c_canine" and a["target"] == "c_mammal" for a in axioms))
+        self.assertTrue(any(a["axiom"] == "property_chain" and a["source"] == "c_order" and a["relation_type"] == "ships_from" and a["target"] == "c_city" for a in axioms))
+
+        r_res = reason_over_ontology(axiom_records, ontology_version="v1", query="订单")
+        self.assertGreaterEqual(len(r_res["axiom_inferences"]), 5)
+
+        conflict_records = {
+            **axiom_records,
+            "relations": [*axiom_records["relations"], {"id": "r_bad", "source": "c_dog", "relation_type": "subclass_of", "target": "c_plant"}],
+        }
+        bad = check_consistency(conflict_records)
+        self.assertFalse(bad["consistent"])
+        self.assertTrue(any(i["code"] == "DISJOINT_CONFLICT" for i in bad["issues"]))
+
 
 if __name__ == "__main__":
     unittest.main()
-
-
-

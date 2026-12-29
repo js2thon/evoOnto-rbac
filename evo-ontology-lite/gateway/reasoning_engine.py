@@ -11,6 +11,24 @@ from collections import deque
 from typing import Any
 
 
+SUBSUMPTION_TYPES = {"subclass_of", "is_a", "inherits"}
+EQUIVALENT_TYPES = {"equivalent_class", "same_as"}
+SYMMETRIC_TYPES = {"disjoint_with", "equivalent_class", "same_as", "symmetric_with"}
+TRANSITIVE_TYPES = {"subclass_of", "is_a", "inherits", "part_of", "located_in", "ancestor_of"}
+BUILTIN_INVERSES = {
+    "contains": "belongs_to",
+    "belongs_to": "contains",
+    "part_of": "has_part",
+    "has_part": "part_of",
+    "parent_of": "child_of",
+    "child_of": "parent_of",
+    "subclass_of": "superclass_of",
+    "superclass_of": "subclass_of",
+    "owns": "owned_by",
+    "owned_by": "owns",
+}
+
+
 def _tokenize(text: str) -> set[str]:
     import re
 
@@ -164,6 +182,90 @@ def check_consistency(records: dict[str, list[dict[str, Any]]]) -> dict[str, Any
             "target": cyc[0],
             "message": f"检测到循环继承: {' -> '.join(cyc)}",
         })
+
+    # 3b) OWL/RDFS axiom checks: disjoint_with conflicts, inverse_of hints, functional cardinality
+    disjoint_adj: dict[str, set[str]] = {}
+    sub_adj: dict[str, set[str]] = {}
+    eq_adj: dict[str, set[str]] = {}
+    rel_types_present: set[str] = set()
+    rel_ids_present: set[str] = set()
+    functional_targets: dict[tuple[str, str], set[str]] = {}
+    for r in relations:
+        rid = str(r.get("id") or "").strip()
+        src = str(r.get("source") or r.get("from_term") or "").strip()
+        dst = str(r.get("target") or r.get("to_term") or "").strip()
+        rtype = str(r.get("relation_type") or "related_to").strip().lower()
+        if rid:
+            rel_ids_present.add(rid)
+        if rtype:
+            rel_types_present.add(rtype)
+        if src not in term_ids or dst not in term_ids:
+            continue
+        if rtype == "disjoint_with" and src != dst:
+            disjoint_adj.setdefault(src, set()).add(dst)
+            disjoint_adj.setdefault(dst, set()).add(src)
+        if rtype in SUBSUMPTION_TYPES and src != dst:
+            sub_adj.setdefault(src, set()).add(dst)
+        if rtype in EQUIVALENT_TYPES and src != dst:
+            eq_adj.setdefault(src, set()).add(dst)
+            eq_adj.setdefault(dst, set()).add(src)
+        card = str(r.get("cardinality") or "").strip().lower()
+        if r.get("is_functional") is True or card in {"1:1", "n:1", "many_to_one"}:
+            functional_targets.setdefault((src, rtype), set()).add(dst)
+
+    for r in relations:
+        inv = str(r.get("inverse_of") or "").strip()
+        if inv and inv.lower() not in rel_types_present and inv not in rel_ids_present:
+            rid = str(r.get("id") or "").strip()
+            issues.append({
+                "code": "INVERSE_RELATION_HINT",
+                "severity": "info",
+                "target": rid,
+                "message": f"关系 {rid} 声明了 inverse_of={inv}，但当前视图中尚无显式反向关系（将在推理时自动补全）",
+            })
+
+    for (src, rtype), tgts in functional_targets.items():
+        if len(tgts) > 1:
+            issues.append({
+                "code": "FUNCTIONAL_CARDINALITY_VIOLATION",
+                "severity": "warning",
+                "target": src,
+                "message": f"函数型关系 {src} --[{rtype}]--> 指向多个目标: {', '.join(sorted(tgts))}",
+            })
+
+    if disjoint_adj:
+        reported_disjoint: set[tuple[str, str, str]] = set()
+        for tid in sorted(term_ids):
+            visited = {tid}
+            q = deque([tid])
+            while q and len(visited) < 64:
+                cur = q.popleft()
+                for nxt in sub_adj.get(cur, ()):
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        q.append(nxt)
+                for nxt in eq_adj.get(cur, ()):
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        q.append(nxt)
+            closure = sorted(visited)
+            for i, a in enumerate(closure):
+                dis_a = disjoint_adj.get(a)
+                if not dis_a:
+                    continue
+                for b in closure[i + 1 :]:
+                    if b not in dis_a:
+                        continue
+                    sig = (tid, a, b)
+                    if sig in reported_disjoint:
+                        continue
+                    reported_disjoint.add(sig)
+                    issues.append({
+                        "code": "DISJOINT_CONFLICT",
+                        "severity": "error",
+                        "target": tid,
+                        "message": f"检测到互斥公理冲突：{tid} 同时属于互斥概念 {a} 与 {b}",
+                    })
 
     # 4) Constraints: dangling target + duplicate contradictory rules
     constraint_targets: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -433,6 +535,178 @@ def evaluate_if_then_rules(
     return derived
 
 
+def infer_axioms(
+    records: dict[str, list[dict[str, Any]]],
+    *,
+    max_depth: int = 4,
+    max_inferences: int = 100,
+) -> list[dict[str, Any]]:
+    """Lightweight OWL/RDFS axiom inference: inverse_of, symmetric, transitive, equivalent_class, property_chain."""
+    terms = records.get("terms") or []
+    relations = records.get("relations") or []
+    constraints = records.get("constraints") or []
+    term_ids = {str(t.get("id") or "").strip() for t in terms if t.get("id")}
+
+    explicit: set[tuple[str, str, str]] = set()
+    inferred_keys: set[tuple[str, str, str]] = set()
+    out: list[dict[str, Any]] = []
+    valid_edges: list[dict[str, Any]] = []
+
+    for r in relations:
+        src = str(r.get("source") or r.get("from_term") or "").strip()
+        dst = str(r.get("target") or r.get("to_term") or "").strip()
+        rtype = str(r.get("relation_type") or "related_to").strip().lower()
+        rid = str(r.get("id") or f"{src}_{rtype}_{dst}").strip()
+        if src not in term_ids or dst not in term_ids:
+            continue
+        explicit.add((src, rtype, dst))
+        valid_edges.append({"id": rid, "src": src, "rtype": rtype, "dst": dst, "raw": r})
+
+    def push(axiom: str, src: str, rtype: str, dst: str, derived_from: list[str], explanation: str) -> None:
+        if len(out) >= max_inferences:
+            return
+        if src == dst and axiom != "symmetric":
+            return
+        key = (src, rtype, dst)
+        if key in explicit or key in inferred_keys:
+            return
+        inferred_keys.add(key)
+        out.append({
+            "axiom": axiom,
+            "source": src,
+            "relation_type": rtype,
+            "target": dst,
+            "derived_from": derived_from,
+            "explanation": explanation,
+        })
+
+    # 1) inverse_of & symmetric
+    for e in valid_edges:
+        declared_inv = str(e["raw"].get("inverse_of") or "").strip().lower()
+        inv_pred = declared_inv or BUILTIN_INVERSES.get(e["rtype"], "")
+        if inv_pred and e["src"] != e["dst"]:
+            push(
+                "inverse_of",
+                e["dst"],
+                inv_pred,
+                e["src"],
+                [e["id"]],
+                f"由逆关系公理 {e['rtype']} ↔ {inv_pred} 推导",
+            )
+        if (e["raw"].get("is_symmetric") is True or e["rtype"] in SYMMETRIC_TYPES) and e["src"] != e["dst"]:
+            push(
+                "symmetric",
+                e["dst"],
+                e["rtype"],
+                e["src"],
+                [e["id"]],
+                f"由对称关系公理 {e['rtype']} 推导",
+            )
+
+    # 2) equivalent_class transfer
+    eq_adj: dict[str, list[tuple[str, str]]] = {}
+    for e in valid_edges:
+        if e["rtype"] not in EQUIVALENT_TYPES or e["src"] == e["dst"]:
+            continue
+        eq_adj.setdefault(e["src"], []).append((e["dst"], e["id"]))
+        eq_adj.setdefault(e["dst"], []).append((e["src"], e["id"]))
+    if eq_adj:
+        for e in valid_edges:
+            if e["rtype"] in EQUIVALENT_TYPES:
+                continue
+            for peer, eq_id in eq_adj.get(e["src"], []):
+                if peer != e["dst"]:
+                    push(
+                        "equivalent_class",
+                        peer,
+                        e["rtype"],
+                        e["dst"],
+                        [eq_id, e["id"]],
+                        f"由等价类 {peer} ≡ {e['src']} 迁移关系 {e['rtype']}",
+                    )
+            for peer, eq_id in eq_adj.get(e["dst"], []):
+                if e["src"] != peer:
+                    push(
+                        "equivalent_class",
+                        e["src"],
+                        e["rtype"],
+                        peer,
+                        [e["id"], eq_id],
+                        f"由等价类 {e['dst']} ≡ {peer} 迁移关系 {e['rtype']}",
+                    )
+
+    # 3) Bounded transitive closure
+    depth_limit = max(2, min(int(max_depth or 4), 6))
+    trans_by_pred: dict[str, dict[str, list[tuple[str, str]]]] = {}
+    for e in valid_edges:
+        if e["raw"].get("is_transitive") is not True and e["rtype"] not in TRANSITIVE_TYPES:
+            continue
+        trans_by_pred.setdefault(e["rtype"], {}).setdefault(e["src"], []).append((e["dst"], e["id"]))
+    for pred, adj_map in trans_by_pred.items():
+        for start in sorted(adj_map.keys()):
+            visited = {start}
+            q: deque[tuple[str, int, list[str]]] = deque([(start, 0, [])])
+            while q and len(out) < max_inferences:
+                cur, depth, via = q.popleft()
+                if depth >= depth_limit:
+                    continue
+                for nxt, rid in adj_map.get(cur, []):
+                    if nxt in visited:
+                        continue
+                    visited.add(nxt)
+                    next_via = [*via, rid]
+                    if depth >= 1:
+                        push(
+                            "transitive",
+                            start,
+                            pred,
+                            nxt,
+                            next_via,
+                            f"由传递公理 {pred}（{len(next_via)} 跳）推导",
+                        )
+                    q.append((nxt, depth + 1, next_via))
+
+    # 4) Two-hop property chains
+    chains: list[dict[str, str]] = []
+    for c in constraints:
+        pc = c.get("property_chain")
+        if isinstance(pc, dict) and pc.get("first") and pc.get("second") and pc.get("implies"):
+            chains.append({
+                "first": str(pc["first"]).strip().lower(),
+                "second": str(pc["second"]).strip().lower(),
+                "implies": str(pc["implies"]).strip().lower(),
+                "rule_id": str(c.get("id") or "property_chain"),
+            })
+    for e in valid_edges:
+        rc = e["raw"].get("property_chain")
+        if isinstance(rc, list) and len(rc) == 2:
+            chains.append({
+                "first": str(rc[0]).strip().lower(),
+                "second": str(rc[1]).strip().lower(),
+                "implies": e["rtype"],
+                "rule_id": e["id"],
+            })
+    if chains:
+        edges_by_pred: dict[str, list[dict[str, Any]]] = {}
+        for e in valid_edges:
+            edges_by_pred.setdefault(e["rtype"], []).append(e)
+        for ch in chains:
+            for e1 in edges_by_pred.get(ch["first"], []):
+                for e2 in edges_by_pred.get(ch["second"], []):
+                    if e1["dst"] != e2["src"] or e1["src"] == e2["dst"]:
+                        continue
+                    push(
+                        "property_chain",
+                        e1["src"],
+                        ch["implies"],
+                        e2["dst"],
+                        [ch["rule_id"], e1["id"], e2["id"]],
+                        f"由属性链 {ch['first']} ∘ {ch['second']} ⇒ {ch['implies']} 推导",
+                    )
+
+    return out
+
+
 def reason_over_ontology(
     records: dict[str, list[dict[str, Any]]],
     *,
@@ -472,6 +746,7 @@ def reason_over_ontology(
 
     triggered_constraints = explain_constraints(records, query, matched_term_ids)
     rule_inferences = evaluate_if_then_rules(records, facts if facts is not None else list(q_tokens))
+    axiom_inferences = infer_axioms(records, max_depth=max_hops)
     consistency = check_consistency(records) if include_consistency else None
 
     used_relations = [
@@ -485,6 +760,7 @@ def reason_over_ontology(
         "matched_terms": [t for t in terms if str(t.get("id")) in matched_term_ids],
         "triggered_constraints": triggered_constraints,
         "rule_inferences": rule_inferences,
+        "axiom_inferences": axiom_inferences,
         "paths": path_result,
         "consistency": consistency,
         "provenance": {

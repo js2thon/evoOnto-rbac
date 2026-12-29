@@ -1,5 +1,6 @@
 import net from 'net';
 import pg from 'pg';
+import { buildOntologyFromSchema } from './constructionEngine.ts';
 
 const { Client } = pg;
 
@@ -79,6 +80,7 @@ export interface IntrospectedOntologyBundle {
   relations: Record<string, unknown>[];
   constraints: Record<string, unknown>[];
   evidence: Record<string, unknown>[];
+  disambiguation_candidates?: Record<string, unknown>[];
   summary_tables: {
     schema: string;
     table: string;
@@ -338,14 +340,6 @@ export async function introspectPostgresSchema(
 
     await client.query('ROLLBACK');
 
-    const nowIso = new Date().toISOString();
-    const terms: Record<string, unknown>[] = [];
-    const mappings: Record<string, unknown>[] = [];
-    const relations: Record<string, unknown>[] = [];
-    const constraints: Record<string, unknown>[] = [];
-    const evidence: Record<string, unknown>[] = [];
-    const summaryTables: IntrospectedOntologyBundle['summary_tables'] = [];
-
     const colsByTable = new Map<string, typeof colsRes.rows>();
     for (const row of colsRes.rows) {
       const list = colsByTable.get(row.table_name) || [];
@@ -353,113 +347,15 @@ export async function introspectPostgresSchema(
       colsByTable.set(row.table_name, list);
     }
 
-    const colTermId = (table: string, col: string) =>
-      `term_pg_${slug(schema)}_${slug(table)}_${slug(col)}`;
-    const objTermId = (table: string) => `obj_pg_${slug(schema)}_${slug(table)}`;
-
     const tableCommentMap = new Map(
       tablesRes.rows.map((r) => [r.table_name, r.table_comment || ''])
     );
 
-    for (const table of tableNames) {
+    const summaryTables: IntrospectedOntologyBundle['summary_tables'] = [];
+    const irTables = tableNames.map((table) => {
       const cols = colsByTable.get(table) || [];
       const tableComment = tableCommentMap.get(table) || '';
-      const evId = `ev_pg_${slug(schema)}_${slug(table)}`;
-      const piiCols: string[] = [];
-      const pkCols = cols.filter((c) => c.is_primary_key).map((c) => c.column_name);
-
-      evidence.push({
-        id: evId,
-        source: 'postgres_catalog',
-        query: `SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = '${schema}' AND table_name = '${table}'`,
-        result: `${cols.length} columns discovered${tableComment ? ` · ${tableComment}` : ''}`,
-        validation_method: 'information_schema_scan',
-        timestamp: nowIso,
-      });
-
-      const objTid = objTermId(table);
-      terms.push({
-        id: objTid,
-        name: tableComment || table,
-        type: 'entity',
-        object_kind: 'entity',
-        definition: tableComment || `PostgreSQL 业务实体 ${schema}.${table}`,
-        scope: schema,
-        aliases: [table, `${schema}.${table}`],
-        source_tables: [`${schema}.${table}`],
-        canonical_table: `${schema}.${table}`,
-        identity: {
-          primary_keys: pkCols,
-          business_keys: [],
-          surrogate_keys: pkCols.filter((c) => c.toLowerCase() === 'id'),
-        },
-        boundary: {
-          role: 'aggregate_root',
-          physical_tables: [`${schema}.${table}`],
-          system_source: 'postgresql',
-        },
-        evidence_refs: [evId],
-        lifecycle: { state: 'active' },
-      });
-
-      for (const col of cols) {
-        const tId = colTermId(table, col.column_name);
-        const mId = `map_pg_${slug(schema)}_${slug(table)}_${slug(col.column_name)}`;
-        const pii = isPiiColumn(col.column_name);
-        const metric = isMetricColumn(col.column_name, col.data_type);
-        if (pii) piiCols.push(col.column_name);
-
-        terms.push({
-          id: tId,
-          name: col.column_comment?.trim() || `${table}.${col.column_name}`,
-          type: metric ? 'metric' : col.is_primary_key ? 'entity_key' : 'attribute',
-          definition:
-            col.column_comment?.trim() ||
-            tableComment ||
-            `PostgreSQL 表 ${schema}.${table} 的字段 ${col.column_name}（${col.data_type}）。`,
-          scope: pii ? `${schema}_pii` : schema,
-          aliases: [col.column_name, `${table}.${col.column_name}`],
-          evidence_refs: [evId],
-          lifecycle: { state: 'active' },
-        });
-
-        mappings.push({
-          id: mId,
-          term_id: tId,
-          database_source: 'postgresql',
-          table: `${schema}.${table}`,
-          column: col.column_name,
-          aggregation_semantics: metric ? `SUM(${col.column_name})` : undefined,
-          grain: pkCols.length > 0 ? pkCols.join(', ') : undefined,
-          validation: { confidence: 'high', evidence: [evId] },
-          lifecycle: { state: 'active' },
-        });
-
-        relations.push({
-          id: `rel_pg_has_${slug(schema)}_${slug(table)}_${slug(col.column_name)}`,
-          source: objTid,
-          relation_type: 'has_property',
-          target: tId,
-          description: `${schema}.${table} 包含属性 ${col.column_name}`,
-          evidence_refs: [evId],
-          lifecycle: { state: 'active' },
-        });
-
-        if (pii) {
-          constraints.push({
-            id: `cst_pg_pii_${slug(schema)}_${slug(table)}_${slug(col.column_name)}`,
-            target: tId,
-            constraint_type: 'privacy',
-            trigger_keywords: [col.column_name, table],
-            severity: 'warn',
-            scope: 'output_masking',
-            description: `检测到潜在敏感字段 ${schema}.${table}.${col.column_name}，建议在数据权限策略中配置脱敏或限制可见性。`,
-            evidence_refs: [evId],
-            lifecycle: { state: 'active' },
-          });
-        }
-      }
-
+      const piiCols = cols.filter((c) => isPiiColumn(c.column_name)).map((c) => c.column_name);
       summaryTables.push({
         schema,
         table,
@@ -467,54 +363,51 @@ export async function introspectPostgresSchema(
         column_count: cols.length,
         pii_columns: piiCols,
       });
-    }
+      return {
+        schema,
+        name: table,
+        comment: tableComment,
+        system_source: 'postgresql',
+        columns: cols.map((c) => ({
+          name: c.column_name,
+          type: c.data_type,
+          comment: c.column_comment?.trim() || '',
+          is_pk: Boolean(c.is_primary_key),
+          nullable: c.is_nullable !== 'NO',
+        })),
+      };
+    });
 
-    const pkByTable = new Map<string, Set<string>>();
-    for (const tbl of tableNames) {
-      pkByTable.set(
-        tbl,
-        new Set((colsByTable.get(tbl) || []).filter((c) => c.is_primary_key).map((c) => c.column_name.toLowerCase()))
-      );
-    }
-    for (const fk of fkRes.rows) {
-      const srcId = objTermId(fk.source_table);
-      const dstId = objTermId(fk.target_table);
-      const srcPks = pkByTable.get(fk.source_table) || new Set<string>();
-      const cardinality = srcPks.size === 1 && srcPks.has(fk.source_column.toLowerCase()) ? '1:1' : 'N:1';
-      relations.push({
-        id: `rel_pg_${slug(fk.constraint_name)}_${slug(fk.source_column)}`,
-        source: srcId,
-        relation_type: 'belongs_to',
-        target: dstId,
-        domain: 'entity',
-        range: 'entity',
-        cardinality,
-        join_keys: [
-          {
-            source_table: `${schema}.${fk.source_table}`,
-            source_column: fk.source_column,
-            target_table: `${schema}.${fk.target_table}`,
-            target_column: fk.target_column,
-          },
-        ],
-        connection_condition: `${schema}.${fk.source_table}.${fk.source_column} = ${schema}.${fk.target_table}.${fk.target_column}`,
-        description: `由 PostgreSQL 外键约束 ${fk.constraint_name} 自动提升为业务对象关系（映射键: ${fk.source_table}.${fk.source_column} -> ${fk.target_table}.${fk.target_column}）。`,
-        source_kind: 'schema_fk',
-        evidence_refs: [`ev_pg_${slug(schema)}_${slug(fk.source_table)}`],
-        lifecycle: { state: 'active' },
-      });
-    }
+    const built = buildOntologyFromSchema(
+      {
+        schema,
+        tables: irTables,
+        foreign_keys: fkRes.rows.map((fk) => ({
+          source_table: fk.source_table,
+          source_column: fk.source_column,
+          target_table: fk.target_table,
+          target_column: fk.target_column,
+          constraint_name: fk.constraint_name,
+        })),
+      },
+      { sourceName: 'postgresql' }
+    );
+
+    // Keep unused helper references cleanly guarded
+    void slug;
+    void isMetricColumn;
 
     return {
       schema,
       tables_scanned: tableNames.length,
       columns_scanned: colsRes.rows.length,
       foreign_keys_found: fkRes.rows.length,
-      terms,
-      mappings,
-      relations,
-      constraints,
-      evidence,
+      terms: built.terms,
+      mappings: built.mappings,
+      relations: built.relations,
+      constraints: built.constraints,
+      evidence: built.evidence,
+      disambiguation_candidates: built.disambiguation_candidates as unknown as Record<string, unknown>[],
       summary_tables: summaryTables,
     };
   } catch (err) {

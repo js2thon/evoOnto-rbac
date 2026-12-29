@@ -9,6 +9,8 @@ import re
 import time
 from typing import Any
 
+from .construction_engine import build_ontology_from_schema
+
 _SAFE_SCHEMA_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _METRIC_TYPES = ("int", "numeric", "decimal", "real", "double", "float", "money")
 _METRIC_NAMES = (
@@ -205,120 +207,12 @@ def introspect_postgres_schema(params: dict[str, Any]) -> dict[str, Any]:
         for row in cols_rows:
             cols_by_table.setdefault(row[0], []).append(row)
 
-        def _term_id(tbl: str, col: str) -> str:
-            return f"term_pg_{_slug(schema)}_{_slug(tbl)}_{_slug(col)}"
-
-        def _obj_id(tbl: str) -> str:
-            return f"obj_pg_{_slug(schema)}_{_slug(tbl)}"
-
-        terms: list[dict[str, Any]] = []
-        mappings: list[dict[str, Any]] = []
-        relations: list[dict[str, Any]] = []
-        constraints: list[dict[str, Any]] = []
-        evidence: list[dict[str, Any]] = []
         summary_tables: list[dict[str, Any]] = []
-
+        ir_tables: list[dict[str, Any]] = []
         for tbl in table_names:
             cols = cols_by_table.get(tbl, [])
             tbl_comment = comment_map.get(tbl, "")
-            ev_id = f"ev_pg_{_slug(schema)}_{_slug(tbl)}"
-            pii_cols: list[str] = []
-            pk_cols = [c[1] for c in cols if c[4]]
-
-            evidence.append(
-                {
-                    "id": ev_id,
-                    "source": "postgres_catalog",
-                    "query": f"SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = '{schema}' AND table_name = '{tbl}'",
-                    "result": f"{len(cols)} columns discovered",
-                    "validation_method": "information_schema_scan",
-                    "timestamp": now_iso,
-                }
-            )
-            obj_tid = _obj_id(tbl)
-            terms.append(
-                {
-                    "id": obj_tid,
-                    "name": tbl_comment or tbl,
-                    "type": "entity",
-                    "object_kind": "entity",
-                    "definition": tbl_comment or f"PostgreSQL 业务实体 {schema}.{tbl}",
-                    "scope": schema,
-                    "aliases": [tbl, f"{schema}.{tbl}"],
-                    "source_tables": [f"{schema}.{tbl}"],
-                    "canonical_table": f"{schema}.{tbl}",
-                    "identity": {"primary_keys": pk_cols, "business_keys": [], "surrogate_keys": [c for c in pk_cols if c.lower() == "id"]},
-                    "boundary": {"role": "aggregate_root", "physical_tables": [f"{schema}.{tbl}"], "system_source": "postgresql"},
-                    "evidence_refs": [ev_id],
-                    "lifecycle": {"state": "active"},
-                }
-            )
-            for _, col_name, data_type, col_comment, is_pk in cols:
-                t_id = _term_id(tbl, col_name)
-                m_id = f"map_pg_{_slug(schema)}_{_slug(tbl)}_{_slug(col_name)}"
-                pii = any(h in col_name.lower() for h in _PII_NAMES)
-                metric = (
-                    col_name.lower() != "id"
-                    and not col_name.lower().endswith("_id")
-                    and any(h in str(data_type).lower() for h in _METRIC_TYPES)
-                    and any(h in col_name.lower() for h in _METRIC_NAMES)
-                )
-                if pii:
-                    pii_cols.append(col_name)
-
-                terms.append(
-                    {
-                        "id": t_id,
-                        "name": (col_comment or "").strip() or f"{tbl}.{col_name}",
-                        "type": "metric" if metric else ("entity_key" if is_pk else "attribute"),
-                        "definition": (col_comment or "").strip()
-                        or tbl_comment
-                        or f"PostgreSQL {schema}.{tbl}.{col_name} ({data_type})",
-                        "scope": f"{schema}_pii" if pii else schema,
-                        "aliases": [col_name, f"{tbl}.{col_name}"],
-                        "evidence_refs": [ev_id],
-                        "lifecycle": {"state": "active"},
-                    }
-                )
-                mappings.append(
-                    {
-                        "id": m_id,
-                        "term_id": t_id,
-                        "database_source": "postgresql",
-                        "table": f"{schema}.{tbl}",
-                        "column": col_name,
-                        **({"aggregation_semantics": f"SUM({col_name})"} if metric else {}),
-                        **({"grain": ", ".join(pk_cols)} if pk_cols else {}),
-                        "validation": {"confidence": "high", "evidence": [ev_id]},
-                        "lifecycle": {"state": "active"},
-                    }
-                )
-                relations.append(
-                    {
-                        "id": f"rel_pg_has_{_slug(schema)}_{_slug(tbl)}_{_slug(col_name)}",
-                        "source": obj_tid,
-                        "relation_type": "has_property",
-                        "target": t_id,
-                        "description": f"{schema}.{tbl} 包含属性 {col_name}",
-                        "evidence_refs": [ev_id],
-                        "lifecycle": {"state": "active"},
-                    }
-                )
-                if pii:
-                    constraints.append(
-                        {
-                            "id": f"cst_pg_pii_{_slug(schema)}_{_slug(tbl)}_{_slug(col_name)}",
-                            "target": t_id,
-                            "constraint_type": "privacy",
-                            "trigger_keywords": [col_name, tbl],
-                            "severity": "warn",
-                            "scope": "output_masking",
-                            "description": f"检测到潜在敏感字段 {schema}.{tbl}.{col_name}，建议在数据权限策略中配置脱敏或限制可见性。",
-                            "evidence_refs": [ev_id],
-                            "lifecycle": {"state": "active"},
-                        }
-                    )
-
+            pii_cols = [c[1] for c in cols if any(h in c[1].lower() for h in _PII_NAMES)]
             summary_tables.append(
                 {
                     "schema": schema,
@@ -328,51 +222,54 @@ def introspect_postgres_schema(params: dict[str, Any]) -> dict[str, Any]:
                     "pii_columns": pii_cols,
                 }
             )
-
-        pk_by_table = {
-            tbl: {c[1].lower() for c in cols_by_table.get(tbl, []) if c[4]}
-            for tbl in table_names
-        }
-        for con_name, src_tbl, src_col, dst_tbl, dst_col in fk_rows:
-            src_oid = _obj_id(src_tbl)
-            dst_oid = _obj_id(dst_tbl)
-            src_pks = pk_by_table.get(src_tbl, set())
-            cardinality = "1:1" if (len(src_pks) == 1 and src_col.lower() in src_pks) else "N:1"
-            relations.append(
+            ir_tables.append(
                 {
-                    "id": f"rel_pg_{_slug(con_name)}_{_slug(src_col)}",
-                    "source": src_oid,
-                    "relation_type": "belongs_to",
-                    "target": dst_oid,
-                    "domain": "entity",
-                    "range": "entity",
-                    "cardinality": cardinality,
-                    "join_keys": [
+                    "schema": schema,
+                    "name": tbl,
+                    "comment": tbl_comment,
+                    "system_source": "postgresql",
+                    "columns": [
                         {
-                            "source_table": f"{schema}.{src_tbl}",
-                            "source_column": src_col,
-                            "target_table": f"{schema}.{dst_tbl}",
-                            "target_column": dst_col,
+                            "name": c[1],
+                            "type": c[2],
+                            "comment": c[3] or "",
+                            "is_pk": bool(c[4]),
                         }
+                        for c in cols
                     ],
-                    "connection_condition": f"{schema}.{src_tbl}.{src_col} = {schema}.{dst_tbl}.{dst_col}",
-                    "description": f"由 PostgreSQL 外键约束 {con_name} 自动提升为业务对象关系（映射键: {src_tbl}.{src_col} -> {dst_tbl}.{dst_col}）。",
-                    "source_kind": "schema_fk",
-                    "evidence_refs": [f"ev_pg_{_slug(schema)}_{_slug(src_tbl)}"],
-                    "lifecycle": {"state": "active"},
                 }
             )
+
+        built = build_ontology_from_schema(
+            {
+                "schema": schema,
+                "tables": ir_tables,
+                "foreign_keys": [
+                    {
+                        "source_table": src_tbl,
+                        "source_column": src_col,
+                        "target_table": dst_tbl,
+                        "target_column": dst_col,
+                        "constraint_name": con_name,
+                    }
+                    for con_name, src_tbl, src_col, dst_tbl, dst_col in fk_rows
+                ],
+            },
+            source_name="postgresql",
+        )
+        _ = (now_iso, _slug, _METRIC_TYPES, _METRIC_NAMES)
 
         return {
             "schema": schema,
             "tables_scanned": len(table_names),
             "columns_scanned": len(cols_rows),
             "foreign_keys_found": len(fk_rows),
-            "terms": terms,
-            "mappings": mappings,
-            "relations": relations,
-            "constraints": constraints,
-            "evidence": evidence,
+            "terms": built["terms"],
+            "mappings": built["mappings"],
+            "relations": built["relations"],
+            "constraints": built["constraints"],
+            "evidence": built["evidence"],
+            "disambiguation_candidates": built.get("disambiguation_candidates", []),
             "summary_tables": summary_tables,
         }
     finally:

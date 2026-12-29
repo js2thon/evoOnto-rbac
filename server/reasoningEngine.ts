@@ -74,11 +74,26 @@ export interface RuleInference {
   explanation: string;
 }
 
+export interface AxiomInference {
+  axiom:
+    | 'inverse_of'
+    | 'symmetric'
+    | 'transitive'
+    | 'equivalent_class'
+    | 'property_chain';
+  source: string;
+  relation_type: string;
+  target: string;
+  derived_from: string[];
+  explanation: string;
+}
+
 export interface ReasoningResult {
   query: string;
   matched_terms: Record<string, unknown>[];
   triggered_constraints: TriggeredConstraint[];
   rule_inferences: RuleInference[];
+  axiom_inferences: AxiomInference[];
   paths: OntologyPathResult | null;
   consistency: ConsistencyReport | null;
   provenance: {
@@ -119,6 +134,35 @@ const HIERARCHICAL_TYPES = new Set([
   'parent_of',
   'part_of',
 ]);
+
+const SUBSUMPTION_TYPES = new Set(['subclass_of', 'is_a', 'inherits']);
+const EQUIVALENT_TYPES = new Set(['equivalent_class', 'same_as']);
+const SYMMETRIC_TYPES = new Set([
+  'disjoint_with',
+  'equivalent_class',
+  'same_as',
+  'symmetric_with',
+]);
+const TRANSITIVE_TYPES = new Set([
+  'subclass_of',
+  'is_a',
+  'inherits',
+  'part_of',
+  'located_in',
+  'ancestor_of',
+]);
+const BUILTIN_INVERSES: Record<string, string> = {
+  contains: 'belongs_to',
+  belongs_to: 'contains',
+  part_of: 'has_part',
+  has_part: 'part_of',
+  parent_of: 'child_of',
+  child_of: 'parent_of',
+  subclass_of: 'superclass_of',
+  superclass_of: 'subclass_of',
+  owns: 'owned_by',
+  owned_by: 'owns',
+};
 
 export function checkConsistency(records: OntologyRecordsMap): ConsistencyReport {
   const terms = records.terms || [];
@@ -272,6 +316,136 @@ export function checkConsistency(records: OntologyRecordsMap): ConsistencyReport
   };
   for (const node of Array.from(adj.keys()).sort()) {
     if ((color.get(node) || 0) === 0) dfs(node);
+  }
+
+  // OWL/RDFS axiom checks: disjoint_with conflicts, inverse_of hints, functional cardinality
+  const disjointPairs = new Set<string>();
+  const disjointAdj = new Map<string, Set<string>>();
+  const subAdj = new Map<string, Set<string>>();
+  const eqAdj = new Map<string, Set<string>>();
+  const relationTypesPresent = new Set<string>();
+  const relationIdsPresent = new Set<string>();
+  const functionalTargets = new Map<string, Set<string>>();
+
+  for (const r of relations) {
+    const rid = String(r.id || '').trim();
+    const src = String(r.source || r.from_term || '').trim();
+    const dst = String(r.target || r.to_term || '').trim();
+    const rtype = String(r.relation_type || 'related_to').trim().toLowerCase();
+    if (rid) relationIdsPresent.add(rid);
+    if (rtype) relationTypesPresent.add(rtype);
+    if (!termIds.has(src) || !termIds.has(dst)) continue;
+
+    if (rtype === 'disjoint_with' && src !== dst) {
+      const pairKey = [src, dst].sort().join('||');
+      disjointPairs.add(pairKey);
+      const ds = disjointAdj.get(src) || new Set<string>();
+      ds.add(dst);
+      disjointAdj.set(src, ds);
+      const dt = disjointAdj.get(dst) || new Set<string>();
+      dt.add(src);
+      disjointAdj.set(dst, dt);
+    }
+    if (SUBSUMPTION_TYPES.has(rtype) && src !== dst) {
+      const sl = subAdj.get(src) || new Set<string>();
+      sl.add(dst);
+      subAdj.set(src, sl);
+    }
+    if (EQUIVALENT_TYPES.has(rtype) && src !== dst) {
+      const ea = eqAdj.get(src) || new Set<string>();
+      ea.add(dst);
+      eqAdj.set(src, ea);
+      const eb = eqAdj.get(dst) || new Set<string>();
+      eb.add(src);
+      eqAdj.set(dst, eb);
+    }
+    const card = String(r.cardinality || '').trim().toLowerCase();
+    if (
+      r.is_functional === true ||
+      card === '1:1' ||
+      card === 'n:1' ||
+      card === 'many_to_one'
+    ) {
+      const fKey = `${src}||${rtype}`;
+      const set = functionalTargets.get(fKey) || new Set<string>();
+      set.add(dst);
+      functionalTargets.set(fKey, set);
+    }
+  }
+
+  for (const r of relations) {
+    const inv = String(r.inverse_of || '').trim();
+    if (
+      inv &&
+      !relationTypesPresent.has(inv.toLowerCase()) &&
+      !relationIdsPresent.has(inv)
+    ) {
+      const rid = String(r.id || '').trim();
+      issues.push({
+        code: 'INVERSE_RELATION_HINT',
+        severity: 'info',
+        target: rid,
+        message: `关系 ${rid} 声明了 inverse_of=${inv}，但当前视图中尚无显式反向关系（将在推理时自动补全）`,
+      });
+    }
+  }
+
+  for (const [fKey, targets] of functionalTargets.entries()) {
+    if (targets.size > 1) {
+      const [src, rtype] = fKey.split('||');
+      issues.push({
+        code: 'FUNCTIONAL_CARDINALITY_VIOLATION',
+        severity: 'warning',
+        target: src,
+        message: `函数型关系 ${src} --[${rtype}]--> 指向多个目标: ${Array.from(targets).sort().join(', ')}`,
+      });
+    }
+  }
+
+  if (disjointPairs.size > 0) {
+    const reportedDisjoint = new Set<string>();
+    const getAncestorsAndEquivs = (start: string): Set<string> => {
+      const visited = new Set<string>([start]);
+      const queue = [start];
+      while (queue.length > 0 && visited.size < 64) {
+        const cur = queue.shift()!;
+        for (const nxt of subAdj.get(cur) || []) {
+          if (!visited.has(nxt)) {
+            visited.add(nxt);
+            queue.push(nxt);
+          }
+        }
+        for (const nxt of eqAdj.get(cur) || []) {
+          if (!visited.has(nxt)) {
+            visited.add(nxt);
+            queue.push(nxt);
+          }
+        }
+      }
+      return visited;
+    };
+
+    for (const tid of Array.from(termIds).sort()) {
+      const closure = Array.from(getAncestorsAndEquivs(tid)).sort();
+      for (let i = 0; i < closure.length; i++) {
+        const a = closure[i];
+        const disjointWithA = disjointAdj.get(a);
+        if (!disjointWithA) continue;
+        for (let j = i + 1; j < closure.length; j++) {
+          const b = closure[j];
+          if (!disjointWithA.has(b)) continue;
+          const sig = `${tid}||${[a, b].sort().join('||')}`;
+          if (reportedDisjoint.has(sig)) continue;
+          reportedDisjoint.add(sig);
+          issues.push({
+            code: 'DISJOINT_CONFLICT',
+            severity: 'error',
+            target: tid,
+            message: `检测到互斥公理冲突：${tid} 同时属于互斥概念 ${a} 与 ${b}`,
+          });
+        }
+      }
+    }
   }
 
   const constraintGroups = new Map<string, Record<string, unknown>[]>();
@@ -595,6 +769,208 @@ export function evaluateIfThenRules(
   return derived;
 }
 
+export function inferAxioms(
+  records: OntologyRecordsMap,
+  maxDepth = 4,
+  maxInferences = 100
+): AxiomInference[] {
+  const terms = records.terms || [];
+  const relations = records.relations || [];
+  const constraints = records.constraints || [];
+  const termIds = new Set<string>(
+    terms.map((t) => String(t.id || '').trim()).filter(Boolean)
+  );
+
+  const explicitTriples = new Set<string>();
+  const inferredKeys = new Set<string>();
+  const out: AxiomInference[] = [];
+
+  type RelEdge = { id: string; src: string; rtype: string; dst: string; raw: Record<string, unknown> };
+  const validEdges: RelEdge[] = [];
+  for (const r of relations) {
+    const src = String(r.source || r.from_term || '').trim();
+    const dst = String(r.target || r.to_term || '').trim();
+    const rtype = String(r.relation_type || 'related_to').trim().toLowerCase();
+    const id = String(r.id || `${src}_${rtype}_${dst}`).trim();
+    if (!termIds.has(src) || !termIds.has(dst)) continue;
+    explicitTriples.add(`${src}||${rtype}||${dst}`);
+    validEdges.push({ id, src, rtype, dst, raw: r });
+  }
+
+  const pushInference = (item: AxiomInference) => {
+    if (out.length >= maxInferences) return;
+    if (item.source === item.target && item.axiom !== 'symmetric') return;
+    const key = `${item.source}||${item.relation_type}||${item.target}`;
+    if (explicitTriples.has(key) || inferredKeys.has(key)) return;
+    inferredKeys.add(key);
+    out.push(item);
+  };
+
+  // 1) Inverse & Symmetric axioms
+  for (const e of validEdges) {
+    const declaredInverse = String(e.raw.inverse_of || '').trim().toLowerCase();
+    const invPred = declaredInverse || BUILTIN_INVERSES[e.rtype] || '';
+    if (invPred && e.src !== e.dst) {
+      pushInference({
+        axiom: 'inverse_of',
+        source: e.dst,
+        relation_type: invPred,
+        target: e.src,
+        derived_from: [e.id],
+        explanation: `由逆关系公理 ${e.rtype} ↔ ${invPred} 推导`,
+      });
+    }
+    if (
+      (e.raw.is_symmetric === true || SYMMETRIC_TYPES.has(e.rtype)) &&
+      e.src !== e.dst
+    ) {
+      pushInference({
+        axiom: 'symmetric',
+        source: e.dst,
+        relation_type: e.rtype,
+        target: e.src,
+        derived_from: [e.id],
+        explanation: `由对称关系公理 ${e.rtype} 推导`,
+      });
+    }
+  }
+
+  // 2) Equivalent-class transfer
+  const eqAdj = new Map<string, { peer: string; id: string }[]>();
+  for (const e of validEdges) {
+    if (!EQUIVALENT_TYPES.has(e.rtype) || e.src === e.dst) continue;
+    const la = eqAdj.get(e.src) || [];
+    la.push({ peer: e.dst, id: e.id });
+    eqAdj.set(e.src, la);
+    const lb = eqAdj.get(e.dst) || [];
+    lb.push({ peer: e.src, id: e.id });
+    eqAdj.set(e.dst, lb);
+  }
+  if (eqAdj.size > 0) {
+    for (const e of validEdges) {
+      if (EQUIVALENT_TYPES.has(e.rtype)) continue;
+      for (const eq of eqAdj.get(e.src) || []) {
+        if (eq.peer !== e.dst) {
+          pushInference({
+            axiom: 'equivalent_class',
+            source: eq.peer,
+            relation_type: e.rtype,
+            target: e.dst,
+            derived_from: [eq.id, e.id],
+            explanation: `由等价类 ${eq.peer} ≡ ${e.src} 迁移关系 ${e.rtype}`,
+          });
+        }
+      }
+      for (const eq of eqAdj.get(e.dst) || []) {
+        if (e.src !== eq.peer) {
+          pushInference({
+            axiom: 'equivalent_class',
+            source: e.src,
+            relation_type: e.rtype,
+            target: eq.peer,
+            derived_from: [e.id, eq.id],
+            explanation: `由等价类 ${e.dst} ≡ ${eq.peer} 迁移关系 ${e.rtype}`,
+          });
+        }
+      }
+    }
+  }
+
+  // 3) Bounded transitive closure
+  const depthLimit = Math.max(2, Math.min(Math.floor(maxDepth || 4), 6));
+  const transByPred = new Map<string, Map<string, { dst: string; id: string }[]>>();
+  for (const e of validEdges) {
+    if (e.raw.is_transitive !== true && !TRANSITIVE_TYPES.has(e.rtype)) continue;
+    const predMap = transByPred.get(e.rtype) || new Map();
+    const list = predMap.get(e.src) || [];
+    list.push({ dst: e.dst, id: e.id });
+    predMap.set(e.src, list);
+    transByPred.set(e.rtype, predMap);
+  }
+  for (const [pred, adjMap] of transByPred.entries()) {
+    for (const start of Array.from(adjMap.keys()).sort()) {
+      const visited = new Set<string>([start]);
+      const queue: { cur: string; depth: number; via: string[] }[] = [
+        { cur: start, depth: 0, via: [] },
+      ];
+      while (queue.length > 0 && out.length < maxInferences) {
+        const node = queue.shift()!;
+        if (node.depth >= depthLimit) continue;
+        for (const nxt of adjMap.get(node.cur) || []) {
+          if (visited.has(nxt.dst)) continue;
+          visited.add(nxt.dst);
+          const via = [...node.via, nxt.id];
+          if (node.depth >= 1) {
+            pushInference({
+              axiom: 'transitive',
+              source: start,
+              relation_type: pred,
+              target: nxt.dst,
+              derived_from: via,
+              explanation: `由传递公理 ${pred}（${via.length} 跳）推导`,
+            });
+          }
+          queue.push({ cur: nxt.dst, depth: node.depth + 1, via });
+        }
+      }
+    }
+  }
+
+  // 4) Two-hop property chains (from constraints.property_chain or relation.property_chain)
+  const chains: { first: string; second: string; implies: string; ruleId: string }[] = [];
+  for (const c of constraints) {
+    const pc = c.property_chain as
+      | { first?: string; second?: string; implies?: string }
+      | undefined;
+    if (pc && pc.first && pc.second && pc.implies) {
+      chains.push({
+        first: String(pc.first).trim().toLowerCase(),
+        second: String(pc.second).trim().toLowerCase(),
+        implies: String(pc.implies).trim().toLowerCase(),
+        ruleId: String(c.id || 'property_chain'),
+      });
+    }
+  }
+  for (const e of validEdges) {
+    const rawChain = e.raw.property_chain;
+    if (Array.isArray(rawChain) && rawChain.length === 2) {
+      chains.push({
+        first: String(rawChain[0]).trim().toLowerCase(),
+        second: String(rawChain[1]).trim().toLowerCase(),
+        implies: e.rtype,
+        ruleId: e.id,
+      });
+    }
+  }
+  if (chains.length > 0) {
+    const edgesByPred = new Map<string, RelEdge[]>();
+    for (const e of validEdges) {
+      const list = edgesByPred.get(e.rtype) || [];
+      list.push(e);
+      edgesByPred.set(e.rtype, list);
+    }
+    for (const ch of chains) {
+      const firstEdges = edgesByPred.get(ch.first) || [];
+      const secondEdges = edgesByPred.get(ch.second) || [];
+      for (const e1 of firstEdges) {
+        for (const e2 of secondEdges) {
+          if (e1.dst !== e2.src || e1.src === e2.dst) continue;
+          pushInference({
+            axiom: 'property_chain',
+            source: e1.src,
+            relation_type: ch.implies,
+            target: e2.dst,
+            derived_from: [ch.ruleId, e1.id, e2.id],
+            explanation: `由属性链 ${ch.first} ∘ ${ch.second} ⇒ ${ch.implies} 推导`,
+          });
+        }
+      }
+    }
+  }
+
+  return out;
+}
+
 export function reasonOverOntology(
   records: OntologyRecordsMap,
   options: {
@@ -649,6 +1025,7 @@ export function reasonOverOntology(
     records,
     options.facts !== undefined ? options.facts : Array.from(qTokens)
   );
+  const axiomInferences = inferAxioms(records, options.maxHops ?? 4);
   const consistency = options.includeConsistency !== false ? checkConsistency(records) : null;
 
   const usedRelations = Array.from(
@@ -664,6 +1041,7 @@ export function reasonOverOntology(
     matched_terms: terms.filter((t) => matchedIds.has(String(t.id || ''))),
     triggered_constraints: triggered,
     rule_inferences: inferences,
+    axiom_inferences: axiomInferences,
     paths,
     consistency,
     provenance: {

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -35,6 +36,10 @@ from .ontology_guard import (
 )
 from .ontology_impact import analyze_ontology_impact
 from .ontology_importer import parse_external_ontology
+from .abox_projector import (
+    PolicyBoundAboxCache,
+    compile_object_projection,
+)
 from .abox_projector import (
     PolicyBoundAboxCache,
     compile_object_projection,
@@ -112,6 +117,7 @@ class GuardedEvoOntology:
         self.proposals_dir = self.workspace / "evolution_proposals"
         self.trajectories_dir = self.workspace / "sanitized_trajectories"
         self._lock = threading.Lock()
+        self.abox_cache = PolicyBoundAboxCache()
         self.abox_cache = PolicyBoundAboxCache()
 
     def active_version(self) -> str:
@@ -716,6 +722,7 @@ class GuardedEvoOntology:
                 encoding="utf-8",
             )
             self.abox_cache.invalidate_ontology_version()
+            self.abox_cache.invalidate_ontology_version()
             return {
                 "previous_version": prev_ver,
                 "active_version": safe_ver,
@@ -974,6 +981,7 @@ class GuardedEvoOntology:
             proposal["rejected_by"] = admin_uid
             proposal["rejected_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             pfile.write_text(json.dumps(proposal, ensure_ascii=False, indent=2), encoding="utf-8")
+            self.abox_cache.invalidate_ontology_version()
             return proposal
 
     def diff_versions(self, base_version: str, target_version: str) -> dict[str, Any]:
@@ -1026,6 +1034,12 @@ class GuardedEvoOntology:
                     json.dumps(records[fname[:-5]], ensure_ascii=False, indent=2),
                     encoding="utf-8",
                 )
+            disambig = bundle.get("disambiguation_candidates")
+            if isinstance(disambig, list):
+                (next_dir / "disambiguation.json").write_text(
+                    json.dumps(disambig, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
             (self.workspace / "active.json").write_text(
                 json.dumps({"active_version": next_ver}, ensure_ascii=False, indent=2),
                 encoding="utf-8",
@@ -1036,6 +1050,7 @@ class GuardedEvoOntology:
                 "published_version": next_ver,
                 "published_by": admin_uid,
                 "merged_counts": merged_counts,
+                "disambiguation_candidates_saved": len(disambig) if isinstance(disambig, list) else 0,
             }
 
     def analyze_impact(
@@ -1176,18 +1191,80 @@ class GuardedEvoOntology:
             })
         return {"version": ver, "metrics": metrics, "hidden_items_for_caller": hidden}
 
+    def load_disambiguation_candidates(self, version: str | None = None) -> list[dict[str, Any]]:
+        ver = self._safe_version(version)
+        if ver == "uninitialized":
+            return []
+        fpath = (self.workspace / "versions" / ver / "disambiguation.json").resolve()
+        if not str(fpath).startswith(str(self.workspace) + "/") or not fpath.is_file():
+            return []
+        try:
+            loaded = json.loads(fpath.read_text(encoding="utf-8"))
+            return loaded if isinstance(loaded, list) else []
+        except Exception:
+            return []
+
     def project_objects(
         self,
         request_payload: dict[str, Any],
         policy: UserDataPolicy,
         *,
+        user_id: str = "",
+        role: str = "",
         policy_version: str = "p0",
         version: str | None = None,
         hide_denied_columns: bool = True,
         disable_sensitive_samples: bool = True,
     ) -> dict[str, Any]:
-        """Compile a mapping-driven object-level ABox projection against RBAC-filtered TBox + raw mandatory constraints."""
+        """Compile a mapping-driven object-level ABox projection against RBAC-filtered TBox + raw mandatory constraints, backed by policy-version-bound cache."""
         ver, raw = self.load_records(version)
+        eff_role = str(role or ("admin" if policy.is_admin_bypass else "user")).strip()
+        if user_id:
+            eff_user = str(user_id).strip()
+        else:
+            fp_src = json.dumps(
+                {
+                    "allowed": sorted(policy.allowed_tables),
+                    "denied": sorted(policy.denied_tables),
+                    "cols": sorted(policy.column_access.items()),
+                    "admin": policy.is_admin_bypass,
+                    "pv": policy.policy_version,
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+            eff_user = "pol_" + hashlib.sha256(fp_src.encode("utf-8")).hexdigest()[:16]
+        cache_key, cache_scope = self.abox_cache.build_key(
+            user_id=eff_user,
+            role=eff_role,
+            policy_version=policy_version,
+            ontology_version=ver,
+            request_payload={
+                "objectId": request_payload.get("objectId") or request_payload.get("object_id"),
+                "properties": request_payload.get("properties") or [],
+                "filters": request_payload.get("filters") or [],
+                "traverse": request_payload.get("traverse") or [],
+                "aggregates": request_payload.get("aggregates") or [],
+                "groupBy": request_payload.get("groupBy") or request_payload.get("group_by") or [],
+                "orderBy": request_payload.get("orderBy") or request_payload.get("order_by") or [],
+                "limit": request_payload.get("limit", 50),
+                "dialect": request_payload.get("dialect") or "pyformat",
+            },
+        )
+        cached = self.abox_cache.get(cache_key)
+        if cached is not None:
+            return {
+                **cached,
+                "cache": {
+                    "hit": True,
+                    "key": cache_key,
+                    "scope": cache_scope,
+                    "policy_version": policy_version,
+                    "ontology_version": ver,
+                    "stats": self.abox_cache.stats(),
+                },
+            }
+
         if policy.is_admin_bypass:
             view = raw
             hidden = 0
@@ -1203,26 +1280,24 @@ class GuardedEvoOntology:
             request_payload,
             raw_constraints=raw.get("constraints") or [],
         )
-        cache_key, cache_scope = self.abox_cache.build_key(
-            user_id=policy.delegation_uid,
-            role=policy.role,
-            policy_version=policy_version,
-            ontology_version=ver,
-            request_payload={
-                "objectId": request_payload.get("objectId") or request_payload.get("object_id"),
-                "properties": request_payload.get("properties") or [],
-                "filters": request_payload.get("filters") or [],
-                "traverse": request_payload.get("traverse") or [],
-                "orderBy": request_payload.get("orderBy") or request_payload.get("order_by") or [],
-                "limit": compiled["limit"],
-            },
-        )
-        return {
+        ttl_ms = int((compiled.get("budget") or {}).get("ttl_ms") or 30000)
+        payload = {
             "version": ver,
             "policy_version": policy_version,
             "hidden_items_for_caller": hidden,
             "projection": compiled,
+        }
+        self.abox_cache.set(
+            cache_key,
+            payload,
+            policy_version=policy_version,
+            ontology_version=ver,
+            ttl_ms=ttl_ms,
+        )
+        return {
+            **payload,
             "cache": {
+                "hit": False,
                 "key": cache_key,
                 "scope": cache_scope,
                 "policy_version": policy_version,

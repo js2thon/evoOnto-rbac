@@ -513,7 +513,13 @@ export function getLocalManifest(
     available_versions: snap.available_versions,
     counts: snap.counts,
     hidden_items_for_caller: snap.hidden_items_for_caller,
-    tools: ['browse_semantics', 'resolve_semantics', 'execute_sql', 'get_my_permissions'],
+    tools: [
+      'browse_semantics',
+      'resolve_semantics',
+      'project_objects',
+      'execute_sql',
+      'get_my_permissions',
+    ],
     source: 'local_workspace',
   };
 }
@@ -920,6 +926,7 @@ export function commitLocalBundle(
     relations: Record<string, unknown>[];
     constraints: Record<string, unknown>[];
     evidence: Record<string, unknown>[];
+    disambiguation_candidates?: unknown[];
   },
   adminUid: string,
   opts?: { skipValidation?: boolean }
@@ -928,6 +935,7 @@ export function commitLocalBundle(
   published_version: string;
   published_by: string;
   merged_counts: Record<EvoFamily, number>;
+  disambiguation_candidates_saved?: number;
 } {
   const wsDir = resolveWorkspaceDir();
   const { version: curVer, records } = loadRawRecords(wsDir);
@@ -984,6 +992,15 @@ export function commitLocalBundle(
       'utf-8'
     );
   }
+  let disambigSaved = 0;
+  if (Array.isArray(bundle.disambiguation_candidates)) {
+    fs.writeFileSync(
+      path.join(nextDir, 'disambiguation.json'),
+      JSON.stringify(bundle.disambiguation_candidates, null, 2),
+      'utf-8'
+    );
+    disambigSaved = bundle.disambiguation_candidates.length;
+  }
   fs.writeFileSync(
     path.join(wsDir, 'active.json'),
     JSON.stringify({ active_version: nextVer }, null, 2),
@@ -995,6 +1012,26 @@ export function commitLocalBundle(
     published_version: nextVer,
     published_by: adminUid,
     merged_counts: mergedCounts,
+    disambiguation_candidates_saved: disambigSaved,
+  };
+}
+
+export function loadLocalDisambiguationCandidates(version?: string): {
+  version: string;
+  candidates: Record<string, unknown>[];
+} {
+  const wsDir = resolveWorkspaceDir();
+  const ver = safeVersion(version || getActiveVersion(wsDir));
+  if (ver === 'uninitialized') {
+    return { version: ver, candidates: [] };
+  }
+  const vDir = path.resolve(wsDir, 'versions', ver);
+  if (!vDir.startsWith(path.resolve(wsDir) + path.sep)) {
+    throw new Error('本体版本路径越界');
+  }
+  return {
+    version: ver,
+    candidates: readJsonArray(path.join(vDir, 'disambiguation.json')),
   };
 }
 
@@ -1277,6 +1314,7 @@ export function buildLocalFromSchema(
         relations: bundle.relations,
         constraints: bundle.constraints,
         evidence: bundle.evidence,
+        disambiguation_candidates: bundle.disambiguation_candidates,
       },
       user.delegationUid
     );
