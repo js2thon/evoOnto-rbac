@@ -7,6 +7,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from gateway.abox_projector import (  # noqa: E402
+    PolicyBoundAboxCache,
+    clamp_query_budget,
+    compile_object_projection,
+)
 from gateway.construction_engine import build_ontology_from_schema  # noqa: E402
 from gateway.evo_adapter import GuardedEvoOntology  # noqa: E402
 from gateway.evolution_rules import (  # noqa: E402
@@ -624,8 +629,145 @@ class TestOntologyEngines(unittest.TestCase):
                 any(r["target"] == "obj_public_customer" for r in f_ord["relations"])
             )
 
+    def test_obda_three_steps(self):
+        built = build_ontology_from_schema(
+            {
+                "schema": "public",
+                "tables": [
+                    {
+                        "name": "customer",
+                        "comment": "客户",
+                        "columns": [
+                            {"name": "customer_id", "type": "bigint", "is_pk": True, "sample_values": ["C1", "C2"]},
+                            {"name": "phone", "type": "varchar", "sample_values": ["13800138000", "13900139000"]},
+                            {"name": "segment", "type": "varchar", "sample_values": ["VIP", "VIP", "SMB"]},
+                        ],
+                    },
+                    {
+                        "name": "orders",
+                        "comment": "订单",
+                        "columns": [
+                            {"name": "order_id", "type": "bigint", "is_pk": True},
+                            {"name": "customer_id", "type": "bigint", "sample_values": ["C1", "C2"]},
+                            {"name": "amount", "type": "numeric"},
+                            {"name": "status", "type": "varchar", "sample_values": ["paid", "pending"]},
+                            {"name": "is_deleted", "type": "int"},
+                        ],
+                    },
+                    {
+                        "name": "tag",
+                        "comment": "标签",
+                        "columns": [
+                            {"name": "tag_id", "type": "bigint", "is_pk": True},
+                            {"name": "tag_name", "type": "varchar"},
+                        ],
+                    },
+                    {
+                        "name": "rel_order_tag",
+                        "comment": "订单标签关联",
+                        "columns": [
+                            {"name": "order_id", "type": "bigint", "is_pk": True},
+                            {"name": "tag_id", "type": "bigint", "is_pk": True},
+                        ],
+                    },
+                ],
+                "foreign_keys": [
+                    {"source_table": "orders", "source_column": "customer_id", "target_table": "customer", "target_column": "customer_id"},
+                    {"source_table": "rel_order_tag", "source_column": "order_id", "target_table": "orders", "target_column": "order_id"},
+                    {"source_table": "rel_order_tag", "source_column": "tag_id", "target_table": "tag", "target_column": "tag_id"},
+                ],
+            },
+            source_name="obda_py",
+        )
+
+        # Step 2: no raw sample_values by default; profile_summary replaces them
+        for m in built["mappings"]:
+            self.assertNotIn("sample_values", m)
+        phone_map = next(m for m in built["mappings"] if m["column"] == "phone")
+        self.assertTrue(phone_map["profile_summary"]["has_pii_pattern"])
+        self.assertNotIn("value_fingerprints", phone_map["profile_summary"])
+        self.assertNotIn("13800138000", str(phone_map))
+
+        seg_map = next(m for m in built["mappings"] if m["column"] == "segment")
+        self.assertEqual(seg_map["profile_summary"]["sample_count"], 3)
+        self.assertEqual(seg_map["profile_summary"]["distinct_count"], 2)
+        self.assertTrue(seg_map["profile_summary"]["value_fingerprints"])
+        self.assertNotIn("VIP", str(seg_map["profile_summary"]))
+
+        # Step 1: compile object projection with N:M bridge, parameterized IN, and raw mandatory sql_filter
+        nm_rel = next(r for r in built["relations"] if r["relation_type"] == "associated_with" and r.get("cardinality") == "N:M")
+        order_obj = next(t for t in built["terms"] if t.get("type") == "entity" and t.get("canonical_table") == "public.orders")
+        customer_obj = next(t for t in built["terms"] if t.get("type") == "entity" and t.get("canonical_table") == "public.customer")
+        filtered_records = {
+            "terms": built["terms"],
+            "mappings": [m for m in built["mappings"] if m["column"] != "is_deleted"],
+            "relations": built["relations"],
+            "constraints": [],
+        }
+        raw_constraints = [{"id": "c_active_only", "table": "public.orders", "sql_filter": "is_deleted = 0"}]
+        compiled = compile_object_projection(
+            filtered_records,
+            {
+                "objectId": order_obj["id"],
+                "properties": ["order_id", "amount", "status"],
+                "filters": [
+                    {"property": "status", "operator": "IN", "value": ["paid", "pending"]},
+                    {"property": "amount", "operator": ">=", "value": 100},
+                ],
+                "traverse": [
+                    {"targetObjectId": customer_obj["id"], "properties": ["customer_id", "segment"], "joinType": "INNER"},
+                    {"relationId": nm_rel["id"], "properties": ["tag_name"], "joinType": "LEFT"},
+                ],
+                "orderBy": [{"property": "amount", "direction": "DESC"}],
+                "limit": 999,
+            },
+            raw_constraints=raw_constraints,
+        )
+        self.assertEqual(compiled["limit"], 100)
+        self.assertEqual(compiled["estimated_joins"], 3)
+        self.assertIn('"public"."rel_order_tag"', compiled["sql"])
+        self.assertIn("is_deleted = 0", compiled["sql"])
+        self.assertNotIn("paid", compiled["sql"])
+        self.assertEqual(compiled["params"], ["paid", "pending", 100])
+
+        with self.assertRaises(ValueError):
+            compile_object_projection(
+                filtered_records,
+                {
+                    "objectId": order_obj["id"],
+                    "properties": ["order_id"],
+                    "traverse": [
+                        {"targetObjectId": customer_obj["id"], "properties": ["customer_id"]},
+                        {"relationId": nm_rel["id"], "properties": ["tag_name"]},
+                    ],
+                    "budget": {"max_joins": 2},
+                },
+                raw_constraints=raw_constraints,
+            )
+
+        # Step 3: Policy-version-bound cache + budget clamping
+        clamped = clamp_query_budget({"max_rows": 999, "max_joins": 99, "max_execution_ms": 99999, "ttl_ms": 50})
+        self.assertEqual(clamped["max_rows"], 200)
+        self.assertEqual(clamped["max_joins"], 6)
+        self.assertEqual(clamped["max_execution_ms"], 8000)
+        self.assertEqual(clamped["ttl_ms"], 1000)
+
+        cache = PolicyBoundAboxCache(max_entries=16, default_ttl_ms=2000)
+        k1, _ = cache.build_key("u1", "analyst", "p1", "v1", {"objectId": "obj_public_order", "limit": 10})
+        k2, _ = cache.build_key("u1", "analyst", "p2", "v1", {"objectId": "obj_public_order", "limit": 10})
+        k3, _ = cache.build_key("u1", "analyst", "p1", "v2", {"objectId": "obj_public_order", "limit": 10})
+        k4, _ = cache.build_key("u2", "analyst", "p1", "v1", {"objectId": "obj_public_order", "limit": 10})
+        self.assertEqual(len({k1, k2, k3, k4}), 4)
+        cache.set(k1, "ok", policy_version="p1", ontology_version="v1", ttl_ms=2000, now_ms=1000)
+        self.assertEqual(cache.get(k1, now_ms=1500), "ok")
+        self.assertIsNone(cache.get(k2, now_ms=1500))
+        self.assertIsNone(cache.get(k3, now_ms=1500))
+        self.assertIsNone(cache.get(k4, now_ms=1500))
+        self.assertIsNone(cache.get(k1, now_ms=3500))
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 

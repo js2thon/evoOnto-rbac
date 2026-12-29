@@ -641,6 +641,45 @@ async def put_synonyms_endpoint(request: Request) -> dict[str, Any]:
     return ontology.update_synonyms(groups)
 
 
+@app.post("/api/evo/abox/project")
+async def project_abox_endpoint(request: Request) -> dict[str, Any]:
+    caller = await _authenticate(request)
+    policy = policy_store.resolve_policy(caller)
+    opts = policy_store.get_options()
+    body = await request.json() if (await request.body()) else {}
+    if not isinstance(body, dict) or not (body.get("objectId") or body.get("object_id")):
+        raise HTTPException(status_code=400, detail="请提供目标业务对象 objectId")
+    policy_version = str(
+        body.get("policyVersion")
+        or body.get("policy_version")
+        or request.headers.get("x-policy-version")
+        or "p0"
+    ).strip()
+    try:
+        res = ontology.project_objects(
+            body,
+            policy,
+            policy_version=policy_version,
+            version=str(body.get("version") or "").strip() or None,
+            hide_denied_columns=opts["hide_denied_columns"],
+            disable_sensitive_samples=opts["disable_sensitive_samples"],
+        )
+        return {"mode": "compile", "dry_run": True, **res}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/evo/abox/cache/stats")
+async def abox_cache_stats_endpoint(request: Request) -> dict[str, Any]:
+    caller = await _authenticate(request)
+    _require_admin(caller)
+    return {"stats": ontology.abox_cache.stats()}
+
+
 @app.post("/api/evo/import")
 async def import_ontology_endpoint(request: Request) -> dict[str, Any]:
     caller = await _authenticate(request)

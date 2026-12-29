@@ -16,6 +16,7 @@ business requirement documents) into a versionable EvoOntology bundle featuring:
 
 from __future__ import annotations
 
+import hashlib
 import re
 import time
 from typing import Any
@@ -583,6 +584,27 @@ def _infer_logical_fks(
     return inferred
 
 
+def _build_profile_summary(values: list[Any], is_pii: bool) -> dict[str, Any]:
+    total = len(values)
+    non_null = [str(v) for v in values if v is not None and str(v).strip() != ""]
+    distinct = {v.lower() for v in non_null}
+    lengths = [len(v) for v in non_null]
+    summary: dict[str, Any] = {
+        "sample_count": total,
+        "distinct_count": len(distinct),
+        "null_rate": round((total - len(non_null)) / total, 2) if total > 0 else 0.0,
+        "min_length": min(lengths) if lengths else 0,
+        "max_length": max(lengths) if lengths else 0,
+        "has_pii_pattern": is_pii,
+    }
+    if not is_pii and distinct:
+        summary["value_fingerprints"] = [
+            hashlib.sha256(v.encode("utf-8")).hexdigest()[:10]
+            for v in sorted(distinct)[:8]
+        ]
+    return summary
+
+
 def build_ontology_from_schema(
     schema_bundle: dict[str, Any],
     *,
@@ -591,6 +613,7 @@ def build_ontology_from_schema(
     min_confidence: float = 0.5,
     enable_object_clustering: bool = True,
     infer_logical_fks: bool = True,
+    persist_raw_samples: bool = False,
     document_text: str = "",
     join_hints: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -891,8 +914,10 @@ def build_ontology_from_schema(
                         mapping["aggregation_semantics"] = f"SUM({cname})"
                     if m["pk_cols"]:
                         mapping["grain"] = ", ".join(m["pk_cols"])
-                    if sample_vals and not pii:
-                        mapping["sample_values"] = [str(v) for v in sample_vals[:5]]
+                    if sample_vals:
+                        mapping["profile_summary"] = _build_profile_summary(sample_vals, pii)
+                        if not pii and persist_raw_samples:
+                            mapping["sample_values"] = [str(v) for v in sample_vals[:5]]
                     mappings.append(mapping)
 
                     rel_id = f"rel_has_{_slug(obj_id)}_{_slug(m['name'])}_{_slug(cname)}"

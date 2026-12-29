@@ -123,6 +123,15 @@ import {
   type OntologyAssistantMessage,
 } from './server/ontologyAssistant.ts';
 import { validateEvolutionCandidate } from './server/evolutionRules.ts';
+import {
+  buildPolicyBoundCacheKey,
+  clampQueryBudget,
+  sharedAboxCache,
+} from './server/aboxCache.ts';
+import {
+  compileObjectProjection,
+  type AboxProjectRequest,
+} from './server/aboxProjector.ts';
 
 dotenv.config();
 
@@ -1470,6 +1479,7 @@ async function startServer(): Promise<void> {
       after: { rolledBackTo: targetVersion },
     });
     saveState(state);
+    sharedAboxCache.clear();
     res.json({ ok: true, activeVersion: newVersion, rolledBackTo: targetVersion });
   });
 
@@ -1770,6 +1780,7 @@ async function startServer(): Promise<void> {
       after: next,
     });
     saveState(state);
+    sharedAboxCache.clear();
     res.json({ options: next, policyVersion });
   });
 
@@ -2437,11 +2448,13 @@ async function startServer(): Promise<void> {
         };
         for (const c of upserts) bundle[c.family].push(c.record);
         const committed = commitLocalBundle(bundle, req.caller!.user.delegationUid);
+        sharedAboxCache.clear();
         publishedVersion = committed.published_version;
       }
       for (const d of deletes) {
         const staged = stageLocalProposal(req.caller!.user, d);
         const pub = publishLocalProposal(staged.id, req.caller!.user.delegationUid);
+        sharedAboxCache.clear();
         publishedVersion = pub.published_version || publishedVersion;
       }
 
@@ -2529,6 +2542,7 @@ async function startServer(): Promise<void> {
           req.caller!.user.delegationUid,
           { enforceEvalGate: Boolean(body.enforceEvalGate) }
         );
+        sharedAboxCache.clear();
         res.json({ data: proposal });
       } catch (err) {
         const status = (err as Error & { status?: number }).status || 400;
@@ -2671,6 +2685,7 @@ async function startServer(): Promise<void> {
           req.params.version,
           req.caller!.user.delegationUid
         );
+        sharedAboxCache.clear();
         try {
           const state = loadState();
           const auditEntry: AuditLogEntry = {
@@ -2775,6 +2790,131 @@ async function startServer(): Promise<void> {
       .filter((g): g is unknown[] => Array.isArray(g))
       .map((g) => g.map(String));
     res.json(updateLocalSynonyms(groups));
+  });
+
+  // Lightweight OBDA: mapping-driven object-level ABox on-demand projection + policy-bound cache
+  app.post('/api/evo/abox/project', requireAuth, requireTokenScope('semantics:read'), async (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
+    try {
+      const body = (req.body || {}) as AboxProjectRequest & { execute?: boolean; version?: string };
+      if (!body.objectId || typeof body.objectId !== 'string') {
+        res.status(400).json({ error: '请提供目标业务对象 objectId。' });
+        return;
+      }
+      const user = req.caller!.user;
+      const state = loadState();
+      const policyVersion = state.policyVersion || 'p0';
+      const snap = getLocalWorkspaceSnapshot(user, getEvoOptions(), body.version);
+      const rawVersion = exportRawVersion(snap.version);
+      const budget = clampQueryBudget(body.budget);
+      const compiled = compileObjectProjection(
+        {
+          terms: snap.terms,
+          mappings: snap.mappings,
+          relations: snap.relations,
+          constraints: snap.constraints,
+        },
+        {
+          objectId: body.objectId,
+          properties: body.properties,
+          filters: body.filters,
+          traverse: body.traverse,
+          orderBy: body.orderBy,
+          limit: body.limit,
+          budget,
+        },
+        { rawConstraints: rawVersion.constraints }
+      );
+
+      const { key: cacheKey, scope: cacheScope } = buildPolicyBoundCacheKey({
+        userId: user.id,
+        role: user.role,
+        policyVersion,
+        ontologyVersion: snap.version,
+        requestPayload: {
+          objectId: body.objectId,
+          properties: body.properties || [],
+          filters: body.filters || [],
+          traverse: body.traverse || [],
+          orderBy: body.orderBy || [],
+          limit: compiled.limit,
+        },
+      });
+
+      const shouldExecute = Boolean(body.execute);
+      if (shouldExecute && isPgEnvConfigured()) {
+        const cached = sharedAboxCache.get(cacheKey);
+        if (cached) {
+          res.json({
+            ...(cached as Record<string, unknown>),
+            cache: { hit: true, scope: cacheScope, policy_version: policyVersion, ontology_version: snap.version },
+          });
+          return;
+        }
+        const execResult = await executeGuardedPostgresQuery(compiled.sql, user, {
+          blockSelectStar: state.simulatorOptions.blockSelectStar,
+          maxRows: compiled.limit,
+          enforceRlsPredicates: state.simulatorOptions.enforceRlsPredicates ?? true,
+          defaultUnconfiguredColumnPolicy: state.simulatorOptions.defaultUnconfiguredColumnPolicy ?? 'deny',
+          baseParams: compiled.params,
+        });
+        const payload = {
+          mode: 'execute',
+          dry_run: false,
+          version: snap.version,
+          policy_version: policyVersion,
+          projection: compiled,
+          result: execResult,
+        };
+        sharedAboxCache.set(cacheKey, payload, {
+          policyVersion,
+          ontologyVersion: snap.version,
+          ttlMs: budget.ttlMs,
+        });
+        res.json({
+          ...payload,
+          cache: { hit: false, scope: cacheScope, policy_version: policyVersion, ontology_version: snap.version },
+        });
+        return;
+      }
+
+      // Dry-run plan (also when PG_ONTOLOGY_URL is not configured)
+      res.json({
+        mode: 'compile',
+        dry_run: true,
+        version: snap.version,
+        policy_version: policyVersion,
+        projection: compiled,
+        cache: {
+          hit: false,
+          scope: cacheScope,
+          policy_version: policyVersion,
+          ontology_version: snap.version,
+          stats: sharedAboxCache.stats(),
+        },
+        note: shouldExecute && !isPgEnvConfigured()
+          ? '未配置 PG_ONTOLOGY_URL，已返回参数化只读投影计划（dry_run）。'
+          : undefined,
+      });
+    } catch (err) {
+      const status = (err as Error & { status?: number }).status || 400;
+      res.status(status).json({ error: (err as Error).message || 'ABox 投影编译失败。' });
+    }
+  });
+
+  app.get('/api/evo/abox/cache/stats', requireAuth, requireRole('admin'), (req, res) => {
+    if (EVO_GATEWAY_URL) {
+      void forwardToEvo(req, res, req.originalUrl);
+      return;
+    }
+    const state = loadState();
+    res.json({
+      policy_version: state.policyVersion || 'p0',
+      stats: sharedAboxCache.stats(),
+    });
   });
 
   app.get('/api/evo/eval/cases', requireAuth, requireTokenScope('semantics:read'), (req, res) => {
@@ -2887,6 +3027,7 @@ async function startServer(): Promise<void> {
         body.commit && bundle.tables_scanned > 0
           ? commitLocalBundle(bundle, req.caller!.user.delegationUid)
           : null;
+      if (committed) sharedAboxCache.clear();
       res.json({ bundle, committed, aiEnriched, aiWarning });
     } catch (err) {
       const message = (err as Error).message || 'PostgreSQL 探查失败。';
@@ -2923,6 +3064,7 @@ async function startServer(): Promise<void> {
         body.commit && totalItems > 0
           ? commitLocalBundle(parsed, req.caller!.user.delegationUid)
           : null;
+      if (committed) sharedAboxCache.clear();
       res.json({ bundle: parsed, committed });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message || '外部本体解析失败。' });

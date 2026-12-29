@@ -437,6 +437,7 @@ export function buildGuardedPgQueryPlan(
     enforceRlsPredicates?: boolean;
     pushdownMasking?: boolean;
     defaultUnconfiguredColumnPolicy?: UnconfiguredColumnPolicy;
+    baseParams?: unknown[];
   }
 ): PgGuardPlan {
   const sql = String(rawSql || '').trim().replace(/;+\s*$/, '');
@@ -489,7 +490,7 @@ export function buildGuardedPgQueryPlan(
   const maskedByTable = new Map<string, Set<string>>();
   const projectionMaskMap = new Map<string, ProjectionMaskTrace>();
   const appliedRowFilters: string[] = [];
-  const params: unknown[] = [];
+  const params: unknown[] = Array.isArray(options.baseParams) ? [...options.baseParams] : [];
 
   if (user.role === 'admin') {
     const maxRows = Math.max(1, Math.min(Number(options.maxRows || 100), 200));
@@ -857,7 +858,9 @@ export async function executeGuardedPostgresQuery(
     blockSelectStar: boolean;
     maxRows?: number;
     enforceRlsPredicates?: boolean;
+    pushdownMasking?: boolean;
     defaultUnconfiguredColumnPolicy?: UnconfiguredColumnPolicy;
+    baseParams?: unknown[];
   }
 ): Promise<GuardedPgQueryResult> {
   const connUrl = (process.env.PG_ONTOLOGY_URL || '').trim();

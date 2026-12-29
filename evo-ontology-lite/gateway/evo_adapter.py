@@ -35,6 +35,10 @@ from .ontology_guard import (
 )
 from .ontology_impact import analyze_ontology_impact
 from .ontology_importer import parse_external_ontology
+from .abox_projector import (
+    PolicyBoundAboxCache,
+    compile_object_projection,
+)
 from .reasoning_engine import (
     check_consistency as run_consistency_check,
     find_paths as run_find_paths,
@@ -108,6 +112,7 @@ class GuardedEvoOntology:
         self.proposals_dir = self.workspace / "evolution_proposals"
         self.trajectories_dir = self.workspace / "sanitized_trajectories"
         self._lock = threading.Lock()
+        self.abox_cache = PolicyBoundAboxCache()
 
     def active_version(self) -> str:
         active_file = self.workspace / "active.json"
@@ -710,6 +715,7 @@ class GuardedEvoOntology:
                 ),
                 encoding="utf-8",
             )
+            self.abox_cache.invalidate_ontology_version()
             return {
                 "previous_version": prev_ver,
                 "active_version": safe_ver,
@@ -949,6 +955,7 @@ class GuardedEvoOntology:
             proposal["published_by"] = admin_uid
             proposal["published_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             pfile.write_text(json.dumps(proposal, ensure_ascii=False, indent=2), encoding="utf-8")
+            self.abox_cache.invalidate_ontology_version()
             return proposal
 
     def reject_proposal(self, proposal_id: str, *, admin_uid: str) -> dict[str, Any]:
@@ -1023,6 +1030,7 @@ class GuardedEvoOntology:
                 json.dumps({"active_version": next_ver}, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+            self.abox_cache.invalidate_ontology_version()
             return {
                 "base_version": cur_ver,
                 "published_version": next_ver,
@@ -1167,6 +1175,61 @@ class GuardedEvoOntology:
                 "time_column": m.get("time_column") or term.get("time_column"),
             })
         return {"version": ver, "metrics": metrics, "hidden_items_for_caller": hidden}
+
+    def project_objects(
+        self,
+        request_payload: dict[str, Any],
+        policy: UserDataPolicy,
+        *,
+        policy_version: str = "p0",
+        version: str | None = None,
+        hide_denied_columns: bool = True,
+        disable_sensitive_samples: bool = True,
+    ) -> dict[str, Any]:
+        """Compile a mapping-driven object-level ABox projection against RBAC-filtered TBox + raw mandatory constraints."""
+        ver, raw = self.load_records(version)
+        if policy.is_admin_bypass:
+            view = raw
+            hidden = 0
+        else:
+            view, hidden = self._filter_records(
+                raw,
+                policy,
+                hide_denied_columns=hide_denied_columns,
+                disable_sensitive_samples=disable_sensitive_samples,
+            )
+        compiled = compile_object_projection(
+            view,
+            request_payload,
+            raw_constraints=raw.get("constraints") or [],
+        )
+        cache_key, cache_scope = self.abox_cache.build_key(
+            user_id=policy.delegation_uid,
+            role=policy.role,
+            policy_version=policy_version,
+            ontology_version=ver,
+            request_payload={
+                "objectId": request_payload.get("objectId") or request_payload.get("object_id"),
+                "properties": request_payload.get("properties") or [],
+                "filters": request_payload.get("filters") or [],
+                "traverse": request_payload.get("traverse") or [],
+                "orderBy": request_payload.get("orderBy") or request_payload.get("order_by") or [],
+                "limit": compiled["limit"],
+            },
+        )
+        return {
+            "version": ver,
+            "policy_version": policy_version,
+            "hidden_items_for_caller": hidden,
+            "projection": compiled,
+            "cache": {
+                "key": cache_key,
+                "scope": cache_scope,
+                "policy_version": policy_version,
+                "ontology_version": ver,
+                "stats": self.abox_cache.stats(),
+            },
+        }
 
 
 def _bump_version(cur: str) -> str:

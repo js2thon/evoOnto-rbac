@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { hybridSimilarity } from './ontologyRag.ts';
 
 export type ObjectRoleKind = 'entity' | 'event_fact' | 'dimension' | 'bridge' | 'summary';
@@ -582,6 +583,27 @@ function inferLogicalFks(
   return inferred;
 }
 
+function buildProfileSummary(values: unknown[], isPii: boolean) {
+  const total = values.length;
+  const nonNull = values.filter((v) => v !== null && v !== undefined && String(v).trim() !== '').map((v) => String(v));
+  const distinct = new Set(nonNull.map((v) => v.toLowerCase()));
+  const lengths = nonNull.map((v) => v.length);
+  const summary: Record<string, unknown> = {
+    sample_count: total,
+    distinct_count: distinct.size,
+    null_rate: total > 0 ? Number(((total - nonNull.length) / total).toFixed(2)) : 0,
+    min_length: lengths.length > 0 ? Math.min(...lengths) : 0,
+    max_length: lengths.length > 0 ? Math.max(...lengths) : 0,
+    has_pii_pattern: isPii,
+  };
+  if (!isPii && distinct.size > 0) {
+    summary.value_fingerprints = Array.from(distinct)
+      .slice(0, 8)
+      .map((v) => crypto.createHash('sha256').update(v, 'utf8').digest('hex').slice(0, 10));
+  }
+  return summary;
+}
+
 export function buildOntologyFromSchema(
   schemaBundle: RawSchemaBundleInput,
   options: {
@@ -590,6 +612,7 @@ export function buildOntologyFromSchema(
     minConfidence?: number;
     enableObjectClustering?: boolean;
     inferLogicalFks?: boolean;
+    persistRawSamples?: boolean;
     documentText?: string;
     joinHints?: RawJoinHint[];
   } = {}
@@ -599,6 +622,7 @@ export function buildOntologyFromSchema(
   const minConf = Math.max(0, Math.min(Number(options.minConfidence ?? 0.5), 1));
   const enableClustering = options.enableObjectClustering !== false;
   const doInferFks = options.inferLogicalFks !== false;
+  const persistRawSamples = options.persistRawSamples === true;
   const docText = String(options.documentText ?? schemaBundle.document_text ?? '');
   const docConcepts = extractDocumentConcepts(docText);
   const joinHints = options.joinHints ?? schemaBundle.join_hints ?? [];
@@ -888,8 +912,11 @@ export function buildOntologyFromSchema(
           };
           if (metric) mapping.aggregation_semantics = `SUM(${cname})`;
           if (m.pkCols.length > 0) mapping.grain = m.pkCols.join(', ');
-          if (!pii && Array.isArray(col.sample_values) && col.sample_values.length > 0) {
-            mapping.sample_values = col.sample_values.slice(0, 5).map(String);
+          if (Array.isArray(col.sample_values) && col.sample_values.length > 0) {
+            mapping.profile_summary = buildProfileSummary(col.sample_values, pii);
+            if (!pii && persistRawSamples) {
+              mapping.sample_values = col.sample_values.slice(0, 5).map(String);
+            }
           }
           mappings.push(mapping);
 

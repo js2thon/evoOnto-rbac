@@ -26,6 +26,13 @@ import {
   evaluateLocalMetricOnBaseline,
   listAuthorizedMetrics,
 } from '../server/metricQuery.ts';
+import {
+  buildPolicyBoundCacheKey,
+  clampQueryBudget,
+  PolicyBoundAboxCache,
+} from '../server/aboxCache.ts';
+import { compileObjectProjection } from '../server/aboxProjector.ts';
+import { buildGuardedPgQueryPlan } from '../server/pgQueryExecutor.ts';
 import type { ServerUserRecord } from '../server/store.ts';
 
 const goldenPath = path.resolve('tests/fixtures/ontology_golden.json');
@@ -734,4 +741,265 @@ test('P0-P2 Object Semantics: FK lifting, table roles, bridge N:M, clustering, d
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('OBDA 3-Step: projection compiler (1:N + N:M + parameterized IN + raw constraints + budget + RLS baseParams), profile_summary, and policy-bound cache', () => {
+  // Step 2: profile_summary emitted without raw sample_values by default (and no plaintext PII)
+  const built = buildOntologyFromSchema(
+    {
+      schema: 'public',
+      tables: [
+        {
+          name: 'customer',
+          comment: '客户',
+          columns: [
+            { name: 'customer_id', type: 'bigint', is_pk: true, sample_values: ['C1', 'C2', 'C3'] },
+            { name: 'phone', type: 'varchar', sample_values: ['13800138000', '13900139000'] },
+            { name: 'segment', type: 'varchar', sample_values: ['VIP', 'VIP', 'SMB'] },
+          ],
+        },
+        {
+          name: 'orders',
+          comment: '订单',
+          columns: [
+            { name: 'order_id', type: 'bigint', is_pk: true },
+            { name: 'customer_id', type: 'bigint', sample_values: ['C1', 'C2'] },
+            { name: 'amount', type: 'numeric' },
+            { name: 'status', type: 'varchar', sample_values: ['paid', 'pending'] },
+            { name: 'is_deleted', type: 'int' },
+          ],
+        },
+        {
+          name: 'tag',
+          comment: '标签',
+          columns: [
+            { name: 'tag_id', type: 'bigint', is_pk: true },
+            { name: 'tag_name', type: 'varchar', sample_values: ['VIP', 'NEW'] },
+          ],
+        },
+        {
+          name: 'rel_order_tag',
+          comment: '订单标签关联',
+          columns: [
+            { name: 'order_id', type: 'bigint', is_pk: true },
+            { name: 'tag_id', type: 'bigint', is_pk: true },
+          ],
+        },
+      ],
+      foreign_keys: [
+        { source_table: 'orders', source_column: 'customer_id', target_table: 'customer', target_column: 'customer_id' },
+        { source_table: 'rel_order_tag', source_column: 'order_id', target_table: 'orders', target_column: 'order_id' },
+        { source_table: 'rel_order_tag', source_column: 'tag_id', target_table: 'tag', target_column: 'tag_id' },
+      ],
+    },
+    { sourceName: 'obda_test' }
+  );
+
+  for (const m of built.mappings) {
+    assert.equal(m.sample_values, undefined, `Raw sample_values should not be persisted on ${m.column}`);
+  }
+  const phoneMap = built.mappings.find((m) => m.column === 'phone') as Record<string, any>;
+  assert.ok(phoneMap?.profile_summary);
+  assert.equal(phoneMap.profile_summary.has_pii_pattern, true);
+  assert.equal(phoneMap.profile_summary.value_fingerprints, undefined);
+  assert.ok(!JSON.stringify(phoneMap).includes('13800138000'));
+
+  const segMap = built.mappings.find((m) => m.column === 'segment') as Record<string, any>;
+  assert.ok(segMap?.profile_summary);
+  assert.equal(segMap.profile_summary.sample_count, 3);
+  assert.equal(segMap.profile_summary.distinct_count, 2);
+  assert.ok(Array.isArray(segMap.profile_summary.value_fingerprints) && segMap.profile_summary.value_fingerprints.length > 0);
+  assert.ok(!JSON.stringify(segMap.profile_summary).includes('VIP'));
+
+  // Explicit opt-in keeps sample_values for non-PII columns only
+  const optIn = buildOntologyFromSchema(
+    {
+      schema: 'public',
+      tables: [
+        {
+          name: 'customer',
+          columns: [
+            { name: 'segment', type: 'varchar', sample_values: ['VIP', 'SMB'] },
+            { name: 'phone', type: 'varchar', sample_values: ['13800138000'] },
+          ],
+        },
+      ],
+    },
+    { sourceName: 'opt_in_test', persistRawSamples: true }
+  );
+  const optSeg = optIn.mappings.find((m) => m.column === 'segment') as Record<string, any>;
+  const optPhone = optIn.mappings.find((m) => m.column === 'phone') as Record<string, any>;
+  assert.deepEqual(optSeg.sample_values, ['VIP', 'SMB']);
+  assert.equal(optPhone.sample_values, undefined);
+
+  // Step 1: Mapping-driven object projection with belongs_to + N:M bridge + parameterized IN + mandatory raw sql_filter
+  const rawConstraints = [
+    {
+      id: 'c_active_only',
+      table: 'public.orders',
+      sql_filter: 'is_deleted = 0',
+      scope: 'orders',
+    },
+  ];
+  // Filtered view intentionally omits is_deleted property and raw constraint to simulate denied filter column
+  const filteredRecords = {
+    terms: built.terms,
+    mappings: built.mappings.filter((m) => m.column !== 'is_deleted'),
+    relations: built.relations,
+    constraints: [],
+  };
+
+  const nmRel = built.relations.find(
+    (r) => r.relation_type === 'associated_with' && r.cardinality === 'N:M'
+  );
+  assert.ok(nmRel);
+
+  const orderObj = built.terms.find((t) => t.type === 'entity' && t.canonical_table === 'public.orders');
+  const customerObj = built.terms.find((t) => t.type === 'entity' && t.canonical_table === 'public.customer');
+  assert.ok(orderObj && customerObj);
+
+  const compiled = compileObjectProjection(
+    filteredRecords,
+    {
+      objectId: String(orderObj.id),
+      properties: ['order_id', 'amount', 'status'],
+      filters: [
+        { property: 'status', operator: 'IN', value: ['paid', 'pending'] },
+        { property: 'amount', operator: '>=', value: 100 },
+      ],
+      traverse: [
+        { targetObjectId: String(customerObj.id), properties: ['customer_id', 'segment'], joinType: 'INNER' },
+        { relationId: String(nmRel.id), properties: ['tag_name'], joinType: 'LEFT' },
+      ],
+      orderBy: [{ property: 'amount', direction: 'DESC' }],
+      limit: 500, // should be clamped to budget.maxRows (100 default, 200 hard cap)
+    },
+    { rawConstraints }
+  );
+
+  assert.equal(compiled.limit, 100);
+  assert.equal(compiled.estimatedJoins, 3); // 1 for customer + 2 for N:M bridge
+  assert.ok(compiled.sql.includes('"public"."rel_order_tag"'));
+  assert.ok(compiled.sql.includes('is_deleted = 0'));
+  assert.ok(compiled.sql.includes('ANY($1::text[])') && compiled.sql.includes('$2'));
+  assert.ok(!compiled.sql.includes('paid'));
+  assert.deepEqual(compiled.params, [['paid', 'pending'], 100]);
+
+  // Budget enforcement rejects excessive joins
+  assert.throws(
+    () =>
+      compileObjectProjection(
+        filteredRecords,
+        {
+          objectId: String(orderObj.id),
+          properties: ['order_id'],
+          traverse: [
+            { targetObjectId: String(customerObj.id), properties: ['customer_id'] },
+            { relationId: String(nmRel.id), properties: ['tag_name'] },
+          ],
+          budget: { maxJoins: 2 },
+        },
+        { rawConstraints }
+      ),
+    /JOIN|预算|budget/i
+  );
+
+  // Verify buildGuardedPgQueryPlan keeps baseParams without colliding with RLS placeholders
+  const rlsUser = {
+    id: 'u_rls_obda',
+    name: 'RLS User',
+    role: 'analyst',
+    email: 'rls@x.com',
+    delegationUid: 'rls_obda',
+    accountType: 'personal',
+    policies: {
+      'public.orders': {
+        visible: true,
+        allowSampleValues: false,
+        rowRule: { column: 'status', values: ['paid'] },
+        columns: { order_id: 'allow', amount: 'allow', status: 'allow', customer_id: 'allow', is_deleted: 'allow' },
+      },
+      'public.customer': {
+        visible: true,
+        allowSampleValues: false,
+        rowRule: null,
+        columns: { customer_id: 'allow', segment: 'allow' },
+      },
+      'public.rel_order_tag': {
+        visible: true,
+        allowSampleValues: false,
+        rowRule: null,
+        columns: { order_id: 'allow', tag_id: 'allow' },
+      },
+      'public.tag': {
+        visible: true,
+        allowSampleValues: false,
+        rowRule: null,
+        columns: { tag_id: 'allow', tag_name: 'allow' },
+      },
+    },
+  } as unknown as ServerUserRecord;
+
+  const plan = buildGuardedPgQueryPlan(compiled.sql, rlsUser, {
+    blockSelectStar: true,
+    maxRows: compiled.limit,
+    enforceRlsPredicates: true,
+    baseParams: compiled.params,
+  });
+  assert.equal(plan.params.length, 3); // 2 baseParams (array + scalar) + 1 RLS param
+  assert.deepEqual(plan.params[0], ['paid', 'pending']);
+  assert.equal(plan.params[1], 100);
+  assert.equal(plan.params[2], 'paid');
+  assert.ok(plan.rewrittenSql.includes('$3'));
+
+  // Step 3: Policy-version-bound LRU+TTL cache + budget clamping
+  const clamped = clampQueryBudget({ maxRows: 9999, maxJoins: 99, maxExecutionMs: 999999, ttlMs: 10 });
+  assert.equal(clamped.maxRows, 200);
+  assert.equal(clamped.maxJoins, 6);
+  assert.equal(clamped.maxExecutionMs, 8000);
+  assert.equal(clamped.ttlMs, 1000);
+
+  const cache = new PolicyBoundAboxCache<string>(16, 2000);
+  const k1 = buildPolicyBoundCacheKey({
+    userId: 'u1',
+    role: 'analyst',
+    policyVersion: 'p1',
+    ontologyVersion: 'v1',
+    requestPayload: { objectId: 'obj_public_order', limit: 10 },
+  });
+  const kPolicyBump = buildPolicyBoundCacheKey({
+    userId: 'u1',
+    role: 'analyst',
+    policyVersion: 'p2',
+    ontologyVersion: 'v1',
+    requestPayload: { objectId: 'obj_public_order', limit: 10 },
+  });
+  const kOntBump = buildPolicyBoundCacheKey({
+    userId: 'u1',
+    role: 'analyst',
+    policyVersion: 'p1',
+    ontologyVersion: 'v2',
+    requestPayload: { objectId: 'obj_public_order', limit: 10 },
+  });
+  const kOtherUser = buildPolicyBoundCacheKey({
+    userId: 'u2',
+    role: 'analyst',
+    policyVersion: 'p1',
+    ontologyVersion: 'v1',
+    requestPayload: { objectId: 'obj_public_order', limit: 10 },
+  });
+  assert.notEqual(k1.key, kPolicyBump.key);
+  assert.notEqual(k1.key, kOntBump.key);
+  assert.notEqual(k1.key, kOtherUser.key);
+
+  cache.set(k1.key, 'rows_v1_p1', { policyVersion: 'p1', ontologyVersion: 'v1', ttlMs: 2000 }, 1000);
+  assert.equal(cache.get(k1.key, 1500), 'rows_v1_p1');
+  assert.equal(cache.get(kPolicyBump.key, 1500), undefined);
+  assert.equal(cache.get(kOntBump.key, 1500), undefined);
+  assert.equal(cache.get(kOtherUser.key, 1500), undefined);
+  assert.equal(cache.get(k1.key, 3500), undefined); // expired
+  const stats = cache.stats();
+  assert.equal(stats.hits, 1);
+  assert.equal(stats.misses, 4);
+});
+
 
