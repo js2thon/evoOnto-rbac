@@ -907,6 +907,7 @@ def build_ontology_from_schema(
                         "database_source": m["system_source"],
                         "table": m["full_tbl"],
                         "column": cname,
+                        "data_type": ctype,
                         "validation": {"confidence": "high" if conf >= 0.8 else "medium", "evidence": [ev_id]},
                         "confidence": conf,
                         "lifecycle": {"state": "candidate"},
@@ -1025,6 +1026,7 @@ def build_ontology_from_schema(
                     rel_entry["sample_overlap"] = fk["sample_overlap"]
                 if is_sub_entity:
                     rel_entry["boundary_relation"] = "part_of"
+                    rel_entry["inverse_of"] = "contains"
                 relations.append(rel_entry)
 
             # Emit aggregate containment edge for master -> sub-entity (Order -[contains]-> OrderItem)
@@ -1040,6 +1042,7 @@ def build_ontology_from_schema(
                         "domain": "entity",
                         "range": "entity",
                         "cardinality": "1:N",
+                        "inverse_of": "belongs_to",
                         "join_keys": [{
                             "source_table": f"{dst_schema}.{dst_tbl}",
                             "source_column": dst_col,

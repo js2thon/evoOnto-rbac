@@ -98,7 +98,8 @@ def propose_from_trajectories(
             "record": {
                 "id": f"term_evo_{_slug(mention)}",
                 "name": mention,
-                "type": "business_concept",
+                "type": "entity",
+                "object_kind": "entity",
                 "definition": f"由查询轨迹高频未命中（{cnt} 次）挖掘的候选业务术语，请管理员补充物理映射。",
                 "scope": "global",
                 "aliases": [mention],

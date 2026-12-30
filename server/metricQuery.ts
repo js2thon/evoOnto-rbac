@@ -1,4 +1,14 @@
+import {
+  compileObjectProjection,
+  type AboxAggFn,
+  type AboxFilterInput,
+  type AboxGroupByInput,
+  type AboxSqlDialect,
+  type AboxTraverseInput,
+  type CompiledAboxProjection,
+} from './aboxProjector.ts';
 import { exportRawVersion, getLocalWorkspaceSnapshot } from './evoWorkspace.ts';
+import { compileOntologyGraph } from './ontologyKernel.ts';
 import { isPgEnvConfigured } from './pgIntrospector.ts';
 import { executeGuardedPostgresQuery } from './pgQueryExecutor.ts';
 import { isValidSqlIdentifier } from './policyMatch.ts';
@@ -798,3 +808,99 @@ export async function executeDeterministicMetricQuery(
     },
   };
 }
+
+export interface MetricProjectionInput {
+  metric_id: string;
+  traverse?: AboxTraverseInput[];
+  group_by?: AboxGroupByInput[];
+  filters?: AboxFilterInput[];
+  limit?: number;
+  dialect?: AboxSqlDialect;
+  applyLifecycleFilter?: boolean;
+}
+
+/**
+ * Compile an authorized metric definition through the unified ABox Projection engine.
+ * Supports cross-object traversals (including inferred inverse_of/property_chain relations),
+ * mandatory TBox sql_filter injection, optional lifecycle filtering, and 1:N fan-out warnings.
+ */
+export function compileMetricProjection(
+  caller: ServerUserRecord,
+  input: MetricProjectionInput,
+  options: { hideDeniedColumns: boolean; disableSensitiveSamples: boolean }
+): { metric: AuthorizedMetricDef; projection: CompiledAboxProjection; version: string } {
+  const { version, metrics } = listAuthorizedMetrics(caller, options);
+  const metricKey = String(input.metric_id || '').trim().toLowerCase();
+  const metric = metrics.find(
+    (m) =>
+      m.id.toLowerCase() === metricKey ||
+      m.name.toLowerCase() === metricKey ||
+      m.aliases.some((a) => a.toLowerCase() === metricKey)
+  );
+  if (!metric) {
+    const err = new Error(`未找到或无权访问指标: ${input.metric_id}`) as Error & { status?: number };
+    err.status = 404;
+    throw err;
+  }
+
+  const snap = getLocalWorkspaceSnapshot(caller, options);
+  const rawSnap = exportRawVersion(snap.version);
+  const graph = compileOntologyGraph({
+    terms: snap.terms,
+    mappings: snap.mappings,
+    relations: snap.relations,
+    constraints: snap.constraints,
+  });
+
+  // Resolve owning ObjectType for the metric's physical table
+  const metricTableLow = metric.table.toLowerCase();
+  let ownerObjId = '';
+  for (const obj of graph.objectTypes.values()) {
+    if (
+      obj.canonicalTable.toLowerCase() === metricTableLow ||
+      obj.sourceTables.some((t) => t.toLowerCase() === metricTableLow)
+    ) {
+      ownerObjId = obj.id;
+      break;
+    }
+  }
+  if (!ownerObjId) {
+    const err = new Error(`指标 ${metric.id} 所在表 ${metric.table} 尚未关联到任何业务对象`) as Error & { status?: number };
+    err.status = 400;
+    throw err;
+  }
+
+  const aggMatch = metric.aggregation.match(SAFE_AGG_RE);
+  const aggFn = (aggMatch ? aggMatch[1].toUpperCase() : 'SUM') as AboxAggFn;
+  const aggCol = aggMatch ? aggMatch[3] : metric.column;
+
+  const projection = compileObjectProjection(
+    {
+      terms: snap.terms,
+      mappings: snap.mappings,
+      relations: snap.relations,
+      constraints: snap.constraints,
+    },
+    {
+      objectId: ownerObjId,
+      traverse: input.traverse,
+      groupBy: input.group_by,
+      filters: input.filters,
+      aggregates: [
+        {
+          function: aggFn,
+          property: aggCol,
+          objectId: ownerObjId,
+          alias: `${metric.column}_value`,
+        },
+      ],
+      limit: input.limit ?? 50,
+      dialect: input.dialect ?? 'postgres',
+      applyLifecycleFilter: input.applyLifecycleFilter,
+    },
+    { rawConstraints: rawSnap.constraints || [] }
+  );
+
+  return { metric, projection, version };
+}
+

@@ -10,6 +10,11 @@ from __future__ import annotations
 from collections import deque
 from typing import Any
 
+from .ontology_kernel import (
+    compile_ontology_graph,
+    is_type_compatible_with_subsumption,
+)
+
 
 SUBSUMPTION_TYPES = {"subclass_of", "is_a", "inherits"}
 EQUIVALENT_TYPES = {"equivalent_class", "same_as"}
@@ -53,9 +58,14 @@ def check_consistency(records: dict[str, list[dict[str, Any]]]) -> dict[str, Any
     mappings = records.get("mappings") or []
     relations = records.get("relations") or []
     constraints = records.get("constraints") or []
+    graph = compile_ontology_graph({
+        "terms": terms,
+        "mappings": mappings,
+        "relations": relations,
+        "constraints": constraints,
+    })
 
     term_ids = {str(t.get("id") or "").strip() for t in terms if t.get("id")}
-    term_types = {str(t.get("id") or "").strip(): str(t.get("type") or "").strip().lower() for t in terms if t.get("id")}
     issues: list[dict[str, Any]] = []
 
     # 1) Duplicate term IDs
@@ -126,22 +136,24 @@ def check_consistency(records: dict[str, list[dict[str, Any]]]) -> dict[str, Any
             })
         if src in term_ids and dst in term_ids:
             adj.setdefault(src, []).append((dst, rid, rtype))
-            # Lightweight domain/range sanity check when explicitly declared
+            # Subsumption-aware domain/range compatibility check
             dom = str(r.get("domain") or "").strip().lower()
             rng = str(r.get("range") or "").strip().lower()
-            if dom and term_types.get(src) and term_types[src] != dom:
+            if dom and not is_type_compatible_with_subsumption(graph, src, dom):
+                src_type = str((graph["term_by_id"].get(src) or {}).get("type") or "")
                 issues.append({
                     "code": "DOMAIN_MISMATCH",
                     "severity": "warning",
                     "target": rid,
-                    "message": f"关系 {rid} 源术语 {src} 类型为 {term_types[src]}，与声明 domain={dom} 不一致",
+                    "message": f"关系 {rid} 源术语 {src} ({src_type or 'unknown'}) 与声明 domain={dom} 不兼容",
                 })
-            if rng and term_types.get(dst) and term_types[dst] != rng:
+            if rng and not is_type_compatible_with_subsumption(graph, dst, rng):
+                dst_type = str((graph["term_by_id"].get(dst) or {}).get("type") or "")
                 issues.append({
                     "code": "RANGE_MISMATCH",
                     "severity": "warning",
                     "target": rid,
-                    "message": f"关系 {rid} 目标术语 {dst} 类型为 {term_types[dst]}，与声明 range={rng} 不一致",
+                    "message": f"关系 {rid} 目标术语 {dst} ({dst_type or 'unknown'}) 与声明 range={rng} 不兼容",
                 })
 
     # Detect cycles in hierarchical/inheritance relations (and report general directed cycles as info/warn)
@@ -303,6 +315,9 @@ def check_consistency(records: dict[str, list[dict[str, Any]]]) -> dict[str, Any
                 "message": f"术语 {tgt} 存在 {len(group)} 条同类型 ({ctype}) 约束，请确认是否冲突",
             })
 
+    for diag in graph["diagnostics"]:
+        issues.append(dict(diag))
+
     error_count = sum(1 for i in issues if i["severity"] == "error")
     warn_count = sum(1 for i in issues if i["severity"] == "warning")
     info_count = sum(1 for i in issues if i["severity"] == "info")
@@ -345,28 +360,54 @@ def find_paths(
     *,
     max_hops: int = 4,
     max_paths: int = 5,
+    include_inferred: bool = True,
 ) -> dict[str, Any]:
     """Find shortest join/semantic paths between two terms inside filtered records."""
     terms = records.get("terms") or []
     mappings = records.get("mappings") or []
-    relations = records.get("relations") or []
     constraints = records.get("constraints") or []
+    graph = compile_ontology_graph(records, max_depth=max_hops)
 
-    term_by_id = {str(t.get("id")): t for t in terms if t.get("id")}
+    term_by_id = graph["term_by_id"]
     maps_by_term: dict[str, list[dict[str, Any]]] = {}
     for m in mappings:
         tid = str(m.get("term_id") or m.get("target_term") or "").strip()
         if tid:
             maps_by_term.setdefault(tid, []).append(m)
 
-    # Undirected adjacency so join paths work regardless of edge direction
     adj: dict[str, list[tuple[str, dict[str, Any], str]]] = {}
-    for r in relations:
-        s = str(r.get("source") or r.get("from_term") or "").strip()
-        t = str(r.get("target") or r.get("to_term") or "").strip()
-        if s in term_by_id and t in term_by_id:
-            adj.setdefault(s, []).append((t, r, "outbound"))
-            adj.setdefault(t, []).append((s, r, "inbound"))
+    for e in graph["explicit_object_relations"]:
+        s, t = e["source"], e["target"]
+        ref = {
+            "id": e["id"],
+            "relation_type": e["relation_type"],
+            "cardinality": e["cardinality"],
+            "is_default": e["is_default"],
+            "connection_condition": e["connection_condition"],
+            "description": (e.get("raw") or {}).get("description"),
+            "is_inferred": False,
+            "axiom": None,
+            "derived_from": None,
+        }
+        adj.setdefault(s, []).append((t, ref, "outbound"))
+        adj.setdefault(t, []).append((s, ref, "inbound"))
+
+    if include_inferred:
+        for e in graph["inferred_object_relations"]:
+            if e.get("axiom") == "transitive" or e.get("relation_type") == "disjoint_with":
+                continue
+            ref = {
+                "id": e["id"],
+                "relation_type": e["relation_type"],
+                "cardinality": e.get("cardinality"),
+                "is_default": False,
+                "connection_condition": e.get("connection_condition"),
+                "description": e.get("explanation"),
+                "is_inferred": True,
+                "axiom": e.get("axiom"),
+                "derived_from": e.get("derived_from"),
+            }
+            adj.setdefault(e["source"], []).append((e["target"], ref, "outbound"))
 
     src_ids = _resolve_term_ids(source, terms)
     dst_ids = set(_resolve_term_ids(target, terms))
@@ -380,14 +421,20 @@ def find_paths(
         }
 
     hops_limit = max(1, min(int(max_hops), 6))
+    collect_limit = max(max_paths * 2, 10)
+    seen_sig: set[str] = set()
     found_paths: list[dict[str, Any]] = []
     queue: deque[tuple[str, list[str], list[dict[str, Any]]]] = deque()
     for sid in src_ids:
         queue.append((sid, [sid], []))
 
-    while queue and len(found_paths) < max_paths:
+    while queue and len(found_paths) < collect_limit:
         cur, node_seq, edge_seq = queue.popleft()
         if cur in dst_ids and edge_seq:
+            sig = ">".join(node_seq) + "::" + ",".join(str(e["relation"]["id"]) for e in edge_seq)
+            if sig in seen_sig:
+                continue
+            seen_sig.add(sig)
             node_set = set(node_seq)
             impacted_constraints = [
                 c
@@ -396,7 +443,7 @@ def find_paths(
                 or str(c.get("scope") or "").strip().lower() == "global"
             ]
             join_conditions = [
-                str(e["relation"].get("connection_condition"))
+                str(e["relation"]["connection_condition"])
                 for e in edge_seq
                 if e["relation"].get("connection_condition")
             ]
@@ -420,6 +467,9 @@ def find_paths(
                         "is_default": True if e["relation"].get("is_default") is True else None,
                         "connection_condition": e["relation"].get("connection_condition"),
                         "description": e["relation"].get("description"),
+                        "is_inferred": True if e["relation"].get("is_inferred") else None,
+                        "axiom": e["relation"].get("axiom"),
+                        "derived_from": e["relation"].get("derived_from"),
                     }
                     for e in edge_seq
                 ],
@@ -434,12 +484,23 @@ def find_paths(
                 continue
             queue.append((nxt, node_seq + [nxt], edge_seq + [{"relation": rel, "direction": direction}]))
 
-    found_paths.sort(key=lambda p: (0 if p.get("is_default") else 1, p["hops"]))
-    min_hops = found_paths[0]["hops"] if found_paths else 0
-    tied = sum(1 for p in found_paths if p["hops"] == min_hops)
+    found_paths.sort(
+        key=lambda p: (
+            0 if p.get("is_default") else 1,
+            1 if any(e.get("is_inferred") for e in p["edges"]) else 0,
+            p["hops"],
+        )
+    )
+    trimmed = found_paths[:max_paths]
+    min_hops = trimmed[0]["hops"] if trimmed else 0
+    tied = sum(
+        1
+        for p in trimmed
+        if p["hops"] == min_hops and not any(e.get("is_inferred") for e in p["edges"])
+    )
     ambiguity_warning = (
         f"发现 {tied} 条等价最短连接路径（未标记默认路径），请结合业务语义显式选择关系或标记 is_default。"
-        if tied > 1 and not found_paths[0].get("is_default")
+        if tied > 1 and not trimmed[0].get("is_default")
         else None
     )
     return {
@@ -447,8 +508,8 @@ def find_paths(
         "target": target,
         "source_term_ids": src_ids,
         "target_term_ids": sorted(dst_ids),
-        "paths": found_paths,
-        "join_path_found": len(found_paths) > 0,
+        "paths": trimmed,
+        "join_path_found": len(trimmed) > 0,
         "ambiguity_warning": ambiguity_warning,
     }
 
@@ -541,170 +602,19 @@ def infer_axioms(
     max_depth: int = 4,
     max_inferences: int = 100,
 ) -> list[dict[str, Any]]:
-    """Lightweight OWL/RDFS axiom inference: inverse_of, symmetric, transitive, equivalent_class, property_chain."""
-    terms = records.get("terms") or []
-    relations = records.get("relations") or []
-    constraints = records.get("constraints") or []
-    term_ids = {str(t.get("id") or "").strip() for t in terms if t.get("id")}
-
-    explicit: set[tuple[str, str, str]] = set()
-    inferred_keys: set[tuple[str, str, str]] = set()
-    out: list[dict[str, Any]] = []
-    valid_edges: list[dict[str, Any]] = []
-
-    for r in relations:
-        src = str(r.get("source") or r.get("from_term") or "").strip()
-        dst = str(r.get("target") or r.get("to_term") or "").strip()
-        rtype = str(r.get("relation_type") or "related_to").strip().lower()
-        rid = str(r.get("id") or f"{src}_{rtype}_{dst}").strip()
-        if src not in term_ids or dst not in term_ids:
-            continue
-        explicit.add((src, rtype, dst))
-        valid_edges.append({"id": rid, "src": src, "rtype": rtype, "dst": dst, "raw": r})
-
-    def push(axiom: str, src: str, rtype: str, dst: str, derived_from: list[str], explanation: str) -> None:
-        if len(out) >= max_inferences:
-            return
-        if src == dst and axiom != "symmetric":
-            return
-        key = (src, rtype, dst)
-        if key in explicit or key in inferred_keys:
-            return
-        inferred_keys.add(key)
-        out.append({
-            "axiom": axiom,
-            "source": src,
-            "relation_type": rtype,
-            "target": dst,
-            "derived_from": derived_from,
-            "explanation": explanation,
-        })
-
-    # 1) inverse_of & symmetric
-    for e in valid_edges:
-        declared_inv = str(e["raw"].get("inverse_of") or "").strip().lower()
-        inv_pred = declared_inv or BUILTIN_INVERSES.get(e["rtype"], "")
-        if inv_pred and e["src"] != e["dst"]:
-            push(
-                "inverse_of",
-                e["dst"],
-                inv_pred,
-                e["src"],
-                [e["id"]],
-                f"由逆关系公理 {e['rtype']} ↔ {inv_pred} 推导",
-            )
-        if (e["raw"].get("is_symmetric") is True or e["rtype"] in SYMMETRIC_TYPES) and e["src"] != e["dst"]:
-            push(
-                "symmetric",
-                e["dst"],
-                e["rtype"],
-                e["src"],
-                [e["id"]],
-                f"由对称关系公理 {e['rtype']} 推导",
-            )
-
-    # 2) equivalent_class transfer
-    eq_adj: dict[str, list[tuple[str, str]]] = {}
-    for e in valid_edges:
-        if e["rtype"] not in EQUIVALENT_TYPES or e["src"] == e["dst"]:
-            continue
-        eq_adj.setdefault(e["src"], []).append((e["dst"], e["id"]))
-        eq_adj.setdefault(e["dst"], []).append((e["src"], e["id"]))
-    if eq_adj:
-        for e in valid_edges:
-            if e["rtype"] in EQUIVALENT_TYPES:
-                continue
-            for peer, eq_id in eq_adj.get(e["src"], []):
-                if peer != e["dst"]:
-                    push(
-                        "equivalent_class",
-                        peer,
-                        e["rtype"],
-                        e["dst"],
-                        [eq_id, e["id"]],
-                        f"由等价类 {peer} ≡ {e['src']} 迁移关系 {e['rtype']}",
-                    )
-            for peer, eq_id in eq_adj.get(e["dst"], []):
-                if e["src"] != peer:
-                    push(
-                        "equivalent_class",
-                        e["src"],
-                        e["rtype"],
-                        peer,
-                        [e["id"], eq_id],
-                        f"由等价类 {e['dst']} ≡ {peer} 迁移关系 {e['rtype']}",
-                    )
-
-    # 3) Bounded transitive closure
-    depth_limit = max(2, min(int(max_depth or 4), 6))
-    trans_by_pred: dict[str, dict[str, list[tuple[str, str]]]] = {}
-    for e in valid_edges:
-        if e["raw"].get("is_transitive") is not True and e["rtype"] not in TRANSITIVE_TYPES:
-            continue
-        trans_by_pred.setdefault(e["rtype"], {}).setdefault(e["src"], []).append((e["dst"], e["id"]))
-    for pred, adj_map in trans_by_pred.items():
-        for start in sorted(adj_map.keys()):
-            visited = {start}
-            q: deque[tuple[str, int, list[str]]] = deque([(start, 0, [])])
-            while q and len(out) < max_inferences:
-                cur, depth, via = q.popleft()
-                if depth >= depth_limit:
-                    continue
-                for nxt, rid in adj_map.get(cur, []):
-                    if nxt in visited:
-                        continue
-                    visited.add(nxt)
-                    next_via = [*via, rid]
-                    if depth >= 1:
-                        push(
-                            "transitive",
-                            start,
-                            pred,
-                            nxt,
-                            next_via,
-                            f"由传递公理 {pred}（{len(next_via)} 跳）推导",
-                        )
-                    q.append((nxt, depth + 1, next_via))
-
-    # 4) Two-hop property chains
-    chains: list[dict[str, str]] = []
-    for c in constraints:
-        pc = c.get("property_chain")
-        if isinstance(pc, dict) and pc.get("first") and pc.get("second") and pc.get("implies"):
-            chains.append({
-                "first": str(pc["first"]).strip().lower(),
-                "second": str(pc["second"]).strip().lower(),
-                "implies": str(pc["implies"]).strip().lower(),
-                "rule_id": str(c.get("id") or "property_chain"),
-            })
-    for e in valid_edges:
-        rc = e["raw"].get("property_chain")
-        if isinstance(rc, list) and len(rc) == 2:
-            chains.append({
-                "first": str(rc[0]).strip().lower(),
-                "second": str(rc[1]).strip().lower(),
-                "implies": e["rtype"],
-                "rule_id": e["id"],
-            })
-    if chains:
-        edges_by_pred: dict[str, list[dict[str, Any]]] = {}
-        for e in valid_edges:
-            edges_by_pred.setdefault(e["rtype"], []).append(e)
-        for ch in chains:
-            for e1 in edges_by_pred.get(ch["first"], []):
-                for e2 in edges_by_pred.get(ch["second"], []):
-                    if e1["dst"] != e2["src"] or e1["src"] == e2["dst"]:
-                        continue
-                    push(
-                        "property_chain",
-                        e1["src"],
-                        ch["implies"],
-                        e2["dst"],
-                        [ch["rule_id"], e1["id"], e2["id"]],
-                        f"由属性链 {ch['first']} ∘ {ch['second']} ⇒ {ch['implies']} 推导",
-                    )
-
-    return out
+    """Lightweight OWL/RDFS axiom inference delegated to the unified ontology kernel."""
+    graph = compile_ontology_graph(records, max_depth=max_depth, max_inferences=max_inferences)
+    return [
+        {
+            "axiom": e.get("axiom") or "inverse_of",
+            "source": e["source"],
+            "relation_type": e["relation_type"],
+            "target": e["target"],
+            "derived_from": e.get("derived_from") or [],
+            "explanation": e.get("explanation") or f"由公理 {e.get('axiom') or 'rule'} 推导",
+        }
+        for e in graph["inferred_object_relations"]
+    ]
 
 
 def reason_over_ontology(
@@ -720,6 +630,7 @@ def reason_over_ontology(
 ) -> dict[str, Any]:
     """Unified permission-aware reasoning entry returning full provenance."""
     terms = records.get("terms") or []
+    graph = compile_ontology_graph(records, max_depth=max_hops)
     q_tokens = _tokenize(query)
     matched_term_ids: set[str] = set()
     for t in terms:
@@ -746,7 +657,17 @@ def reason_over_ontology(
 
     triggered_constraints = explain_constraints(records, query, matched_term_ids)
     rule_inferences = evaluate_if_then_rules(records, facts if facts is not None else list(q_tokens))
-    axiom_inferences = infer_axioms(records, max_depth=max_hops)
+    axiom_inferences = [
+        {
+            "axiom": e.get("axiom") or "inverse_of",
+            "source": e["source"],
+            "relation_type": e["relation_type"],
+            "target": e["target"],
+            "derived_from": e.get("derived_from") or [],
+            "explanation": e.get("explanation") or f"由公理 {e.get('axiom') or 'rule'} 推导",
+        }
+        for e in graph["inferred_object_relations"]
+    ]
     consistency = check_consistency(records) if include_consistency else None
 
     used_relations = [
@@ -763,6 +684,7 @@ def reason_over_ontology(
         "axiom_inferences": axiom_inferences,
         "paths": path_result,
         "consistency": consistency,
+        "kernel_stats": graph["stats"],
         "provenance": {
             "ontology_version": ontology_version,
             "used_terms": sorted(matched_term_ids),

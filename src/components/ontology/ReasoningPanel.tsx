@@ -660,6 +660,45 @@ export function ReasoningPanel({
               </div>
             </div>
 
+            {reasonResult.axiom_inferences && reasonResult.axiom_inferences.length > 0 && (
+              <div className="border border-slate-200 rounded-lg p-3 space-y-2 text-xs">
+                <div className="font-semibold text-slate-900">
+                  公理推导关系（{reasonResult.axiom_inferences.length}）
+                </div>
+                <ul className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                  {reasonResult.axiom_inferences.map((ax, idx) => (
+                    <li key={`${ax.axiom}_${ax.source}_${ax.relation_type}_${ax.target}_${idx}`} className="space-y-0.5 border-b border-slate-100 pb-1.5 last:border-b-0 last:pb-0">
+                      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-slate-800">
+                        <span className="px-1.5 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 text-[10px]">
+                          {ax.axiom}
+                        </span>
+                        <span>{ax.source}</span>
+                        <span className="text-slate-400">-[{ax.relation_type}]-&gt;</span>
+                        <span>{ax.target}</span>
+                      </div>
+                      <p className="text-[11px] text-slate-500">
+                        {ax.explanation}（溯源：{ax.derived_from.join(', ')}）
+                      </p>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {reasonResult.kernel_stats && (
+              <div className="bg-white border border-slate-200 rounded-lg px-3.5 py-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-600">
+                <span className="font-semibold text-slate-800">内核编译图</span>
+                <span>业务对象：<strong className="text-slate-800 font-mono">{reasonResult.kernel_stats.object_types}</strong></span>
+                <span>显式关系：<strong className="text-slate-800 font-mono">{reasonResult.kernel_stats.explicit_object_relations}</strong></span>
+                <span>推导关系：<strong className="text-slate-800 font-mono">{reasonResult.kernel_stats.inferred_object_relations}</strong></span>
+                <span>可执行关系：<strong className="text-slate-800 font-mono">{reasonResult.kernel_stats.executable_object_relations}</strong></span>
+                <span>继承属性：<strong className="text-slate-800 font-mono">{reasonResult.kernel_stats.inherited_properties_count}</strong></span>
+                {reasonResult.kernel_stats.multi_shard_objects > 0 && (
+                  <span>多分片对象：<strong className="text-slate-800 font-mono">{reasonResult.kernel_stats.multi_shard_objects}</strong></span>
+                )}
+              </div>
+            )}
+
             <div className="bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-600">
               <span>
                 <strong className="text-slate-800">Provenance</strong> · 版本{' '}

@@ -24,6 +24,7 @@ import {
   stageLocalProposal,
 } from '../server/evoWorkspace.ts';
 import {
+  compileMetricProjection,
   evaluateLocalMetricOnBaseline,
   listAuthorizedMetrics,
 } from '../server/metricQuery.ts';
@@ -33,6 +34,7 @@ import {
   PolicyBoundAboxCache,
 } from '../server/aboxCache.ts';
 import { compileObjectProjection } from '../server/aboxProjector.ts';
+import { compileOntologyGraph } from '../server/ontologyKernel.ts';
 import { buildGuardedPgQueryPlan } from '../server/pgQueryExecutor.ts';
 import type { ServerUserRecord } from '../server/store.ts';
 
@@ -1515,6 +1517,172 @@ test('P0-P2 Audit Fixes: multi-hop traversal, aggregates, dialects, tightened co
   assert.equal(badRep.consistent, false);
   assert.ok(badRep.issues.some((i) => i.code === 'DISJOINT_CONFLICT'));
 });
+
+test('Unified Ontology Kernel contract: TBox IR, Object Relation, ABox Projection, Reasoning & Metric Projection', () => {
+  const contractPath = path.resolve('tests/fixtures/ontology_kernel_contract.json');
+  const contract = JSON.parse(fs.readFileSync(contractPath, 'utf-8'));
+  const records = contract.records;
+  const exp = contract.expectations;
+
+  // 1) Compiled graph stats & canonical normalization
+  const graph = compileOntologyGraph(records);
+  assert.equal(graph.stats.object_types, exp.object_types);
+  assert.equal(graph.stats.multi_shard_objects, exp.multi_shard_objects);
+  assert.ok(graph.stats.inherited_properties_count >= exp.inherited_properties_min);
+  assert.equal(graph.normalizedTypeById.get('obj_base_doc'), 'entity');
+
+  // Inherited property from subclass_of parent
+  const orderObj = graph.objectTypes.get('obj_order');
+  assert.ok(orderObj);
+  assert.ok(orderObj.properties.some((p) => p.column === 'created_at' && p.inheritedFrom === 'obj_base_doc'));
+
+  // 2) Inverse relation carries reversed join_keys & flipped cardinality
+  const invPlaces = graph.inferredObjectRelations.find(
+    (e) =>
+      e.source === exp.expect_inferred_inverse_join_keys.source &&
+      e.relationType === exp.expect_inferred_inverse_join_keys.relation_type &&
+      e.target === exp.expect_inferred_inverse_join_keys.target
+  );
+  assert.ok(invPlaces);
+  assert.equal(invPlaces.cardinality, exp.expect_inferred_inverse_join_keys.cardinality);
+  assert.equal(invPlaces.joinKeys.length, 1);
+  assert.equal(invPlaces.joinKeys[0].source_table, 'public.customer');
+  assert.equal(invPlaces.joinKeys[0].target_table, 'public.orders_2024');
+
+  // 3) 2-hop property_chain carries executable chainSteps
+  const chainEdge = graph.inferredObjectRelations.find(
+    (e) =>
+      e.source === exp.expect_executable_property_chain.source &&
+      e.relationType === exp.expect_executable_property_chain.relation_type &&
+      e.target === exp.expect_executable_property_chain.target
+  );
+  assert.ok(chainEdge);
+  assert.equal(chainEdge.chainSteps?.length, 2);
+
+  // 4) Subsumption-aware domain/range consistency check passes
+  const cons = checkConsistency(records);
+  assert.equal(cons.consistent, exp.consistent);
+
+  // 5) Diagnostics detect unmapped join key & non-numeric aggregate
+  const diagRecords = {
+    ...records,
+    mappings: [
+      ...records.mappings,
+      { id: 'm_bad_agg', term_id: 'p_ord_no', table: 'public.orders_2024', column: 'order_no', data_type: 'varchar', aggregation_semantics: 'SUM(order_no)' },
+    ],
+    relations: [
+      ...records.relations,
+      {
+        id: 'r_bad_jk',
+        source: 'obj_order',
+        relation_type: 'belongs_to',
+        target: 'obj_customer',
+        join_keys: [{ source_table: 'public.orders_2024', source_column: 'ghost_fk', target_table: 'public.customer', target_column: 'customer_id' }],
+      },
+    ],
+  };
+  const diagCons = checkConsistency(diagRecords);
+  assert.ok(diagCons.issues.some((i) => i.code === 'JOIN_KEY_UNMAPPED'));
+  assert.ok(diagCons.issues.some((i) => i.code === 'AGGREGATE_TYPE_MISMATCH'));
+
+  // 6) findOntologyPaths excludes has_property and exposes kernel inferred edges with provenance
+  const hpPath = findOntologyPaths(records, 'obj_order', 'p_ord_amt');
+  assert.equal(hpPath.join_path_found, false);
+  const infPath = findOntologyPaths(records, 'obj_order', 'obj_city');
+  assert.equal(infPath.join_path_found, true);
+  assert.ok(infPath.paths.some((p) => p.edges.some((e) => e.is_inferred && e.axiom === 'property_chain')));
+  // Explicit path is ranked before inferred path if equal/default
+  const reasonRes = reasonOverOntology(records, { ontologyVersion: 'vk1', query: '订单', source: 'obj_order', target: 'obj_city' });
+  assert.ok(reasonRes.kernel_stats);
+  assert.equal(reasonRes.kernel_stats.object_types, exp.object_types);
+
+  // 7) Executable inverse_of traversal (Customer -[places]-> Order)
+  const invProj = compileObjectProjection(records, {
+    objectId: 'obj_customer',
+    properties: ['customer_id', 'segment'],
+    traverse: [{ relationType: 'places', targetObjectId: 'obj_order', properties: ['order_id', 'amount'] }],
+    limit: 20,
+  });
+  assert.equal(invProj.joins[0].isInferred, true);
+  assert.equal(invProj.joins[0].axiom, 'inverse_of');
+  assert.equal(invProj.joins[0].cardinality, '1:N');
+  assert.ok(invProj.sql.includes('"public"."orders_2024"'));
+
+  // 8) Executable 2-hop property_chain traversal (Order -[ships_from]-> City) + multi-shard UNION ALL
+  const chainProj = compileObjectProjection(records, {
+    objectId: 'obj_order',
+    properties: ['order_id', 'amount'],
+    traverse: [{ relationType: 'ships_from', targetObjectId: 'obj_city', properties: ['city_name'] }],
+    applyLifecycleFilter: true,
+    limit: 20,
+  });
+  assert.equal(chainProj.estimatedJoins, 2);
+  assert.equal(chainProj.joins[0].isInferred, true);
+  assert.equal(chainProj.joins[0].axiom, 'property_chain');
+  assert.ok(chainProj.sql.includes('UNION ALL'));
+  assert.ok(chainProj.sql.includes('"public"."orders_2024"') && chainProj.sql.includes('"public"."orders_2025"'));
+  assert.ok(chainProj.sql.includes('"public"."warehouse"') && chainProj.sql.includes('"public"."city"'));
+  assert.ok(chainProj.sql.includes('ANY($1::text[])'));
+  assert.deepEqual(chainProj.params, [['paid', 'shipped']]);
+
+  // 9) 1:N fan-out warning on SUM(order.amount) when traversing Order -[contains]-> OrderItem
+  const fanOutProj = compileObjectProjection(records, {
+    objectId: 'obj_order',
+    traverse: [{ targetObjectId: 'obj_order_item', properties: [] }],
+    aggregates: [{ function: 'SUM', objectId: 'obj_order', property: 'amount', alias: 'gmv' }],
+    groupBy: [{ objectId: 'obj_order', property: 'order_status' }],
+    limit: 20,
+  });
+  assert.ok(fanOutProj.fanOutWarnings.length >= 1);
+  assert.equal(fanOutProj.fanOutWarnings[0].cardinality, '1:N');
+  assert.ok(fanOutProj.fanOutWarnings[0].distinctHint?.includes('order_no'));
+
+  // 10) metricQuery.compileMetricProjection delegates cleanly through ABox projector
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evo-kernel-metric-'));
+  const prevWs = process.env.EVO_WORKSPACE_PATH;
+  process.env.EVO_WORKSPACE_PATH = tmpDir;
+  try {
+    commitLocalBundle(
+      {
+        terms: records.terms,
+        mappings: records.mappings,
+        relations: records.relations,
+        constraints: records.constraints,
+        evidence: [],
+      },
+      'admin'
+    );
+    const adminUser = {
+      id: 'u_admin',
+      name: 'Admin',
+      role: 'admin',
+      email: 'a@x.com',
+      delegationUid: 'admin',
+      accountType: 'personal',
+      policies: {},
+    } as unknown as ServerUserRecord;
+    const mp = compileMetricProjection(
+      adminUser,
+      {
+        metric_id: 'p_ord_amt',
+        traverse: [{ targetObjectId: 'obj_customer', properties: [] }],
+        group_by: [{ objectId: 'obj_customer', property: 'segment' }],
+        applyLifecycleFilter: true,
+        limit: 15,
+      },
+      { hideDeniedColumns: true, disableSensitiveSamples: true }
+    );
+    assert.equal(mp.metric.id, 'p_ord_amt');
+    assert.ok(mp.projection.sql.includes('SUM('));
+    assert.ok(mp.projection.sql.includes('UNION ALL'));
+    assert.ok(mp.projection.sql.includes('"public"."customer"'));
+  } finally {
+    if (prevWs === undefined) delete process.env.EVO_WORKSPACE_PATH;
+    else process.env.EVO_WORKSPACE_PATH = prevWs;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

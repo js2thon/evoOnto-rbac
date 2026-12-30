@@ -710,11 +710,24 @@ export interface EvoPathResult {
       description?: string;
       cardinality?: string;
       is_default?: boolean;
+      is_inferred?: boolean;
+      axiom?: string;
+      derived_from?: string[];
     }[];
     join_conditions: string[];
     impacted_constraints: Record<string, unknown>[];
   }[];
   hidden_items_for_caller?: number;
+}
+
+export interface EvoKernelStats {
+  terms: number;
+  object_types: number;
+  explicit_object_relations: number;
+  inferred_object_relations: number;
+  executable_object_relations: number;
+  inherited_properties_count: number;
+  multi_shard_objects: number;
 }
 
 export interface EvoReasoningResult {
@@ -735,8 +748,17 @@ export interface EvoReasoningResult {
     conclusions: string[];
     explanation: string;
   }[];
+  axiom_inferences?: {
+    axiom: string;
+    source: string;
+    relation_type: string;
+    target: string;
+    derived_from: string[];
+    explanation: string;
+  }[];
   paths: EvoPathResult | null;
   consistency: EvoConsistencyReport | null;
+  kernel_stats?: EvoKernelStats;
   provenance: {
     ontology_version: string;
     used_terms: string[];

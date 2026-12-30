@@ -1,0 +1,165 @@
+{
+  "description": "Cross-language golden contract vectors verifying parity between server/ontologyKernel.ts and evo-ontology-lite/gateway/ontology_kernel.py",
+  "records": {
+    "terms": [
+      {
+        "id": "obj_base_doc",
+        "name": "单据基类",
+        "type": "business_concept",
+        "canonical_table": "public.base_doc"
+      },
+      {
+        "id": "obj_order",
+        "name": "订单",
+        "type": "entity",
+        "object_kind": "event_fact",
+        "canonical_table": "public.orders_2024",
+        "source_tables": ["public.orders_2024", "public.orders_2025"],
+        "identity": { "primary_keys": ["order_id"], "business_keys": ["order_no"] },
+        "business_lifecycle": {
+          "status_column": "order_status",
+          "states": ["draft", "paid", "shipped", "cancelled"],
+          "active_states": ["paid", "shipped"],
+          "terminal_states": ["cancelled"]
+        }
+      },
+      {
+        "id": "obj_order_item",
+        "name": "订单明细",
+        "type": "entity",
+        "object_kind": "event_fact",
+        "canonical_table": "public.order_item"
+      },
+      {
+        "id": "obj_customer",
+        "name": "客户",
+        "type": "entity",
+        "object_kind": "dimension",
+        "canonical_table": "public.customer"
+      },
+      {
+        "id": "obj_warehouse",
+        "name": "仓库",
+        "type": "entity",
+        "object_kind": "dimension",
+        "canonical_table": "public.warehouse"
+      },
+      {
+        "id": "obj_city",
+        "name": "城市",
+        "type": "entity",
+        "object_kind": "dimension",
+        "canonical_table": "public.city"
+      },
+      { "id": "p_doc_created", "name": "创建时间", "type": "attribute" },
+      { "id": "p_ord_id", "name": "订单ID", "type": "entity_key" },
+      { "id": "p_ord_no", "name": "订单号", "type": "attribute" },
+      { "id": "p_ord_amt", "name": "订单金额", "type": "metric" },
+      { "id": "p_ord_status", "name": "订单状态", "type": "attribute" },
+      { "id": "p_ord_cust", "name": "客户ID", "type": "attribute" },
+      { "id": "p_ord_wh", "name": "仓库ID", "type": "attribute" },
+      { "id": "p_item_id", "name": "明细ID", "type": "entity_key" },
+      { "id": "p_item_ord", "name": "所属订单ID", "type": "attribute" },
+      { "id": "p_item_qty", "name": "数量", "type": "metric" },
+      { "id": "p_cust_id", "name": "客户主键", "type": "entity_key" },
+      { "id": "p_cust_seg", "name": "客户分层", "type": "attribute" },
+      { "id": "p_wh_id", "name": "仓库主键", "type": "entity_key" },
+      { "id": "p_wh_city", "name": "所在城市ID", "type": "attribute" },
+      { "id": "p_city_id", "name": "城市主键", "type": "entity_key" },
+      { "id": "p_city_name", "name": "城市名", "type": "attribute" }
+    ],
+    "mappings": [
+      { "id": "m_doc_created", "term_id": "p_doc_created", "table": "public.base_doc", "column": "created_at", "data_type": "timestamp" },
+      { "id": "m_ord_id", "term_id": "p_ord_id", "table": "public.orders_2024", "column": "order_id", "data_type": "bigint" },
+      { "id": "m_ord_no", "term_id": "p_ord_no", "table": "public.orders_2024", "column": "order_no", "data_type": "varchar" },
+      { "id": "m_ord_amt", "term_id": "p_ord_amt", "table": "public.orders_2024", "column": "amount", "data_type": "numeric", "aggregation_semantics": "SUM(amount)" },
+      { "id": "m_ord_status", "term_id": "p_ord_status", "table": "public.orders_2024", "column": "order_status", "data_type": "varchar" },
+      { "id": "m_ord_cust", "term_id": "p_ord_cust", "table": "public.orders_2024", "column": "customer_id", "data_type": "bigint" },
+      { "id": "m_ord_wh", "term_id": "p_ord_wh", "table": "public.orders_2024", "column": "warehouse_id", "data_type": "bigint" },
+      { "id": "m_item_id", "term_id": "p_item_id", "table": "public.order_item", "column": "item_id", "data_type": "bigint" },
+      { "id": "m_item_ord", "term_id": "p_item_ord", "table": "public.order_item", "column": "order_id", "data_type": "bigint" },
+      { "id": "m_item_qty", "term_id": "p_item_qty", "table": "public.order_item", "column": "qty", "data_type": "int", "aggregation_semantics": "SUM(qty)" },
+      { "id": "m_cust_id", "term_id": "p_cust_id", "table": "public.customer", "column": "customer_id", "data_type": "bigint" },
+      { "id": "m_cust_seg", "term_id": "p_cust_seg", "table": "public.customer", "column": "segment", "data_type": "varchar" },
+      { "id": "m_wh_id", "term_id": "p_wh_id", "table": "public.warehouse", "column": "warehouse_id", "data_type": "bigint" },
+      { "id": "m_wh_city", "term_id": "p_wh_city", "table": "public.warehouse", "column": "city_id", "data_type": "bigint" },
+      { "id": "m_city_id", "term_id": "p_city_id", "table": "public.city", "column": "city_id", "data_type": "bigint" },
+      { "id": "m_city_name", "term_id": "p_city_name", "table": "public.city", "column": "city_name", "data_type": "varchar" }
+    ],
+    "relations": [
+      { "id": "hp_doc_created", "source": "obj_base_doc", "relation_type": "has_property", "target": "p_doc_created" },
+      { "id": "hp_ord_id", "source": "obj_order", "relation_type": "has_property", "target": "p_ord_id" },
+      { "id": "hp_ord_amt", "source": "obj_order", "relation_type": "has_property", "target": "p_ord_amt" },
+      { "id": "r_ord_sub_doc", "source": "obj_order", "relation_type": "subclass_of", "target": "obj_base_doc" },
+      {
+        "id": "r_ord_cust",
+        "source": "obj_order",
+        "relation_type": "belongs_to",
+        "target": "obj_customer",
+        "domain": "obj_base_doc",
+        "range": "entity",
+        "cardinality": "N:1",
+        "inverse_of": "places",
+        "join_keys": [
+          { "source_table": "public.orders_2024", "source_column": "customer_id", "target_table": "public.customer", "target_column": "customer_id" }
+        ]
+      },
+      {
+        "id": "r_item_ord",
+        "source": "obj_order_item",
+        "relation_type": "belongs_to",
+        "target": "obj_order",
+        "domain": "entity",
+        "range": "entity",
+        "cardinality": "N:1",
+        "inverse_of": "contains",
+        "join_keys": [
+          { "source_table": "public.order_item", "source_column": "order_id", "target_table": "public.orders_2024", "target_column": "order_id" }
+        ]
+      },
+      {
+        "id": "r_ord_wh",
+        "source": "obj_order",
+        "relation_type": "stored_in",
+        "target": "obj_warehouse",
+        "cardinality": "N:1",
+        "join_keys": [
+          { "source_table": "public.orders_2024", "source_column": "warehouse_id", "target_table": "public.warehouse", "target_column": "warehouse_id" }
+        ]
+      },
+      {
+        "id": "r_wh_city",
+        "source": "obj_warehouse",
+        "relation_type": "located_in",
+        "target": "obj_city",
+        "cardinality": "N:1",
+        "join_keys": [
+          { "source_table": "public.warehouse", "source_column": "city_id", "target_table": "public.city", "target_column": "city_id" }
+        ]
+      }
+    ],
+    "constraints": [
+      {
+        "id": "pc_ships_from",
+        "property_chain": { "first": "stored_in", "second": "located_in", "implies": "ships_from" }
+      }
+    ]
+  },
+  "expectations": {
+    "object_types": 6,
+    "multi_shard_objects": 1,
+    "inherited_properties_min": 1,
+    "consistent": true,
+    "expect_inferred_inverse_join_keys": {
+      "source": "obj_customer",
+      "relation_type": "places",
+      "target": "obj_order",
+      "cardinality": "1:N"
+    },
+    "expect_executable_property_chain": {
+      "source": "obj_order",
+      "relation_type": "ships_from",
+      "target": "obj_city"
+    }
+  }
+}

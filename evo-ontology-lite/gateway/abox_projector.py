@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Mapping-driven ABox on-demand projection compiler + policy-version-bound LRU/TTL cache.
 
-Implements the lightweight OBDA principle:
-- TBox (ObjectTypes, Properties, Relations, Constraints, Mappings) stays centralized & versioned
-- ABox (business instance rows) stays in source databases and is projected on demand
-- Supports multi-hop traversals, cross-object filters, metric aggregates, dialect-aware placeholders,
-  and tightly scoped mandatory TBox sql_filter constraints separated into sql vs guard_sql
-- Cache keys strictly bind (user_id, role, policy_version, ontology_version, request_hash)
+Connected to the unified typed ontology kernel (`ontology_kernel.py`):
+- Canonical object types & inherited properties from `subclass_of` / `equivalent_class`
+- Multi-shard `source_tables` UNION ALL with all shards registered in active_tables
+- Executable explicit & inferred traversals (inverse_of, symmetric, equivalent_class, 2-hop property_chain)
+- 1:N / N:M aggregate fan-out warnings with identity distinct hints
+- Optional parameterized `business_lifecycle` filtering
+- Tightly scoped mandatory TBox sql_filter constraints separated into sql vs guard_sql
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ import threading
 import time
 from collections import OrderedDict
 from typing import Any
+
+from .ontology_kernel import compile_ontology_graph, flip_cardinality
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _ALLOWED_OPS = frozenset({"=", "!=", ">", ">=", "<", "<=", "IN", "LIKE"})
@@ -55,52 +58,21 @@ def clamp_query_budget(budget: dict[str, Any] | None = None) -> dict[str, int]:
     }
 
 
-def _find_object_term(terms: list[dict[str, Any]], query: str) -> dict[str, Any] | None:
+def _find_kernel_object(graph: dict[str, Any], query: str) -> dict[str, Any] | None:
     ql = str(query or "").strip().lower()
-    for t in terms:
-        if str(t.get("id") or "").lower() == ql:
-            return t
-    for t in terms:
-        if str(t.get("type") or "").lower() == "entity" and str(t.get("name") or "").lower() == ql:
-            return t
-    for t in terms:
-        if str(t.get("type") or "").lower() == "entity":
-            if any(str(a).lower() == ql for a in (t.get("aliases") or [])):
-                return t
+    if not ql:
+        return None
+    objs = graph["object_types"].values()
+    for o in objs:
+        if o["id"].lower() == ql:
+            return o
+    for o in objs:
+        if o["name"].lower() == ql:
+            return o
+    for o in objs:
+        if any(str(a).lower() == ql for a in (o.get("aliases") or [])):
+            return o
     return None
-
-
-def _resolve_object_properties(obj_term: dict[str, Any], records: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
-    obj_id = str(obj_term.get("id") or "")
-    prop_tids = {
-        str(r.get("target") or "")
-        for r in records.get("relations") or []
-        if str(r.get("relation_type") or "").lower() == "has_property" and str(r.get("source") or "") == obj_id
-    }
-    term_by_id = {str(t.get("id") or ""): t for t in records.get("terms") or []}
-    canonical = str(obj_term.get("canonical_table") or "").strip().lower()
-
-    out: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for m in records.get("mappings") or []:
-        tid = str(m.get("term_id") or m.get("target_term") or "")
-        tbl = str(m.get("table") or "").strip()
-        col = str(m.get("column") or "").strip()
-        if not (tbl and col):
-            continue
-        if tid in prop_tids or (canonical and tbl.lower() == canonical):
-            key = f"{tid}|{col.lower()}"
-            if key in seen:
-                continue
-            seen.add(key)
-            t = term_by_id.get(tid) or {}
-            out.append({
-                "term_id": tid,
-                "name": str(t.get("name") or col),
-                "table": tbl,
-                "column": col,
-            })
-    return out
 
 
 def _match_property(props: list[dict[str, Any]], ref: str) -> dict[str, Any] | None:
@@ -117,6 +89,66 @@ def _match_property(props: list[dict[str, Any]], ref: str) -> dict[str, Any] | N
     return None
 
 
+def _is_executable_edge(edge: dict[str, Any]) -> bool:
+    return bool(edge.get("join_keys")) or bool(edge.get("chain_steps") and len(edge["chain_steps"]) >= 2)
+
+
+def _find_traversable_edge(graph: dict[str, Any], from_id: str, hop: dict[str, Any]) -> dict[str, Any] | None:
+    rel_id = str(hop.get("relationId") or hop.get("relation_id") or "").strip()
+    rel_type = str(hop.get("relationType") or hop.get("relation_type") or "").strip().lower()
+    tgt_req = str(hop.get("targetObjectId") or hop.get("target_object_id") or "").strip()
+    tgt_match = _find_kernel_object(graph, tgt_req) if tgt_req else None
+    tgt_id = tgt_match["id"] if tgt_match else tgt_req
+
+    def _matches(e: dict[str, Any], allow_reverse: bool) -> bool:
+        dir_ok = (e["source"] == from_id or e["target"] == from_id) if allow_reverse else (e["source"] == from_id)
+        if not dir_ok:
+            return False
+        if rel_id:
+            if e["id"] == rel_id:
+                return True
+            if e["relation_type"] == rel_id.lower() and (
+                not tgt_id or ((e["source"] == tgt_id or e["target"] == tgt_id) if allow_reverse else (e["target"] == tgt_id))
+            ):
+                return True
+            return False
+        if rel_type and e["relation_type"] != rel_type:
+            return False
+        if tgt_id:
+            if allow_reverse:
+                return (e["source"] == from_id and e["target"] == tgt_id) or (e["target"] == from_id and e["source"] == tgt_id)
+            return e["source"] == from_id and e["target"] == tgt_id
+        return bool(rel_type)
+
+    for e in graph["explicit_object_relations"]:
+        if _matches(e, True):
+            return e
+    for e in graph["inferred_object_relations"]:
+        if _is_executable_edge(e) and e["id"] == rel_id and e["source"] == from_id:
+            return e
+    for e in graph["inferred_object_relations"]:
+        if _is_executable_edge(e) and _matches(e, False):
+            return e
+    return None
+
+
+def _eff_cardinality(edge: dict[str, Any], from_id: str) -> str | None:
+    card = edge.get("cardinality")
+    if not card:
+        return None
+    return card.upper() if edge["source"] == from_id else flip_cardinality(card)
+
+
+def _is_fan_out(card: str | None) -> bool:
+    return bool(card) and card.strip().upper() in {"1:N", "N:M", "M:N"}
+
+
+def _single_on(jk: dict[str, str], from_alias: str, t_alias: str, forward: bool) -> str:
+    if forward:
+        return f"{from_alias}.{_quote_ident(jk['source_column'])} = {t_alias}.{_quote_ident(jk['target_column'])}"
+    return f"{from_alias}.{_quote_ident(jk['target_column'])} = {t_alias}.{_quote_ident(jk['source_column'])}"
+
+
 def compile_object_projection(
     records: dict[str, list[dict[str, Any]]],
     request: dict[str, Any],
@@ -129,17 +161,19 @@ def compile_object_projection(
     budget = clamp_query_budget(request.get("budget"))
     limit = max(1, min(int(request.get("limit", 50)), budget["max_rows"]))
     object_ref = str(request.get("objectId") or request.get("object_id") or "").strip()
+    apply_lc = bool(request.get("applyLifecycleFilter") or request.get("apply_lifecycle_filter"))
 
-    terms = records.get("terms") or []
-    root_obj = _find_object_term(terms, object_ref)
+    graph = compile_ontology_graph(records)
+    root_obj = _find_kernel_object(graph, object_ref)
     if not root_obj:
         raise KeyError(f"未找到或无权访问业务对象: {object_ref}")
-    root_id = str(root_obj.get("id") or "")
-    root_props = _resolve_object_properties(root_obj, records)
-    root_table = str(root_obj.get("canonical_table") or (root_props[0]["table"] if root_props else "")).strip()
+    root_id = root_obj["id"]
+    root_props = list(root_obj["properties"])
+    root_table = str(root_obj["canonical_table"] or (root_props[0]["table"] if root_props else "")).strip()
     if not root_table:
         raise ValueError(f"业务对象 {root_id} 缺少物理表映射")
 
+    source_tables: list[str] = list(root_obj.get("source_tables") or [])
     aggregates = request.get("aggregates") or []
     has_aggregates = bool(aggregates)
     req_props = request.get("properties")
@@ -155,11 +189,14 @@ def compile_object_projection(
     selected: list[dict[str, Any]] = []
     joins: list[dict[str, Any]] = []
     join_sqls: list[str] = []
+    fan_out_warnings: list[dict[str, Any]] = []
     used_aliases: set[str] = set()
     alias_by_obj: dict[str, str] = {root_id: root_alias}
     props_by_obj: dict[str, list[dict[str, Any]]] = {root_id: root_props}
     table_by_obj: dict[str, str] = {root_id: root_table.lower()}
-    active_tables: set[str] = {root_table.lower()}
+    obj_by_id: dict[str, dict[str, Any]] = {root_id: root_obj}
+    active_tables: set[str] = {t.lower() for t in source_tables} if source_tables else {root_table.lower()}
+    shard_cols: set[str] = {p["column"] for p in root_props} if len(source_tables) > 1 else set()
 
     def _next_alias(raw: str) -> str:
         nonlocal alias_seq
@@ -170,71 +207,95 @@ def compile_object_projection(
         used_aliases.add(out_alias)
         return out_alias
 
-    def _add_proj(alias: str, oid: str, tid: str, tbl: str, col: str, talias: str) -> None:
+    def _add_proj(alias: str, oid: str, tid: str, tbl: str, col: str, talias: str, inherited_from: str | None = None) -> None:
         out_alias = _next_alias(alias)
         select_parts.append(f"{talias}.{_quote_ident(col)} AS {_quote_ident(out_alias)}")
-        selected.append({"alias": out_alias, "object_id": oid, "term_id": tid, "table": tbl, "column": col})
+        entry: dict[str, Any] = {"alias": out_alias, "object_id": oid, "term_id": tid, "table": tbl, "column": col}
+        if inherited_from:
+            entry["inherited_from"] = inherited_from
+        selected.append(entry)
 
     for ref in req_props:
         hit = _match_property(root_props, str(ref))
         if not hit:
             raise PermissionError(f"业务对象 {root_id} 不存在或无权访问属性: {ref}")
-        _add_proj(hit["column"], root_id, hit["term_id"], hit["table"], hit["column"], root_alias)
+        _add_proj(hit["column"], root_id, hit["term_id"], hit["table"], hit["column"], root_alias, hit.get("inherited_from"))
 
     estimated_joins = 0
     for hop in request.get("traverse") or []:
         from_ref = str(hop.get("fromObjectId") or hop.get("from_object_id") or "").strip()
-        from_obj = _find_object_term(terms, from_ref) if from_ref else root_obj
-        from_id = str(from_obj.get("id") or "") if from_obj else ""
+        from_obj = _find_kernel_object(graph, from_ref) if from_ref else root_obj
+        from_id = from_obj["id"] if from_obj else ""
         from_alias = alias_by_obj.get(from_id)
         if not from_obj or not from_alias:
             raise ValueError(f"遍历起点对象未挂载或不可访问: {from_ref or root_id}")
 
-        rel_id = str(hop.get("relationId") or hop.get("relation_id") or "").strip()
-        tgt_req = str(hop.get("targetObjectId") or hop.get("target_object_id") or "").strip()
-        tgt_match = _find_object_term(terms, tgt_req) if tgt_req else None
-        tgt_id_norm = str(tgt_match.get("id") or "") if tgt_match else tgt_req
-        rel = None
-        for r in records.get("relations") or []:
-            if rel_id and str(r.get("id") or "") == rel_id:
-                if str(r.get("source") or "") == from_id or str(r.get("target") or "") == from_id:
-                    rel = r
-                    break
-            if not rel_id and tgt_id_norm:
-                rt = str(r.get("relation_type") or "").lower()
-                if rt != "has_property" and (
-                    (str(r.get("source") or "") == from_id and str(r.get("target") or "") == tgt_id_norm)
-                    or (str(r.get("target") or "") == from_id and str(r.get("source") or "") == tgt_id_norm)
-                ):
-                    rel = r
-                    break
-        if not rel:
-            raise PermissionError(f"未找到或无权遍历关系: {rel_id or tgt_req}")
-        rel_src = str(rel.get("source") or "")
-        rel_dst = str(rel.get("target") or "")
-        target_id = rel_dst if rel_src == from_id else rel_src
-        target_obj = _find_object_term(terms, target_id)
+        edge = _find_traversable_edge(graph, from_id, hop)
+        if not edge:
+            raise PermissionError(
+                f"未找到或无权遍历关系: {hop.get('relationId') or hop.get('relation_id') or hop.get('relationType') or hop.get('targetObjectId') or hop.get('target_object_id')}"
+            )
+        target_id = edge["target"] if edge["source"] == from_id else edge["source"]
+        target_obj = _find_kernel_object(graph, target_id)
         if not target_obj:
             raise PermissionError(f"目标业务对象不可访问: {target_id}")
-        target_props = _resolve_object_properties(target_obj, records)
-        target_table = str(target_obj.get("canonical_table") or (target_props[0]["table"] if target_props else "")).strip()
+        target_props = list(target_obj["properties"])
+        target_table = str(target_obj["canonical_table"] or (target_props[0]["table"] if target_props else "")).strip()
         if not target_table:
             raise ValueError(f"目标业务对象 {target_id} 缺少物理表映射")
 
-        join_keys = rel.get("join_keys") or []
-        via_table = str(rel.get("via_table") or "").strip()
         jtype = "INNER" if str(hop.get("joinType") or hop.get("join_type") or "").upper() == "INNER" else "LEFT"
-        hop_cost = 2 if (via_table and len(join_keys) >= 2) else 1
-        if estimated_joins + hop_cost > budget["max_joins"]:
-            raise ValueError(f"查询预算超限：关联跳转总数超出上限 ({budget['max_joins']})")
-
+        eff_card = _eff_cardinality(edge, from_id)
+        prov_meta: dict[str, Any] = (
+            {"is_inferred": True, "axiom": edge.get("axiom"), "derived_from": edge.get("derived_from")}
+            if edge.get("is_inferred")
+            else {}
+        )
         t_alias = f"t{alias_seq}"
         alias_seq += 1
-        if via_table and len(join_keys) >= 2:
+
+        chain_steps = edge.get("chain_steps")
+        join_keys = edge.get("join_keys") or []
+        via_table = str(edge.get("via_table") or "").strip()
+
+        if chain_steps and len(chain_steps) == 2:
+            s1, s2 = chain_steps[0], chain_steps[1]
+            mid_obj = _find_kernel_object(graph, s1["target"])
+            mid_table = str(s1.get("intermediate_table") or (mid_obj or {}).get("canonical_table") or s1["join_keys"][0]["target_table"]).strip()
+            if estimated_joins + 2 > budget["max_joins"]:
+                raise ValueError(f"查询预算超限：关联跳转总数超出上限 ({budget['max_joins']})")
+            m_alias = f"m{alias_seq}"
+            alias_seq += 1
+            jk1, jk2 = s1["join_keys"][0], s2["join_keys"][0]
+            if from_id == root_id and len(source_tables) > 1:
+                shard_cols.add(jk1["source_column"])
+            on1 = _single_on(jk1, from_alias, m_alias, True)
+            on2 = _single_on(jk2, m_alias, t_alias, True)
+            join_sqls.append(f"{jtype} JOIN {_quote_table(mid_table)} {m_alias} ON {on1} {jtype} JOIN {_quote_table(target_table)} {t_alias} ON {on2}")
+            joins.append({
+                "relation_id": edge["id"],
+                "relation_type": edge["relation_type"],
+                "cardinality": eff_card,
+                "source_object_id": from_id,
+                "target_object_id": target_id,
+                "target_table": target_table,
+                "via_table": mid_table,
+                "join_type": jtype,
+                "on": f"{on1} | {on2}",
+                **prov_meta,
+            })
+            active_tables.add(mid_table.lower())
+            estimated_joins += 2
+        elif via_table and len(join_keys) >= 2:
+            if estimated_joins + 2 > budget["max_joins"]:
+                raise ValueError(f"查询预算超限：关联跳转总数超出上限 ({budget['max_joins']})")
             b_alias = f"b{alias_seq}"
             alias_seq += 1
             jk_a, jk_b = join_keys[0], join_keys[1]
-            if rel_src == from_id:
+            forward = edge["source"] == from_id
+            if from_id == root_id and len(source_tables) > 1:
+                shard_cols.add(jk_a["target_column"] if forward else jk_b["target_column"])
+            if forward:
                 on_a = f"{from_alias}.{_quote_ident(jk_a['target_column'])} = {b_alias}.{_quote_ident(jk_a['source_column'])}"
                 on_b = f"{b_alias}.{_quote_ident(jk_b['source_column'])} = {t_alias}.{_quote_ident(jk_b['target_column'])}"
             else:
@@ -242,57 +303,62 @@ def compile_object_projection(
                 on_b = f"{b_alias}.{_quote_ident(jk_a['source_column'])} = {t_alias}.{_quote_ident(jk_a['target_column'])}"
             join_sqls.append(f"{jtype} JOIN {_quote_table(via_table)} {b_alias} ON {on_a} {jtype} JOIN {_quote_table(target_table)} {t_alias} ON {on_b}")
             joins.append({
-                "relation_id": str(rel.get("id") or ""),
-                "relation_type": str(rel.get("relation_type") or "associated_with"),
-                "cardinality": rel.get("cardinality") or "N:M",
+                "relation_id": edge["id"],
+                "relation_type": edge["relation_type"],
+                "cardinality": eff_card or "N:M",
                 "source_object_id": from_id,
                 "target_object_id": target_id,
                 "target_table": target_table,
                 "via_table": via_table,
                 "join_type": jtype,
                 "on": f"{on_a} | {on_b}",
+                **prov_meta,
             })
             active_tables.add(via_table.lower())
             estimated_joins += 2
         elif len(join_keys) >= 1:
+            if estimated_joins + 1 > budget["max_joins"]:
+                raise ValueError(f"查询预算超限：关联跳转总数超出上限 ({budget['max_joins']})")
             jk = join_keys[0]
-            if rel_src == from_id:
-                on_c = f"{from_alias}.{_quote_ident(jk['source_column'])} = {t_alias}.{_quote_ident(jk['target_column'])}"
-            else:
-                on_c = f"{from_alias}.{_quote_ident(jk['target_column'])} = {t_alias}.{_quote_ident(jk['source_column'])}"
+            forward = edge["source"] == from_id
+            if from_id == root_id and len(source_tables) > 1:
+                shard_cols.add(jk["source_column"] if forward else jk["target_column"])
+            on_c = _single_on(jk, from_alias, t_alias, forward)
             join_sqls.append(f"{jtype} JOIN {_quote_table(target_table)} {t_alias} ON {on_c}")
             joins.append({
-                "relation_id": str(rel.get("id") or ""),
-                "relation_type": str(rel.get("relation_type") or "belongs_to"),
-                "cardinality": rel.get("cardinality"),
+                "relation_id": edge["id"],
+                "relation_type": edge["relation_type"],
+                "cardinality": eff_card,
                 "source_object_id": from_id,
                 "target_object_id": target_id,
                 "target_table": target_table,
                 "join_type": jtype,
                 "on": on_c,
+                **prov_meta,
             })
             estimated_joins += 1
         else:
-            raise ValueError(f"关系 {rel.get('id')} 缺少结构化 join_keys")
+            raise ValueError(f"关系 {edge['id']} 缺少结构化 join_keys")
 
         alias_by_obj[target_id] = t_alias
         props_by_obj[target_id] = target_props
         table_by_obj[target_id] = target_table.lower()
+        obj_by_id[target_id] = target_obj
         active_tables.add(target_table.lower())
 
         hop_props = hop.get("properties")
         if hop_props is None:
             hop_props = [] if has_aggregates else [p["column"] for p in target_props[:6]]
-        tgt_prefix = _safe_slug(str(target_obj.get("name") or target_id))[:16]
+        tgt_prefix = _safe_slug(str(target_obj["name"] or target_id))[:16]
         for ref in hop_props:
             hit = _match_property(target_props, str(ref))
             if not hit:
                 raise PermissionError(f"目标对象 {target_id} 不存在或无权访问属性: {ref}")
-            _add_proj(f"{tgt_prefix}_{hit['column']}", target_id, hit["term_id"], hit["table"], hit["column"], t_alias)
+            _add_proj(f"{tgt_prefix}_{hit['column']}", target_id, hit["term_id"], hit["table"], hit["column"], t_alias, hit.get("inherited_from"))
 
     def _resolve_ref(prop_ref: str, obj_ref: str = "") -> tuple[str, str, dict[str, Any]]:
-        obj = _find_object_term(terms, obj_ref) if obj_ref else root_obj
-        oid = str(obj.get("id") or "") if obj else ""
+        obj = _find_kernel_object(graph, obj_ref) if obj_ref else root_obj
+        oid = obj["id"] if obj else ""
         alias = alias_by_obj.get(oid)
         props = props_by_obj.get(oid)
         if not alias or props is None:
@@ -307,8 +373,9 @@ def compile_object_projection(
         oid, talias, prop = _resolve_ref(str(gb.get("property") or ""), str(gb.get("objectId") or gb.get("object_id") or ""))
         group_by_parts.append(f"{talias}.{_quote_ident(prop['column'])}")
         if not any(p["object_id"] == oid and p["column"].lower() == prop["column"].lower() for p in selected):
-            _add_proj(prop["column"], oid, prop["term_id"], prop["table"], prop["column"], talias)
+            _add_proj(prop["column"], oid, prop["term_id"], prop["table"], prop["column"], talias, prop.get("inherited_from"))
 
+    warned_fan_out: set[str] = set()
     for agg in aggregates:
         fn = str(agg.get("function") or "").upper()
         if fn not in _ALLOWED_AGG_FNS:
@@ -322,9 +389,42 @@ def compile_object_projection(
             oid, talias, prop = _resolve_ref(prop_name, str(agg.get("objectId") or agg.get("object_id") or ""))
             out_alias = _next_alias(str(agg.get("alias") or f"{fn.lower()}_{prop['column']}"))
             select_parts.append(f"{fn}({talias}.{_quote_ident(prop['column'])}) AS {_quote_ident(out_alias)}")
-            selected.append({"alias": out_alias, "object_id": oid, "term_id": prop["term_id"], "table": prop["table"], "column": prop["column"], "aggregate": fn})
+            entry: dict[str, Any] = {"alias": out_alias, "object_id": oid, "term_id": prop["term_id"], "table": prop["table"], "column": prop["column"], "aggregate": fn}
+            if prop.get("inherited_from"):
+                entry["inherited_from"] = prop["inherited_from"]
+            selected.append(entry)
+            if fn in ("SUM", "AVG"):
+                for j in joins:
+                    if j["source_object_id"] != oid or not _is_fan_out(j.get("cardinality")):
+                        continue
+                    wk = f"{oid}|{j['relation_id']}"
+                    if wk in warned_fan_out:
+                        continue
+                    warned_fan_out.add(wk)
+                    owner = obj_by_id.get(oid) or {}
+                    ident = owner.get("identity") or {}
+                    pk = (ident.get("business_keys") or ident.get("primary_keys") or [None])[0]
+                    fan_out_warnings.append({
+                        "object_id": oid,
+                        "relation_id": j["relation_id"],
+                        "cardinality": j.get("cardinality") or "1:N",
+                        "distinct_hint": f"COUNT(DISTINCT {alias_by_obj.get(oid)}.{pk})" if pk else None,
+                        "message": f"聚合 {fn}({prop['column']}) 位于 {j.get('cardinality')} 关系 {j['relation_id']} 的“1”端，可能存在行放大（fan-out）重复累加风险。",
+                    })
 
     user_where_clauses: list[str] = []
+
+    def _push_in(talias: str, col: str, vals: list[str], negate: bool = False) -> None:
+        if dialect == "postgres":
+            params.append(vals)
+            expr = f"{talias}.{_quote_ident(col)}::text = ANY(${len(params)}::text[])"
+            user_where_clauses.append(f"NOT ({expr})" if negate else expr)
+        else:
+            ph = "%s" if dialect == "pyformat" else "?"
+            placeholders = ", ".join([ph] * len(vals))
+            params.extend(vals)
+            user_where_clauses.append(f"{talias}.{_quote_ident(col)} {'NOT IN' if negate else 'IN'} ({placeholders})")
+
     for flt in request.get("filters") or []:
         op = str(flt.get("operator") or "=").upper()
         if op not in _ALLOWED_OPS:
@@ -334,18 +434,29 @@ def compile_object_projection(
         if op == "IN":
             if not isinstance(val, list) or not (1 <= len(val) <= 100):
                 raise ValueError("IN 过滤值必须是 1..100 项数组")
-            if dialect == "postgres":
-                params.append([str(v) for v in val])
-                user_where_clauses.append(f"{talias}.{_quote_ident(hit['column'])}::text = ANY(${len(params)}::text[])")
-            else:
-                ph = "%s" if dialect == "pyformat" else "?"
-                placeholders = ", ".join([ph] * len(val))
-                params.extend([str(v) for v in val])
-                user_where_clauses.append(f"{talias}.{_quote_ident(hit['column'])} IN ({placeholders})")
+            _push_in(talias, hit["column"], [str(v) for v in val])
         else:
             params.append(val)
             ph = f"${len(params)}" if dialect == "postgres" else ("%s" if dialect == "pyformat" else "?")
             user_where_clauses.append(f"{talias}.{_quote_ident(hit['column'])} {op} {ph}")
+
+    if apply_lc:
+        for oid, obj in obj_by_id.items():
+            lc = obj.get("business_lifecycle") or {}
+            status_col = str(lc.get("status_column") or lc.get("column") or "").strip()
+            if not status_col or not _SAFE_IDENT_RE.match(status_col):
+                continue
+            talias = alias_by_obj.get(oid)
+            if not talias:
+                continue
+            if oid == root_id and len(source_tables) > 1:
+                shard_cols.add(status_col)
+            active_states = [str(s) for s in (lc.get("active_states") or []) if str(s).strip()]
+            terminal_states = [str(s) for s in (lc.get("terminal_states") or []) if str(s).strip()]
+            if active_states:
+                _push_in(talias, status_col, active_states, negate=False)
+            elif terminal_states:
+                _push_in(talias, status_col, terminal_states, negate=True)
 
     active_obj_ids = set(alias_by_obj.keys())
     active_term_ids = {p["term_id"] for p in selected if p.get("term_id")}
@@ -357,7 +468,6 @@ def compile_object_projection(
             continue
         target = str(c.get("target") or "").strip()
         tbl_raw = str(c.get("table") or "").strip().lower()
-        # Tight scope: MUST match an active object/term OR an active table (never broadcast globally)
         matches_target = bool(target) and (target in active_obj_ids or target in active_term_ids)
         matches_table = bool(tbl_raw) and (tbl_raw in active_tables)
         if not (matches_target or matches_table):
@@ -389,10 +499,16 @@ def compile_object_projection(
         except PermissionError:
             continue
 
+    from_expr = f"{_quote_table(root_table)} {root_alias}"
+    if len(source_tables) > 1 and shard_cols:
+        cols_expr = ", ".join(_quote_ident(c) for c in sorted(shard_cols))
+        union_arms = [f"SELECT {cols_expr} FROM {_quote_table(tbl)}" for tbl in source_tables]
+        from_expr = f"({' UNION ALL '.join(union_arms)}) {root_alias}"
+
     def _build_sql(where_list: list[str]) -> str:
         parts = [
             f"SELECT {', '.join(select_parts)}",
-            f"FROM {_quote_table(root_table)} {root_alias}",
+            f"FROM {from_expr}",
             *join_sqls,
         ]
         if where_list:
@@ -406,15 +522,16 @@ def compile_object_projection(
 
     sql = _build_sql([*user_where_clauses, *constraint_where_clauses])
     guard_sql = _build_sql(user_where_clauses)
-    display_sql = (
-        f"{sql}\n/* TBox 强制约束已注入: {', '.join(c['id'] for c in applied_constraints)} */"
-        if applied_constraints
-        else sql
-    )
+    notes: list[str] = []
+    if applied_constraints:
+        notes.append(f"TBox 强制约束已注入: {', '.join(c['id'] for c in applied_constraints)}")
+    if fan_out_warnings:
+        notes.append(f"聚合行放大警告: {len(fan_out_warnings)} 项")
+    display_sql = f"{sql}\n/* {' | '.join(notes)} */" if notes else sql
 
-    return {
+    result: dict[str, Any] = {
         "object_id": root_id,
-        "object_name": str(root_obj.get("name") or root_id),
+        "object_name": str(root_obj["name"] or root_id),
         "canonical_table": root_table,
         "dialect": dialect,
         "sql": sql,
@@ -424,10 +541,14 @@ def compile_object_projection(
         "selected_projections": selected,
         "joins": joins,
         "applied_constraints": applied_constraints,
+        "fan_out_warnings": fan_out_warnings,
         "estimated_joins": estimated_joins,
         "limit": limit,
         "budget": budget,
     }
+    if len(source_tables) > 1:
+        result["source_tables"] = source_tables
+    return result
 
 
 class PolicyBoundAboxCache:

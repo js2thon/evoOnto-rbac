@@ -1,3 +1,9 @@
+import {
+  compileOntologyGraph,
+  isTypeCompatibleWithSubsumption,
+  type CompiledOntologyGraph,
+} from './ontologyKernel.ts';
+
 export type OntologyRecordsMap = {
   terms: Record<string, unknown>[];
   mappings: Record<string, unknown>[];
@@ -48,6 +54,9 @@ export interface OntologyPathResult {
       direction: 'outbound' | 'inbound';
       cardinality?: string;
       is_default?: boolean;
+      is_inferred?: boolean;
+      axiom?: string;
+      derived_from?: string[];
       connection_condition?: string;
       description?: string;
     }[];
@@ -94,6 +103,7 @@ export interface ReasoningResult {
   triggered_constraints: TriggeredConstraint[];
   rule_inferences: RuleInference[];
   axiom_inferences: AxiomInference[];
+  kernel_stats?: CompiledOntologyGraph['stats'];
   paths: OntologyPathResult | null;
   consistency: ConsistencyReport | null;
   provenance: {
@@ -169,9 +179,9 @@ export function checkConsistency(records: OntologyRecordsMap): ConsistencyReport
   const mappings = records.mappings || [];
   const relations = records.relations || [];
   const constraints = records.constraints || [];
+  const graph = compileOntologyGraph({ terms, mappings, relations, constraints });
 
   const termIds = new Set<string>();
-  const termTypes = new Map<string, string>();
   const issues: ConsistencyIssue[] = [];
 
   for (const t of terms) {
@@ -193,7 +203,6 @@ export function checkConsistency(records: OntologyRecordsMap): ConsistencyReport
       });
     }
     termIds.add(tid);
-    termTypes.set(tid, String(t.type || '').trim().toLowerCase());
   }
 
   const mapOwners = new Map<string, Set<string>>();
@@ -265,20 +274,22 @@ export function checkConsistency(records: OntologyRecordsMap): ConsistencyReport
 
       const dom = String(r.domain || '').trim().toLowerCase();
       const rng = String(r.range || '').trim().toLowerCase();
-      if (dom && termTypes.get(src) && termTypes.get(src) !== dom) {
+      if (dom && !isTypeCompatibleWithSubsumption(graph, src, dom)) {
+        const srcType = String(graph.termById.get(src)?.type || '');
         issues.push({
           code: 'DOMAIN_MISMATCH',
           severity: 'warning',
           target: rid,
-          message: `关系 ${rid} 源术语 ${src} 类型为 ${termTypes.get(src)}，与声明 domain=${dom} 不一致`,
+          message: `关系 ${rid} 源术语 ${src} (${srcType || 'unknown'}) 与声明 domain=${dom} 不兼容`,
         });
       }
-      if (rng && termTypes.get(dst) && termTypes.get(dst) !== rng) {
+      if (rng && !isTypeCompatibleWithSubsumption(graph, dst, rng)) {
+        const dstType = String(graph.termById.get(dst)?.type || '');
         issues.push({
           code: 'RANGE_MISMATCH',
           severity: 'warning',
           target: rid,
-          message: `关系 ${rid} 目标术语 ${dst} 类型为 ${termTypes.get(dst)}，与声明 range=${rng} 不一致`,
+          message: `关系 ${rid} 目标术语 ${dst} (${dstType || 'unknown'}) 与声明 range=${rng} 不兼容`,
         });
       }
     }
@@ -489,6 +500,15 @@ export function checkConsistency(records: OntologyRecordsMap): ConsistencyReport
     }
   }
 
+  for (const diag of graph.diagnostics) {
+    issues.push({
+      code: diag.code,
+      severity: diag.severity,
+      target: diag.target,
+      message: diag.message,
+    });
+  }
+
   const errors = issues.filter((i) => i.severity === 'error').length;
   const warnings = issues.filter((i) => i.severity === 'warning').length;
   const info = issues.filter((i) => i.severity === 'info').length;
@@ -531,17 +551,16 @@ export function findOntologyPaths(
   source: string,
   target: string,
   maxHops = 4,
-  maxPaths = 5
+  maxPaths = 5,
+  options: { includeInferred?: boolean } = {}
 ): OntologyPathResult {
   const terms = records.terms || [];
   const mappings = records.mappings || [];
-  const relations = records.relations || [];
   const constraints = records.constraints || [];
+  const includeInferred = options.includeInferred !== false;
+  const graph = compileOntologyGraph(records, { maxDepth: maxHops });
 
-  const termById = new Map<string, Record<string, unknown>>();
-  for (const t of terms) {
-    if (t.id) termById.set(String(t.id), t);
-  }
+  const termById = graph.termById;
   const mapsByTerm = new Map<string, Record<string, unknown>[]>();
   for (const m of mappings) {
     const tid = String(m.term_id || m.target_term || '').trim();
@@ -551,20 +570,73 @@ export function findOntologyPaths(
     mapsByTerm.set(tid, list);
   }
 
+  type PathEdgeRef = {
+    id: string;
+    relationType: string;
+    cardinality?: string;
+    isDefault?: boolean;
+    connectionCondition?: string;
+    description?: string;
+    isInferred: boolean;
+    axiom?: string;
+    derivedFrom?: string[];
+  };
   const adj = new Map<
     string,
-    { nxt: string; rel: Record<string, unknown>; direction: 'outbound' | 'inbound' }[]
+    { nxt: string; rel: PathEdgeRef; direction: 'outbound' | 'inbound' }[]
   >();
-  for (const r of relations) {
-    const s = String(r.source || r.from_term || '').trim();
-    const t = String(r.target || r.to_term || '').trim();
-    if (!termById.has(s) || !termById.has(t)) continue;
-    const sl = adj.get(s) || [];
-    sl.push({ nxt: t, rel: r, direction: 'outbound' });
-    adj.set(s, sl);
-    const tl = adj.get(t) || [];
-    tl.push({ nxt: s, rel: r, direction: 'inbound' });
-    adj.set(t, tl);
+  const addEdge = (
+    src: string,
+    dst: string,
+    ref: PathEdgeRef,
+    addInbound: boolean
+  ) => {
+    const sl = adj.get(src) || [];
+    sl.push({ nxt: dst, rel: ref, direction: 'outbound' });
+    adj.set(src, sl);
+    if (addInbound) {
+      const tl = adj.get(dst) || [];
+      tl.push({ nxt: src, rel: ref, direction: 'inbound' });
+      adj.set(dst, tl);
+    }
+  };
+
+  for (const e of graph.explicitObjectRelations) {
+    addEdge(
+      e.source,
+      e.target,
+      {
+        id: e.id,
+        relationType: e.relationType,
+        cardinality: e.cardinality,
+        isDefault: e.isDefault,
+        connectionCondition: e.connectionCondition,
+        description: e.raw?.description ? String(e.raw.description) : undefined,
+        isInferred: false,
+      },
+      true
+    );
+  }
+  if (includeInferred) {
+    for (const e of graph.inferredObjectRelations) {
+      if (e.axiom === 'transitive' || e.relationType === 'disjoint_with') continue;
+      addEdge(
+        e.source,
+        e.target,
+        {
+          id: e.id,
+          relationType: e.relationType,
+          cardinality: e.cardinality,
+          isDefault: false,
+          connectionCondition: e.connectionCondition,
+          description: e.explanation,
+          isInferred: true,
+          axiom: e.axiom,
+          derivedFrom: e.derivedFrom,
+        },
+        false
+      );
+    }
   }
 
   const srcIds = resolveTermIds(source, terms);
@@ -583,13 +655,18 @@ export function findOntologyPaths(
   const queue: {
     cur: string;
     nodes: string[];
-    edges: { rel: Record<string, unknown>; direction: 'outbound' | 'inbound' }[];
+    edges: { rel: PathEdgeRef; direction: 'outbound' | 'inbound' }[];
   }[] = srcIds.map((id) => ({ cur: id, nodes: [id], edges: [] }));
 
   const paths: OntologyPathResult['paths'] = [];
-  while (queue.length > 0 && paths.length < maxPaths) {
+  const seenSig = new Set<string>();
+  const collectLimit = Math.max(maxPaths * 2, 10);
+  while (queue.length > 0 && paths.length < collectLimit) {
     const item = queue.shift()!;
     if (dstSet.has(item.cur) && item.edges.length > 0) {
+      const sig = `${item.nodes.join('>')}::${item.edges.map((e) => e.rel.id).join(',')}`;
+      if (seenSig.has(sig)) continue;
+      seenSig.add(sig);
       const nodeSet = new Set(item.nodes);
       const impacted = constraints.filter(
         (c) =>
@@ -598,7 +675,7 @@ export function findOntologyPaths(
       );
       paths.push({
         hops: item.edges.length,
-        is_default: item.edges.every((e) => e.rel.is_default === true),
+        is_default: item.edges.every((e) => e.rel.isDefault === true),
         nodes: item.nodes.map((nid) => ({
           id: nid,
           name: String(termById.get(nid)?.name || nid),
@@ -611,18 +688,19 @@ export function findOntologyPaths(
           ).sort(),
         })),
         edges: item.edges.map((e) => ({
-          id: String(e.rel.id || ''),
-          relation_type: String(e.rel.relation_type || 'related_to'),
+          id: e.rel.id,
+          relation_type: e.rel.relationType,
           direction: e.direction,
-          cardinality: e.rel.cardinality ? String(e.rel.cardinality) : undefined,
-          is_default: e.rel.is_default === true ? true : undefined,
-          connection_condition: e.rel.connection_condition
-            ? String(e.rel.connection_condition)
-            : undefined,
-          description: e.rel.description ? String(e.rel.description) : undefined,
+          cardinality: e.rel.cardinality,
+          is_default: e.rel.isDefault ? true : undefined,
+          connection_condition: e.rel.connectionCondition,
+          description: e.rel.description,
+          is_inferred: e.rel.isInferred ? true : undefined,
+          axiom: e.rel.axiom,
+          derived_from: e.rel.derivedFrom,
         })),
         join_conditions: item.edges
-          .map((e) => String(e.rel.connection_condition || '').trim())
+          .map((e) => String(e.rel.connectionCondition || '').trim())
           .filter(Boolean),
         impacted_constraints: impacted,
       });
@@ -641,12 +719,18 @@ export function findOntologyPaths(
 
   paths.sort((a, b) => {
     if (Boolean(a.is_default) !== Boolean(b.is_default)) return a.is_default ? -1 : 1;
+    const aInf = a.edges.some((e) => e.is_inferred) ? 1 : 0;
+    const bInf = b.edges.some((e) => e.is_inferred) ? 1 : 0;
+    if (aInf !== bInf) return aInf - bInf;
     return a.hops - b.hops;
   });
-  const minHops = paths.length > 0 ? paths[0].hops : 0;
-  const tiedShortest = paths.filter((p) => p.hops === minHops).length;
+  const trimmed = paths.slice(0, maxPaths);
+  const minHops = trimmed.length > 0 ? trimmed[0].hops : 0;
+  const tiedShortest = trimmed.filter(
+    (p) => p.hops === minHops && !p.edges.some((e) => e.is_inferred)
+  ).length;
   const ambiguityWarning =
-    tiedShortest > 1 && !paths[0].is_default
+    tiedShortest > 1 && !trimmed[0].is_default
       ? `发现 ${tiedShortest} 条等价最短连接路径（未标记默认路径），请结合业务语义显式选择关系或标记 is_default。`
       : undefined;
 
@@ -655,9 +739,9 @@ export function findOntologyPaths(
     target,
     source_term_ids: srcIds,
     target_term_ids: Array.from(dstSet).sort(),
-    join_path_found: paths.length > 0,
+    join_path_found: trimmed.length > 0,
     ambiguity_warning: ambiguityWarning,
-    paths,
+    paths: trimmed,
   };
 }
 
@@ -774,201 +858,15 @@ export function inferAxioms(
   maxDepth = 4,
   maxInferences = 100
 ): AxiomInference[] {
-  const terms = records.terms || [];
-  const relations = records.relations || [];
-  const constraints = records.constraints || [];
-  const termIds = new Set<string>(
-    terms.map((t) => String(t.id || '').trim()).filter(Boolean)
-  );
-
-  const explicitTriples = new Set<string>();
-  const inferredKeys = new Set<string>();
-  const out: AxiomInference[] = [];
-
-  type RelEdge = { id: string; src: string; rtype: string; dst: string; raw: Record<string, unknown> };
-  const validEdges: RelEdge[] = [];
-  for (const r of relations) {
-    const src = String(r.source || r.from_term || '').trim();
-    const dst = String(r.target || r.to_term || '').trim();
-    const rtype = String(r.relation_type || 'related_to').trim().toLowerCase();
-    const id = String(r.id || `${src}_${rtype}_${dst}`).trim();
-    if (!termIds.has(src) || !termIds.has(dst)) continue;
-    explicitTriples.add(`${src}||${rtype}||${dst}`);
-    validEdges.push({ id, src, rtype, dst, raw: r });
-  }
-
-  const pushInference = (item: AxiomInference) => {
-    if (out.length >= maxInferences) return;
-    if (item.source === item.target && item.axiom !== 'symmetric') return;
-    const key = `${item.source}||${item.relation_type}||${item.target}`;
-    if (explicitTriples.has(key) || inferredKeys.has(key)) return;
-    inferredKeys.add(key);
-    out.push(item);
-  };
-
-  // 1) Inverse & Symmetric axioms
-  for (const e of validEdges) {
-    const declaredInverse = String(e.raw.inverse_of || '').trim().toLowerCase();
-    const invPred = declaredInverse || BUILTIN_INVERSES[e.rtype] || '';
-    if (invPred && e.src !== e.dst) {
-      pushInference({
-        axiom: 'inverse_of',
-        source: e.dst,
-        relation_type: invPred,
-        target: e.src,
-        derived_from: [e.id],
-        explanation: `由逆关系公理 ${e.rtype} ↔ ${invPred} 推导`,
-      });
-    }
-    if (
-      (e.raw.is_symmetric === true || SYMMETRIC_TYPES.has(e.rtype)) &&
-      e.src !== e.dst
-    ) {
-      pushInference({
-        axiom: 'symmetric',
-        source: e.dst,
-        relation_type: e.rtype,
-        target: e.src,
-        derived_from: [e.id],
-        explanation: `由对称关系公理 ${e.rtype} 推导`,
-      });
-    }
-  }
-
-  // 2) Equivalent-class transfer
-  const eqAdj = new Map<string, { peer: string; id: string }[]>();
-  for (const e of validEdges) {
-    if (!EQUIVALENT_TYPES.has(e.rtype) || e.src === e.dst) continue;
-    const la = eqAdj.get(e.src) || [];
-    la.push({ peer: e.dst, id: e.id });
-    eqAdj.set(e.src, la);
-    const lb = eqAdj.get(e.dst) || [];
-    lb.push({ peer: e.src, id: e.id });
-    eqAdj.set(e.dst, lb);
-  }
-  if (eqAdj.size > 0) {
-    for (const e of validEdges) {
-      if (EQUIVALENT_TYPES.has(e.rtype)) continue;
-      for (const eq of eqAdj.get(e.src) || []) {
-        if (eq.peer !== e.dst) {
-          pushInference({
-            axiom: 'equivalent_class',
-            source: eq.peer,
-            relation_type: e.rtype,
-            target: e.dst,
-            derived_from: [eq.id, e.id],
-            explanation: `由等价类 ${eq.peer} ≡ ${e.src} 迁移关系 ${e.rtype}`,
-          });
-        }
-      }
-      for (const eq of eqAdj.get(e.dst) || []) {
-        if (e.src !== eq.peer) {
-          pushInference({
-            axiom: 'equivalent_class',
-            source: e.src,
-            relation_type: e.rtype,
-            target: eq.peer,
-            derived_from: [e.id, eq.id],
-            explanation: `由等价类 ${e.dst} ≡ ${eq.peer} 迁移关系 ${e.rtype}`,
-          });
-        }
-      }
-    }
-  }
-
-  // 3) Bounded transitive closure
-  const depthLimit = Math.max(2, Math.min(Math.floor(maxDepth || 4), 6));
-  const transByPred = new Map<string, Map<string, { dst: string; id: string }[]>>();
-  for (const e of validEdges) {
-    if (e.raw.is_transitive !== true && !TRANSITIVE_TYPES.has(e.rtype)) continue;
-    const predMap = transByPred.get(e.rtype) || new Map();
-    const list = predMap.get(e.src) || [];
-    list.push({ dst: e.dst, id: e.id });
-    predMap.set(e.src, list);
-    transByPred.set(e.rtype, predMap);
-  }
-  for (const [pred, adjMap] of transByPred.entries()) {
-    for (const start of Array.from(adjMap.keys()).sort()) {
-      const visited = new Set<string>([start]);
-      const queue: { cur: string; depth: number; via: string[] }[] = [
-        { cur: start, depth: 0, via: [] },
-      ];
-      while (queue.length > 0 && out.length < maxInferences) {
-        const node = queue.shift()!;
-        if (node.depth >= depthLimit) continue;
-        for (const nxt of adjMap.get(node.cur) || []) {
-          if (visited.has(nxt.dst)) continue;
-          visited.add(nxt.dst);
-          const via = [...node.via, nxt.id];
-          if (node.depth >= 1) {
-            pushInference({
-              axiom: 'transitive',
-              source: start,
-              relation_type: pred,
-              target: nxt.dst,
-              derived_from: via,
-              explanation: `由传递公理 ${pred}（${via.length} 跳）推导`,
-            });
-          }
-          queue.push({ cur: nxt.dst, depth: node.depth + 1, via });
-        }
-      }
-    }
-  }
-
-  // 4) Two-hop property chains (from constraints.property_chain or relation.property_chain)
-  const chains: { first: string; second: string; implies: string; ruleId: string }[] = [];
-  for (const c of constraints) {
-    const pc = c.property_chain as
-      | { first?: string; second?: string; implies?: string }
-      | undefined;
-    if (pc && pc.first && pc.second && pc.implies) {
-      chains.push({
-        first: String(pc.first).trim().toLowerCase(),
-        second: String(pc.second).trim().toLowerCase(),
-        implies: String(pc.implies).trim().toLowerCase(),
-        ruleId: String(c.id || 'property_chain'),
-      });
-    }
-  }
-  for (const e of validEdges) {
-    const rawChain = e.raw.property_chain;
-    if (Array.isArray(rawChain) && rawChain.length === 2) {
-      chains.push({
-        first: String(rawChain[0]).trim().toLowerCase(),
-        second: String(rawChain[1]).trim().toLowerCase(),
-        implies: e.rtype,
-        ruleId: e.id,
-      });
-    }
-  }
-  if (chains.length > 0) {
-    const edgesByPred = new Map<string, RelEdge[]>();
-    for (const e of validEdges) {
-      const list = edgesByPred.get(e.rtype) || [];
-      list.push(e);
-      edgesByPred.set(e.rtype, list);
-    }
-    for (const ch of chains) {
-      const firstEdges = edgesByPred.get(ch.first) || [];
-      const secondEdges = edgesByPred.get(ch.second) || [];
-      for (const e1 of firstEdges) {
-        for (const e2 of secondEdges) {
-          if (e1.dst !== e2.src || e1.src === e2.dst) continue;
-          pushInference({
-            axiom: 'property_chain',
-            source: e1.src,
-            relation_type: ch.implies,
-            target: e2.dst,
-            derived_from: [ch.ruleId, e1.id, e2.id],
-            explanation: `由属性链 ${ch.first} ∘ ${ch.second} ⇒ ${ch.implies} 推导`,
-          });
-        }
-      }
-    }
-  }
-
-  return out;
+  const graph = compileOntologyGraph(records, { maxDepth, maxInferences });
+  return graph.inferredObjectRelations.map((e) => ({
+    axiom: e.axiom || 'inverse_of',
+    source: e.source,
+    relation_type: e.relationType,
+    target: e.target,
+    derived_from: e.derivedFrom,
+    explanation: e.explanation || `由公理 ${e.axiom || 'rule'} 推导`,
+  }));
 }
 
 export function reasonOverOntology(
@@ -986,6 +884,7 @@ export function reasonOverOntology(
   const query = String(options.query || '').trim();
   const qTokens = tokenize(query);
   const terms = records.terms || [];
+  const graph = compileOntologyGraph(records, { maxDepth: options.maxHops ?? 4 });
   const matchedIds = new Set<string>();
 
   for (const t of terms) {
@@ -1025,7 +924,14 @@ export function reasonOverOntology(
     records,
     options.facts !== undefined ? options.facts : Array.from(qTokens)
   );
-  const axiomInferences = inferAxioms(records, options.maxHops ?? 4);
+  const axiomInferences: AxiomInference[] = graph.inferredObjectRelations.map((e) => ({
+    axiom: e.axiom || 'inverse_of',
+    source: e.source,
+    relation_type: e.relationType,
+    target: e.target,
+    derived_from: e.derivedFrom,
+    explanation: e.explanation || `由公理 ${e.axiom || 'rule'} 推导`,
+  }));
   const consistency = options.includeConsistency !== false ? checkConsistency(records) : null;
 
   const usedRelations = Array.from(
@@ -1044,6 +950,7 @@ export function reasonOverOntology(
     axiom_inferences: axiomInferences,
     paths,
     consistency,
+    kernel_stats: graph.stats,
     provenance: {
       ontology_version: options.ontologyVersion,
       used_terms: Array.from(matchedIds).sort(),

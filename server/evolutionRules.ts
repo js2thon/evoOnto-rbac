@@ -167,7 +167,8 @@ export function proposeEvolutionFromTrajectories(
       record: {
         id: `term_evo_${slug(phrase)}`,
         name: phrase,
-        type: 'business_concept',
+        type: 'entity',
+        object_kind: 'entity',
         definition: `由查询轨迹高频未命中/澄清（${cnt} 次）挖掘的候选业务术语，请管理员补充物理映射。`,
         scope: 'global',
         aliases: [phrase],

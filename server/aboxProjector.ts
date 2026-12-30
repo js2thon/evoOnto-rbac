@@ -1,4 +1,12 @@
 import { clampQueryBudget, type QueryBudget } from './aboxCache.ts';
+import {
+  compileOntologyGraph,
+  flipCardinality,
+  type CompiledOntologyGraph,
+  type KernelObjectType,
+  type KernelRelationEdge,
+  type StructuredJoinKey,
+} from './ontologyKernel.ts';
 
 export type AboxFilterOp = '=' | '!=' | '>' | '>=' | '<' | '<=' | 'IN' | 'LIKE';
 export type AboxSqlDialect = 'postgres' | 'pyformat' | 'sqlite';
@@ -14,6 +22,7 @@ export interface AboxFilterInput {
 export interface AboxTraverseInput {
   fromObjectId?: string;
   relationId?: string;
+  relationType?: string;
   targetObjectId?: string;
   properties?: string[];
   joinType?: 'LEFT' | 'INNER';
@@ -48,6 +57,7 @@ export interface AboxProjectRequest {
   limit?: number;
   budget?: Partial<QueryBudget>;
   dialect?: AboxSqlDialect;
+  applyLifecycleFilter?: boolean;
 }
 
 export interface AboxRecordsInput {
@@ -64,10 +74,19 @@ export interface AppliedTrustedConstraint {
   scope?: string;
 }
 
+export interface FanOutWarning {
+  objectId: string;
+  relationId: string;
+  cardinality: string;
+  message: string;
+  distinctHint?: string;
+}
+
 export interface CompiledAboxProjection {
   objectId: string;
   objectName: string;
   canonicalTable: string;
+  sourceTables?: string[];
   dialect: AboxSqlDialect;
   sql: string;
   guardSql: string;
@@ -80,6 +99,7 @@ export interface CompiledAboxProjection {
     table: string;
     column: string;
     aggregate?: AboxAggFn;
+    inheritedFrom?: string;
   }[];
   joins: {
     relationId: string;
@@ -91,8 +111,12 @@ export interface CompiledAboxProjection {
     viaTable?: string;
     joinType: 'LEFT' | 'INNER';
     on: string;
+    isInferred?: boolean;
+    axiom?: string;
+    derivedFrom?: string[];
   }[];
   appliedConstraints: AppliedTrustedConstraint[];
+  fanOutWarnings: FanOutWarning[];
   estimatedJoins: number;
   limit: number;
   budget: QueryBudget;
@@ -122,19 +146,19 @@ function safeSlug(v: string): string {
   return String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'col';
 }
 
-function findObjectTerm(terms: Record<string, unknown>[], query: string): Record<string, unknown> | undefined {
-  const q = String(query || '').trim();
-  const ql = q.toLowerCase();
-  return (
-    terms.find((t) => String(t.id || '').toLowerCase() === ql) ||
-    terms.find((t) => String(t.type || '').toLowerCase() === 'entity' && String(t.name || '').toLowerCase() === ql) ||
-    terms.find(
-      (t) =>
-        String(t.type || '').toLowerCase() === 'entity' &&
-        Array.isArray(t.aliases) &&
-        t.aliases.some((a) => String(a).toLowerCase() === ql)
-    )
-  );
+function findKernelObject(graph: CompiledOntologyGraph, query: string): KernelObjectType | undefined {
+  const ql = String(query || '').trim().toLowerCase();
+  if (!ql) return undefined;
+  for (const obj of graph.objectTypes.values()) {
+    if (obj.id.toLowerCase() === ql) return obj;
+  }
+  for (const obj of graph.objectTypes.values()) {
+    if (obj.name.toLowerCase() === ql) return obj;
+  }
+  for (const obj of graph.objectTypes.values()) {
+    if (obj.aliases.some((a) => a.toLowerCase() === ql)) return obj;
+  }
+  return undefined;
 }
 
 interface ResolvedProperty {
@@ -142,46 +166,17 @@ interface ResolvedProperty {
   name: string;
   table: string;
   column: string;
+  inheritedFrom?: string;
 }
 
-function resolveObjectProperties(
-  objTerm: Record<string, unknown>,
-  records: AboxRecordsInput
-): ResolvedProperty[] {
-  const objId = String(objTerm.id || '');
-  const propTermIds = new Set(
-    records.relations
-      .filter(
-        (r) =>
-          String(r.relation_type || '').toLowerCase() === 'has_property' &&
-          String(r.source || '') === objId
-      )
-      .map((r) => String(r.target || ''))
-  );
-  const termById = new Map(records.terms.map((t) => [String(t.id || ''), t]));
-  const canonical = String(objTerm.canonical_table || '').trim().toLowerCase();
-
-  const out: ResolvedProperty[] = [];
-  const seen = new Set<string>();
-  for (const m of records.mappings) {
-    const tid = String(m.term_id || m.target_term || '');
-    const tbl = String(m.table || '').trim();
-    const col = String(m.column || '').trim();
-    if (!tbl || !col) continue;
-    const isLinked = propTermIds.has(tid) || (canonical && tbl.toLowerCase() === canonical);
-    if (!isLinked) continue;
-    const key = `${tid}|${col.toLowerCase()}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const term = termById.get(tid);
-    out.push({
-      termId: tid,
-      name: String(term?.name || col),
-      table: tbl,
-      column: col,
-    });
-  }
-  return out;
+function resolveObjectProperties(obj: KernelObjectType): ResolvedProperty[] {
+  return obj.properties.map((p) => ({
+    termId: p.termId,
+    name: p.name,
+    table: p.table,
+    column: p.column,
+    inheritedFrom: p.inheritedFrom,
+  }));
 }
 
 function matchProperty(props: ResolvedProperty[], ref: string): ResolvedProperty | undefined {
@@ -193,14 +188,83 @@ function matchProperty(props: ResolvedProperty[], ref: string): ResolvedProperty
   );
 }
 
+function isExecutableEdge(edge: KernelRelationEdge): boolean {
+  return edge.joinKeys.length > 0 || Boolean(edge.chainSteps && edge.chainSteps.length >= 2);
+}
+
+function findTraversableEdge(
+  graph: CompiledOntologyGraph,
+  fromId: string,
+  hop: AboxTraverseInput
+): KernelRelationEdge | undefined {
+  const relId = String(hop.relationId || '').trim();
+  const relType = String(hop.relationType || '').trim().toLowerCase();
+  const tgtMatch = hop.targetObjectId ? findKernelObject(graph, hop.targetObjectId) : undefined;
+  const tgtId = tgtMatch ? tgtMatch.id : String(hop.targetObjectId || '').trim();
+
+  const matchesEdge = (e: KernelRelationEdge, allowReverse: boolean): boolean => {
+    const dirOk = allowReverse ? e.source === fromId || e.target === fromId : e.source === fromId;
+    if (!dirOk) return false;
+    if (relId) {
+      if (e.id === relId) return true;
+      if (e.relationType === relId.toLowerCase() && (!tgtId || (allowReverse ? (e.source === tgtId || e.target === tgtId) : e.target === tgtId))) {
+        return true;
+      }
+      return false;
+    }
+    if (relType && e.relationType !== relType) return false;
+    if (tgtId) {
+      return allowReverse
+        ? (e.source === fromId && e.target === tgtId) || (e.target === fromId && e.source === tgtId)
+        : e.source === fromId && e.target === tgtId;
+    }
+    return Boolean(relType);
+  };
+
+  // Prefer explicit object relations first (never includes has_property)
+  const explicitHit = graph.explicitObjectRelations.find((e) => matchesEdge(e, true));
+  if (explicitHit) return explicitHit;
+
+  // Fall back to kernel-inferred executable relations (inverse_of, symmetric, equivalent_class, property_chain)
+  const exactInfHit = graph.inferredObjectRelations.find(
+    (e) => isExecutableEdge(e) && e.id === relId && e.source === fromId
+  );
+  if (exactInfHit) return exactInfHit;
+  return graph.inferredObjectRelations.find((e) => isExecutableEdge(e) && matchesEdge(e, false));
+}
+
+function effectiveJoinCardinality(edge: KernelRelationEdge, fromId: string): string | undefined {
+  if (!edge.cardinality) return undefined;
+  return edge.source === fromId ? edge.cardinality.toUpperCase() : flipCardinality(edge.cardinality);
+}
+
+function isFanOutCardinality(card?: string): boolean {
+  if (!card) return false;
+  const c = card.trim().toUpperCase();
+  return c === '1:N' || c === 'N:M' || c === 'M:N';
+}
+
+function buildSingleHopOn(
+  jk: StructuredJoinKey,
+  fromAlias: string,
+  tAlias: string,
+  forward: boolean
+): string {
+  return forward
+    ? `${fromAlias}.${quoteIdent(jk.source_column)} = ${tAlias}.${quoteIdent(jk.target_column)}`
+    : `${fromAlias}.${quoteIdent(jk.target_column)} = ${tAlias}.${quoteIdent(jk.source_column)}`;
+}
+
 /**
  * Compile a mapping-driven object-level ABox projection into parameterized read-only SQL.
- * Supports:
- * - Multi-hop object traversals (fromObjectId -> targetObjectId, 1:1, N:1, 1:N, N:M via_table)
- * - Cross-object parameterized filters & ordering
- * - Declarative metric aggregations (COUNT/SUM/AVG/MIN/MAX + GROUP BY)
+ * Backed by the unified compiled ontology kernel:
+ * - Supports canonical object types (`entity`, `business_concept`, `class`, `object_type`)
+ * - Inherits properties from `subclass_of` / `equivalent_class`
+ * - Multi-shard `source_tables` UNION ALL with every shard registered in activeTables
+ * - Multi-hop explicit AND inferred traversals (inverse_of, symmetric, equivalent_class, 2-hop property_chain)
+ * - 1:N / N:M aggregate fan-out warnings with identity distinct hints
+ * - Optional parameterized `business_lifecycle` filtering
  * - Tightly scoped mandatory TBox sql_filter constraints separated into sql vs guardSql
- * - Dialect-aware parameterization (postgres ANY($N::text[]), pyformat %s, sqlite ?)
  */
 export function compileObjectProjection(
   records: AboxRecordsInput,
@@ -212,15 +276,16 @@ export function compileObjectProjection(
   const budget = clampQueryBudget(request.budget);
   const limit = Math.max(1, Math.min(Math.floor(Number(request.limit ?? 50)), budget.maxRows));
 
-  const rootObj = findObjectTerm(records.terms, request.objectId);
+  const graph = compileOntologyGraph(records);
+  const rootObj = findKernelObject(graph, request.objectId);
   if (!rootObj) {
     const err = new Error(`未找到或无权访问业务对象: ${request.objectId}`) as Error & { status?: number };
     err.status = 404;
     throw err;
   }
-  const rootId = String(rootObj.id || '');
-  const rootProps = resolveObjectProperties(rootObj, records);
-  const rootTable = String(rootObj.canonical_table || rootProps[0]?.table || '').trim();
+  const rootId = rootObj.id;
+  const rootProps = resolveObjectProperties(rootObj);
+  const rootTable = String(rootObj.canonicalTable || rootProps[0]?.table || '').trim();
   if (!rootTable) {
     const err = new Error(`业务对象 ${rootId} 缺少物理表映射（canonical_table）`) as Error & { status?: number };
     err.status = 400;
@@ -233,10 +298,17 @@ export function compileObjectProjection(
   const selectParts: string[] = [];
   const selectedProjections: CompiledAboxProjection['selectedProjections'] = [];
   const joins: CompiledAboxProjection['joins'] = [];
+  const joinSqls: string[] = [];
+  const fanOutWarnings: FanOutWarning[] = [];
   const aliasByObjId = new Map<string, string>([[rootId, rootAlias]]);
   const propsByObjId = new Map<string, ResolvedProperty[]>([[rootId, rootProps]]);
   const tableByObjId = new Map<string, string>([[rootId, rootTable.toLowerCase()]]);
-  const activeTables = new Set<string>([rootTable.toLowerCase()]);
+  const objById = new Map<string, KernelObjectType>([[rootId, rootObj]]);
+  const activeTables = new Set<string>(
+    rootObj.sourceTables.length > 0
+      ? rootObj.sourceTables.map((t) => t.toLowerCase())
+      : [rootTable.toLowerCase()]
+  );
 
   const hasAggregates = Array.isArray(request.aggregates) && request.aggregates.length > 0;
   const reqRootProps =
@@ -267,11 +339,19 @@ export function compileObjectProjection(
     termId: string,
     table: string,
     column: string,
-    tableAlias: string
+    tableAlias: string,
+    inheritedFrom?: string
   ) => {
     const outAlias = nextAlias(alias);
     selectParts.push(`${tableAlias}.${quoteIdent(column)} AS ${quoteIdent(outAlias)}`);
-    selectedProjections.push({ alias: outAlias, objectId: objId, termId, table, column });
+    selectedProjections.push({
+      alias: outAlias,
+      objectId: objId,
+      termId,
+      table,
+      column,
+      ...(inheritedFrom ? { inheritedFrom } : {}),
+    });
   };
 
   for (const ref of reqRootProps) {
@@ -281,14 +361,20 @@ export function compileObjectProjection(
       err.status = 403;
       throw err;
     }
-    addProjection(hit.column, rootId, hit.termId, hit.table, hit.column, rootAlias);
+    addProjection(hit.column, rootId, hit.termId, hit.table, hit.column, rootAlias, hit.inheritedFrom);
   }
 
-  // Handle relation traversals (supports multi-hop via fromObjectId!)
+  // Track shard union columns for multi-shard root objects
+  const shardNeededCols = new Set<string>();
+  if (rootObj.sourceTables.length > 1) {
+    for (const p of rootProps) shardNeededCols.add(p.column);
+  }
+
+  // Handle relation traversals (explicit + kernel-inferred inverse/symmetric/equivalent/2-hop property_chain)
   let estimatedJoins = 0;
   for (const hop of request.traverse || []) {
-    const fromObj = hop.fromObjectId ? findObjectTerm(records.terms, hop.fromObjectId) : rootObj;
-    const fromId = fromObj ? String(fromObj.id || '') : '';
+    const fromObj = hop.fromObjectId ? findKernelObject(graph, hop.fromObjectId) : rootObj;
+    const fromId = fromObj ? fromObj.id : '';
     const fromAlias = aliasByObjId.get(fromId);
     if (!fromObj || !fromAlias) {
       const err = new Error(`遍历起点对象未挂载或不可访问: ${hop.fromObjectId || rootId}`) as Error & { status?: number };
@@ -296,105 +382,131 @@ export function compileObjectProjection(
       throw err;
     }
 
-    const rel = records.relations.find((r) => {
-      if (hop.relationId && String(r.id || '') === hop.relationId) {
-        const s = String(r.source || '');
-        const d = String(r.target || '');
-        return s === fromId || d === fromId;
-      }
-      if (!hop.relationId && hop.targetObjectId) {
-        const targetMatch = findObjectTerm(records.terms, hop.targetObjectId);
-        const tgtId = targetMatch ? String(targetMatch.id || '') : hop.targetObjectId;
-        const src = String(r.source || '');
-        const dst = String(r.target || '');
-        const rt = String(r.relation_type || '').toLowerCase();
-        return rt !== 'has_property' && ((src === fromId && dst === tgtId) || (dst === fromId && src === tgtId));
-      }
-      return false;
-    });
-    if (!rel) {
-      const err = new Error(`未找到或无权遍历关系: ${hop.relationId || hop.targetObjectId}`) as Error & { status?: number };
+    const edge = findTraversableEdge(graph, fromId, hop);
+    if (!edge) {
+      const err = new Error(`未找到或无权遍历关系: ${hop.relationId || hop.relationType || hop.targetObjectId}`) as Error & { status?: number };
       err.status = 403;
       throw err;
     }
-    const relSrc = String(rel.source || '');
-    const relDst = String(rel.target || '');
-    const targetObjId = relSrc === fromId ? relDst : relSrc;
-    const targetObj = findObjectTerm(records.terms, targetObjId);
+    const targetObjId = edge.source === fromId ? edge.target : edge.source;
+    const targetObj = findKernelObject(graph, targetObjId);
     if (!targetObj) {
       const err = new Error(`目标业务对象不可访问: ${targetObjId}`) as Error & { status?: number };
       err.status = 403;
       throw err;
     }
-    const targetProps = resolveObjectProperties(targetObj, records);
-    const targetTable = String(targetObj.canonical_table || targetProps[0]?.table || '').trim();
+    const targetProps = resolveObjectProperties(targetObj);
+    const targetTable = String(targetObj.canonicalTable || targetProps[0]?.table || '').trim();
     if (!targetTable) {
       const err = new Error(`目标业务对象 ${targetObjId} 缺少物理表映射`) as Error & { status?: number };
       err.status = 400;
       throw err;
     }
 
-    const joinKeys = Array.isArray(rel.join_keys) ? (rel.join_keys as Record<string, string>[]) : [];
-    const viaTable = String(rel.via_table || '').trim();
     const joinType: 'LEFT' | 'INNER' = hop.joinType === 'INNER' ? 'INNER' : 'LEFT';
-    const hopCost = viaTable && joinKeys.length >= 2 ? 2 : 1;
-    if (estimatedJoins + hopCost > budget.maxJoins) {
-      const err = new Error(`查询预算超限：关联跳转总数超出上限 (${budget.maxJoins})`) as Error & { status?: number };
-      err.status = 400;
-      throw err;
-    }
-
+    const effCard = effectiveJoinCardinality(edge, fromId);
     const tAlias = `t${aliasSeq++}`;
-    let onClause = '';
-    if (viaTable && joinKeys.length >= 2) {
-      const bAlias = `b${aliasSeq++}`;
-      const jkA = joinKeys[0];
-      const jkB = joinKeys[1];
-      const onA =
-        relSrc === fromId
-          ? `${fromAlias}.${quoteIdent(jkA.target_column)} = ${bAlias}.${quoteIdent(jkA.source_column)}`
-          : `${fromAlias}.${quoteIdent(jkB.target_column)} = ${bAlias}.${quoteIdent(jkB.source_column)}`;
-      const onB =
-        relSrc === fromId
-          ? `${bAlias}.${quoteIdent(jkB.source_column)} = ${tAlias}.${quoteIdent(jkB.target_column)}`
-          : `${bAlias}.${quoteIdent(jkA.source_column)} = ${tAlias}.${quoteIdent(jkA.target_column)}`;
+    const provMeta = edge.isInferred
+      ? { isInferred: true, axiom: edge.axiom, derivedFrom: edge.derivedFrom }
+      : {};
+
+    if (edge.chainSteps && edge.chainSteps.length === 2) {
+      const [s1, s2] = edge.chainSteps;
+      const midObj = findKernelObject(graph, s1.target);
+      const midTable = String(s1.intermediateTable || midObj?.canonicalTable || s1.joinKeys[0].target_table).trim();
+      const hopCost = 2;
+      if (estimatedJoins + hopCost > budget.maxJoins) {
+        const err = new Error(`查询预算超限：关联跳转总数超出上限 (${budget.maxJoins})`) as Error & { status?: number };
+        err.status = 400;
+        throw err;
+      }
+      const mAlias = `m${aliasSeq++}`;
+      const jk1 = s1.joinKeys[0];
+      const jk2 = s2.joinKeys[0];
+      if (fromId === rootId && rootObj.sourceTables.length > 1) shardNeededCols.add(jk1.source_column);
+      const on1 = buildSingleHopOn(jk1, fromAlias, mAlias, true);
+      const on2 = buildSingleHopOn(jk2, mAlias, tAlias, true);
       joins.push({
-        relationId: String(rel.id || ''),
-        relationType: String(rel.relation_type || 'associated_with'),
-        cardinality: rel.cardinality ? String(rel.cardinality) : 'N:M',
+        relationId: edge.id,
+        relationType: edge.relationType,
+        cardinality: effCard,
         sourceObjectId: fromId,
         targetObjectId: targetObjId,
         targetTable,
-        viaTable,
+        viaTable: midTable,
+        joinType,
+        on: `${on1} | ${on2}`,
+        ...provMeta,
+      });
+      joinSqls.push(
+        `${joinType} JOIN ${quoteTable(midTable)} ${mAlias} ON ${on1} ${joinType} JOIN ${quoteTable(targetTable)} ${tAlias} ON ${on2}`
+      );
+      activeTables.add(midTable.toLowerCase());
+      estimatedJoins += hopCost;
+    } else if (edge.viaTable && edge.joinKeys.length >= 2) {
+      const hopCost = 2;
+      if (estimatedJoins + hopCost > budget.maxJoins) {
+        const err = new Error(`查询预算超限：关联跳转总数超出上限 (${budget.maxJoins})`) as Error & { status?: number };
+        err.status = 400;
+        throw err;
+      }
+      const bAlias = `b${aliasSeq++}`;
+      const [jkA, jkB] = edge.joinKeys;
+      const forward = edge.source === fromId;
+      if (fromId === rootId && rootObj.sourceTables.length > 1) {
+        shardNeededCols.add(forward ? jkA.target_column : jkB.target_column);
+      }
+      const onA = forward
+        ? `${fromAlias}.${quoteIdent(jkA.target_column)} = ${bAlias}.${quoteIdent(jkA.source_column)}`
+        : `${fromAlias}.${quoteIdent(jkB.target_column)} = ${bAlias}.${quoteIdent(jkB.source_column)}`;
+      const onB = forward
+        ? `${bAlias}.${quoteIdent(jkB.source_column)} = ${tAlias}.${quoteIdent(jkB.target_column)}`
+        : `${bAlias}.${quoteIdent(jkA.source_column)} = ${tAlias}.${quoteIdent(jkA.target_column)}`;
+      joins.push({
+        relationId: edge.id,
+        relationType: edge.relationType,
+        cardinality: effCard || 'N:M',
+        sourceObjectId: fromId,
+        targetObjectId: targetObjId,
+        targetTable,
+        viaTable: edge.viaTable,
         joinType,
         on: `${onA} | ${onB}`,
+        ...provMeta,
       });
-      (joins[joins.length - 1] as Record<string, unknown>)._sql =
-        `${joinType} JOIN ${quoteTable(viaTable)} ${bAlias} ON ${onA} ${joinType} JOIN ${quoteTable(targetTable)} ${tAlias} ON ${onB}`;
-      onClause = `${onA} AND ${onB}`;
-      activeTables.add(viaTable.toLowerCase());
+      joinSqls.push(
+        `${joinType} JOIN ${quoteTable(edge.viaTable)} ${bAlias} ON ${onA} ${joinType} JOIN ${quoteTable(targetTable)} ${tAlias} ON ${onB}`
+      );
+      activeTables.add(edge.viaTable.toLowerCase());
       estimatedJoins += 2;
-    } else if (joinKeys.length >= 1) {
-      const jk = joinKeys[0];
-      onClause =
-        relSrc === fromId
-          ? `${fromAlias}.${quoteIdent(jk.source_column)} = ${tAlias}.${quoteIdent(jk.target_column)}`
-          : `${fromAlias}.${quoteIdent(jk.target_column)} = ${tAlias}.${quoteIdent(jk.source_column)}`;
+    } else if (edge.joinKeys.length >= 1) {
+      const hopCost = 1;
+      if (estimatedJoins + hopCost > budget.maxJoins) {
+        const err = new Error(`查询预算超限：关联跳转总数超出上限 (${budget.maxJoins})`) as Error & { status?: number };
+        err.status = 400;
+        throw err;
+      }
+      const jk = edge.joinKeys[0];
+      const forward = edge.source === fromId;
+      if (fromId === rootId && rootObj.sourceTables.length > 1) {
+        shardNeededCols.add(forward ? jk.source_column : jk.target_column);
+      }
+      const onClause = buildSingleHopOn(jk, fromAlias, tAlias, forward);
       joins.push({
-        relationId: String(rel.id || ''),
-        relationType: String(rel.relation_type || 'belongs_to'),
-        cardinality: rel.cardinality ? String(rel.cardinality) : undefined,
+        relationId: edge.id,
+        relationType: edge.relationType,
+        cardinality: effCard,
         sourceObjectId: fromId,
         targetObjectId: targetObjId,
         targetTable,
         joinType,
         on: onClause,
+        ...provMeta,
       });
-      (joins[joins.length - 1] as Record<string, unknown>)._sql =
-        `${joinType} JOIN ${quoteTable(targetTable)} ${tAlias} ON ${onClause}`;
+      joinSqls.push(`${joinType} JOIN ${quoteTable(targetTable)} ${tAlias} ON ${onClause}`);
       estimatedJoins += 1;
     } else {
-      const err = new Error(`关系 ${rel.id} 缺少结构化 join_keys，无法安全编译为对象投影`) as Error & { status?: number };
+      const err = new Error(`关系 ${edge.id} 缺少结构化 join_keys，无法安全编译为对象投影`) as Error & { status?: number };
       err.status = 400;
       throw err;
     }
@@ -402,6 +514,7 @@ export function compileObjectProjection(
     aliasByObjId.set(targetObjId, tAlias);
     propsByObjId.set(targetObjId, targetProps);
     tableByObjId.set(targetObjId, targetTable.toLowerCase());
+    objById.set(targetObjId, targetObj);
     activeTables.add(targetTable.toLowerCase());
 
     const reqHopProps =
@@ -418,13 +531,21 @@ export function compileObjectProjection(
         err.status = 403;
         throw err;
       }
-      addProjection(`${tgtPrefix}_${hit.column}`, targetObjId, hit.termId, hit.table, hit.column, tAlias);
+      addProjection(
+        `${tgtPrefix}_${hit.column}`,
+        targetObjId,
+        hit.termId,
+        hit.table,
+        hit.column,
+        tAlias,
+        hit.inheritedFrom
+      );
     }
   }
 
   const resolveRef = (propRef: string, objRef?: string): { objId: string; alias: string; prop: ResolvedProperty } => {
-    const resolvedObj = objRef ? findObjectTerm(records.terms, objRef) : rootObj;
-    const objId = resolvedObj ? String(resolvedObj.id || '') : '';
+    const resolvedObj = objRef ? findKernelObject(graph, objRef) : rootObj;
+    const objId = resolvedObj ? resolvedObj.id : '';
     const alias = aliasByObjId.get(objId);
     const props = propsByObjId.get(objId);
     if (!alias || !props) {
@@ -441,17 +562,18 @@ export function compileObjectProjection(
     return { objId, alias, prop };
   };
 
-  // GROUP BY & declarative aggregates
+  // GROUP BY & declarative aggregates (+ fan-out warnings on 1:N / N:M)
   const groupByParts: string[] = [];
   for (const gb of request.groupBy || []) {
     const r = resolveRef(gb.property, gb.objectId);
     const expr = `${r.alias}.${quoteIdent(r.prop.column)}`;
     groupByParts.push(expr);
     if (!selectedProjections.some((p) => p.objectId === r.objId && p.column.toLowerCase() === r.prop.column.toLowerCase())) {
-      addProjection(r.prop.column, r.objId, r.prop.termId, r.prop.table, r.prop.column, r.alias);
+      addProjection(r.prop.column, r.objId, r.prop.termId, r.prop.table, r.prop.column, r.alias, r.prop.inheritedFrom);
     }
   }
 
+  const warnedFanOutKeys = new Set<string>();
   for (const agg of request.aggregates || []) {
     const fn = String(agg.function || '').toUpperCase() as AboxAggFn;
     if (!ALLOWED_AGG_FNS.has(fn)) {
@@ -474,12 +596,50 @@ export function compileObjectProjection(
         table: r.prop.table,
         column: r.prop.column,
         aggregate: fn,
+        ...(r.prop.inheritedFrom ? { inheritedFrom: r.prop.inheritedFrom } : {}),
       });
+      if (fn === 'SUM' || fn === 'AVG') {
+        for (const j of joins) {
+          if (j.sourceObjectId !== r.objId || !isFanOutCardinality(j.cardinality)) continue;
+          const warnKey = `${r.objId}|${j.relationId}`;
+          if (warnedFanOutKeys.has(warnKey)) continue;
+          warnedFanOutKeys.add(warnKey);
+          const ownerObj = objById.get(r.objId);
+          const pk =
+            ownerObj?.identity?.business_keys?.[0] ||
+            ownerObj?.identity?.primary_keys?.[0] ||
+            undefined;
+          fanOutWarnings.push({
+            objectId: r.objId,
+            relationId: j.relationId,
+            cardinality: j.cardinality || '1:N',
+            distinctHint: pk ? `COUNT(DISTINCT ${aliasByObjId.get(r.objId)}.${pk})` : undefined,
+            message: `聚合 ${fn}(${r.prop.column}) 位于 ${j.cardinality} 关系 ${j.relationId} 的“1”端，可能存在行放大（fan-out）重复累加风险。`,
+          });
+        }
+      }
     }
   }
 
   // Parameterized WHERE filters (cross-object enabled)
   const userWhereClauses: string[] = [];
+  const pushInFilter = (tableAlias: string, column: string, vals: string[], negate = false) => {
+    if (dialect === 'postgres') {
+      params.push(vals);
+      userWhereClauses.push(
+        negate
+          ? `NOT (${tableAlias}.${quoteIdent(column)}::text = ANY($${params.length}::text[]))`
+          : `${tableAlias}.${quoteIdent(column)}::text = ANY($${params.length}::text[])`
+      );
+    } else {
+      const ph = dialect === 'pyformat' ? '%s' : '?';
+      params.push(...vals);
+      userWhereClauses.push(
+        `${tableAlias}.${quoteIdent(column)} ${negate ? 'NOT IN' : 'IN'} (${vals.map(() => ph).join(', ')})`
+      );
+    }
+  };
+
   for (const flt of request.filters || []) {
     const op = String(flt.operator || '=').toUpperCase() as AboxFilterOp;
     if (!ALLOWED_OPS.has(op)) {
@@ -492,20 +652,28 @@ export function compileObjectProjection(
       if (!Array.isArray(flt.value) || flt.value.length === 0 || flt.value.length > 100) {
         throw new Error(`IN 过滤值必须是 1..100 项数组`);
       }
-      if (dialect === 'postgres') {
-        params.push(flt.value.map((v) => String(v)));
-        userWhereClauses.push(`${r.alias}.${quoteIdent(r.prop.column)}::text = ANY($${params.length}::text[])`);
-      } else {
-        const ph = dialect === 'pyformat' ? '%s' : '?';
-        params.push(...flt.value.map((v) => String(v)));
-        userWhereClauses.push(
-          `${r.alias}.${quoteIdent(r.prop.column)} IN (${flt.value.map(() => ph).join(', ')})`
-        );
-      }
+      pushInFilter(r.alias, r.prop.column, flt.value.map((v) => String(v)));
     } else {
       params.push(flt.value);
       const ph = dialect === 'postgres' ? `$${params.length}` : dialect === 'pyformat' ? '%s' : '?';
       userWhereClauses.push(`${r.alias}.${quoteIdent(r.prop.column)} ${op} ${ph}`);
+    }
+  }
+
+  // Optional lifecycle filtering from TBox business_lifecycle
+  if (request.applyLifecycleFilter) {
+    for (const [oid, obj] of objById.entries()) {
+      const lc = obj.businessLifecycle;
+      const statusCol = lc?.status_column;
+      if (!statusCol || !SAFE_IDENT_RE.test(statusCol)) continue;
+      const alias = aliasByObjId.get(oid);
+      if (!alias) continue;
+      if (oid === rootId && rootObj.sourceTables.length > 1) shardNeededCols.add(statusCol);
+      if (lc.active_states && lc.active_states.length > 0) {
+        pushInFilter(alias, statusCol, lc.active_states, false);
+      } else if (lc.terminal_states && lc.terminal_states.length > 0) {
+        pushInFilter(alias, statusCol, lc.terminal_states, true);
+      }
     }
   }
 
@@ -522,7 +690,6 @@ export function compileObjectProjection(
     const target = String(c.target || '').trim();
     const tblRaw = String(c.table || '').trim().toLowerCase();
 
-    // Must explicitly match an active object/term OR an active physical table — never broadcast globally
     const matchesTarget = Boolean(target) && (activeObjIds.has(target) || activeTermIds.has(target));
     const matchesTable = Boolean(tblRaw) && activeTables.has(tblRaw);
     if (!matchesTarget && !matchesTable) continue;
@@ -532,7 +699,6 @@ export function compileObjectProjection(
       throw err;
     }
 
-    // Infer table when only target is specified
     const inferredTable =
       tblRaw ||
       (target && tableByObjId.get(target)) ||
@@ -567,16 +733,17 @@ export function compileObjectProjection(
     }
   }
 
-  const joinSqls = joins.map((j) => {
-    const rawSql = String((j as Record<string, unknown>)._sql || '');
-    delete (j as Record<string, unknown>)._sql;
-    return rawSql;
-  });
+  let fromExpr = `${quoteTable(rootTable)} ${rootAlias}`;
+  if (rootObj.sourceTables.length > 1 && shardNeededCols.size > 0) {
+    const colsExpr = Array.from(shardNeededCols).map(quoteIdent).join(', ');
+    const unionArms = rootObj.sourceTables.map((tbl) => `SELECT ${colsExpr} FROM ${quoteTable(tbl)}`);
+    fromExpr = `(${unionArms.join(' UNION ALL ')}) ${rootAlias}`;
+  }
 
   const buildSql = (whereList: string[]) =>
     [
       `SELECT ${selectParts.join(', ')}`,
-      `FROM ${quoteTable(rootTable)} ${rootAlias}`,
+      `FROM ${fromExpr}`,
       ...joinSqls,
       ...(whereList.length > 0 ? [`WHERE ${whereList.join(' AND ')}`] : []),
       ...(groupByParts.length > 0 ? [`GROUP BY ${groupByParts.join(', ')}`] : []),
@@ -586,15 +753,20 @@ export function compileObjectProjection(
 
   const sql = buildSql([...userWhereClauses, ...constraintWhereClauses]);
   const guardSql = buildSql(userWhereClauses);
-  const displaySql =
-    appliedConstraints.length > 0
-      ? `${sql}\n/* TBox 强制约束已注入: ${appliedConstraints.map((c) => c.id).join(', ')} */`
-      : sql;
+  const notes: string[] = [];
+  if (appliedConstraints.length > 0) {
+    notes.push(`TBox 强制约束已注入: ${appliedConstraints.map((c) => c.id).join(', ')}`);
+  }
+  if (fanOutWarnings.length > 0) {
+    notes.push(`聚合行放大警告: ${fanOutWarnings.length} 项`);
+  }
+  const displaySql = notes.length > 0 ? `${sql}\n/* ${notes.join(' | ')} */` : sql;
 
   return {
     objectId: rootId,
-    objectName: String(rootObj.name || rootId),
+    objectName: rootObj.name,
     canonicalTable: rootTable,
+    ...(rootObj.sourceTables.length > 1 ? { sourceTables: rootObj.sourceTables } : {}),
     dialect,
     sql,
     guardSql,
@@ -603,6 +775,7 @@ export function compileObjectProjection(
     selectedProjections,
     joins,
     appliedConstraints,
+    fanOutWarnings,
     estimatedJoins,
     limit,
     budget,

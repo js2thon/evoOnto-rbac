@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import unittest
@@ -6,6 +7,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from gateway.ontology_kernel import compile_ontology_graph  # noqa: E402
 
 from gateway.abox_projector import (  # noqa: E402
     PolicyBoundAboxCache,
@@ -931,6 +934,132 @@ class TestOntologyEngines(unittest.TestCase):
         bad = check_consistency(conflict_records)
         self.assertFalse(bad["consistent"])
         self.assertTrue(any(i["code"] == "DISJOINT_CONFLICT" for i in bad["issues"]))
+
+    def test_unified_ontology_kernel_contract(self):
+        contract_path = ROOT.parent / "tests" / "fixtures" / "ontology_kernel_contract.json"
+        contract = json.loads(contract_path.read_text(encoding="utf-8"))
+        records = contract["records"]
+        exp = contract["expectations"]
+
+        graph = compile_ontology_graph(records)
+        self.assertEqual(graph["stats"]["object_types"], exp["object_types"])
+        self.assertEqual(graph["stats"]["multi_shard_objects"], exp["multi_shard_objects"])
+        self.assertGreaterEqual(graph["stats"]["inherited_properties_count"], exp["inherited_properties_min"])
+        self.assertEqual(graph["normalized_type_by_id"]["obj_base_doc"], "entity")
+
+        order_obj = graph["object_types"]["obj_order"]
+        self.assertTrue(
+            any(p["column"] == "created_at" and p.get("inherited_from") == "obj_base_doc" for p in order_obj["properties"])
+        )
+
+        inv_spec = exp["expect_inferred_inverse_join_keys"]
+        inv_edge = next(
+            (
+                e
+                for e in graph["inferred_object_relations"]
+                if e["source"] == inv_spec["source"]
+                and e["relation_type"] == inv_spec["relation_type"]
+                and e["target"] == inv_spec["target"]
+            ),
+            None,
+        )
+        self.assertIsNotNone(inv_edge)
+        self.assertEqual(inv_edge["cardinality"], inv_spec["cardinality"])
+        self.assertEqual(inv_edge["join_keys"][0]["source_table"], "public.customer")
+
+        pc_spec = exp["expect_executable_property_chain"]
+        pc_edge = next(
+            (
+                e
+                for e in graph["inferred_object_relations"]
+                if e["source"] == pc_spec["source"]
+                and e["relation_type"] == pc_spec["relation_type"]
+                and e["target"] == pc_spec["target"]
+            ),
+            None,
+        )
+        self.assertIsNotNone(pc_edge)
+        self.assertEqual(len(pc_edge["chain_steps"]), 2)
+
+        cons = check_consistency(records)
+        self.assertEqual(cons["consistent"], exp["consistent"])
+
+        diag_records = {
+            **records,
+            "mappings": [
+                *records["mappings"],
+                {"id": "m_bad_agg", "term_id": "p_ord_no", "table": "public.orders_2024", "column": "order_no", "data_type": "varchar", "aggregation_semantics": "SUM(order_no)"},
+            ],
+            "relations": [
+                *records["relations"],
+                {
+                    "id": "r_bad_jk",
+                    "source": "obj_order",
+                    "relation_type": "belongs_to",
+                    "target": "obj_customer",
+                    "join_keys": [{"source_table": "public.orders_2024", "source_column": "ghost_fk", "target_table": "public.customer", "target_column": "customer_id"}],
+                },
+            ],
+        }
+        diag_cons = check_consistency(diag_records)
+        self.assertTrue(any(i["code"] == "JOIN_KEY_UNMAPPED" for i in diag_cons["issues"]))
+        self.assertTrue(any(i["code"] == "AGGREGATE_TYPE_MISMATCH" for i in diag_cons["issues"]))
+
+        hp_path = find_paths(records, "obj_order", "p_ord_amt")
+        self.assertFalse(hp_path["join_path_found"])
+        inf_path = find_paths(records, "obj_order", "obj_city")
+        self.assertTrue(inf_path["join_path_found"])
+        self.assertTrue(any(e.get("is_inferred") and e.get("axiom") == "property_chain" for p in inf_path["paths"] for e in p["edges"]))
+
+        reason_res = reason_over_ontology(records, ontology_version="vk1", query="订单", source="obj_order", target="obj_city")
+        self.assertEqual(reason_res["kernel_stats"]["object_types"], exp["object_types"])
+
+        inv_proj = compile_object_projection(
+            records,
+            {
+                "objectId": "obj_customer",
+                "properties": ["customer_id", "segment"],
+                "traverse": [{"relationType": "places", "targetObjectId": "obj_order", "properties": ["order_id", "amount"]}],
+                "limit": 20,
+            },
+        )
+        self.assertTrue(inv_proj["joins"][0]["is_inferred"])
+        self.assertEqual(inv_proj["joins"][0]["axiom"], "inverse_of")
+        self.assertEqual(inv_proj["joins"][0]["cardinality"], "1:N")
+
+        chain_proj = compile_object_projection(
+            records,
+            {
+                "objectId": "obj_order",
+                "properties": ["order_id", "amount"],
+                "traverse": [{"relationType": "ships_from", "targetObjectId": "obj_city", "properties": ["city_name"]}],
+                "applyLifecycleFilter": True,
+                "dialect": "postgres",
+                "limit": 20,
+            },
+        )
+        self.assertEqual(chain_proj["estimated_joins"], 2)
+        self.assertEqual(chain_proj["joins"][0]["axiom"], "property_chain")
+        self.assertIn("UNION ALL", chain_proj["sql"])
+        self.assertIn('"public"."orders_2024"', chain_proj["sql"])
+        self.assertIn('"public"."orders_2025"', chain_proj["sql"])
+        self.assertIn('"public"."warehouse"', chain_proj["sql"])
+        self.assertIn('"public"."city"', chain_proj["sql"])
+        self.assertEqual(chain_proj["params"], [["paid", "shipped"]])
+
+        fan_out_proj = compile_object_projection(
+            records,
+            {
+                "objectId": "obj_order",
+                "traverse": [{"targetObjectId": "obj_order_item", "properties": []}],
+                "aggregates": [{"function": "SUM", "objectId": "obj_order", "property": "amount", "alias": "gmv"}],
+                "groupBy": [{"objectId": "obj_order", "property": "order_status"}],
+                "limit": 20,
+            },
+        )
+        self.assertGreaterEqual(len(fan_out_proj["fan_out_warnings"]), 1)
+        self.assertEqual(fan_out_proj["fan_out_warnings"][0]["cardinality"], "1:N")
+        self.assertIn("order_no", fan_out_proj["fan_out_warnings"][0]["distinct_hint"])
 
 
 if __name__ == "__main__":

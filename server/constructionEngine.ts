@@ -906,6 +906,7 @@ export function buildOntologyFromSchema(
             database_source: m.systemSource,
             table: m.fullTbl,
             column: cname,
+            data_type: ctype,
             validation: { confidence: conf >= 0.8 ? 'high' : 'medium', evidence: [evId] },
             confidence: conf,
             lifecycle: { state: 'candidate' },
@@ -1020,7 +1021,10 @@ export function buildOntologyFromSchema(
           source_kind: fk.source_kind,
         };
         if (fk.sample_overlap != null) rel.sample_overlap = fk.sample_overlap;
-        if (isSubEntity) rel.boundary_relation = 'part_of';
+        if (isSubEntity) {
+          rel.boundary_relation = 'part_of';
+          rel.inverse_of = 'contains';
+        }
         relations.push(rel);
       }
 
@@ -1036,6 +1040,7 @@ export function buildOntologyFromSchema(
             domain: 'entity',
             range: 'entity',
             cardinality: '1:N',
+            inverse_of: 'belongs_to',
             join_keys: [
               {
                 source_table: joinKey.target_table,
