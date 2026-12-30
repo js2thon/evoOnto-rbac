@@ -1,0 +1,376 @@
+{
+  "schemaVersion": "1.0.0",
+  "instructions": [
+    "你已接入 EvoOntology RBAC 本体语义与受控查询服务。为保证口径一致与零幻觉，请严格遵循以下三层确定性漏斗：",
+    "1. 【L1 首选·预定义指标】核心指标与 KPI 统计优先调用 list_metrics + query_metric（服务端确定性编译，零口径漂移）。",
+    "2. 【L2 主路径·对象投影编译】实体明细、多跳关联、N:M 桥接与常见分组聚合，先调用 browse_semantics / resolve_semantics（跨表或规则判断可配合 find_ontology_paths / reason_over_ontology），再提交强类型 IR 给 project_objects（可用 mode='compile' 先干跑校验，或 mode='execute' 执行）。若编译返回 hints，请在 L2 内按提示修正重试。",
+    "3. 【L3 兜底·受限 SQL】仅当窗口函数、CTE 或复杂子查询等确实无法由 L1/L2 表达时，才调用 execute_sql（禁止 SELECT *），且务必同时传入 question 与 fallback_reason 说明无法使用 L1/L2 的原因。",
+    "4. 任何查询调用都请传入用户的自然语言原问题（question 参数），以便审计与演进闭环。",
+    "5. 总结答案时，请明确引用返回的 provenance 中的 ontology_version、policy_version、query_path、applied_constraints、applied_row_filters、masked_columns 及 truncated，不要编造未返回的数据。"
+  ],
+  "prompts": [
+    {
+      "name": "ontology_grounded_qa",
+      "description": "Deterministic 3-tier grounded Q&A SOP: prefer query_metric (L1) and project_objects (L2), reserve execute_sql (L3) strictly as a documented fallback, pass question, and cite provenance.",
+      "arguments": [
+        {
+          "name": "question",
+          "description": "User business question in natural language",
+          "required": true
+        }
+      ]
+    }
+  ],
+  "coreTools": [
+    {
+      "name": "list_metrics",
+      "description": "[L1] List authorized deterministic business metrics (id, name, table, aggregation, and visible dimensions) derived from the active ontology.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "query_metric",
+      "description": "[L1 Preferred] Compile or execute a deterministic metric query server-side from the ontology (guarantees consistent calculation across Web console and MCP Agents). Prefer this over project_objects and execute_sql for metric questions.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "metric_id": {
+            "type": "string",
+            "description": "Metric term id, name, or alias from list_metrics"
+          },
+          "group_by": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional authorized dimension columns to group by"
+          },
+          "filters": {
+            "type": "array",
+            "description": "Optional structured WHERE filters",
+            "items": {
+              "type": "object",
+              "properties": {
+                "column": { "type": "string" },
+                "operator": { "type": "string", "enum": ["=", "!=", "IN", ">=", "<=", ">", "<"] },
+                "value": {}
+              },
+              "required": ["column", "operator", "value"]
+            }
+          },
+          "time_grain": {
+            "type": "string",
+            "enum": ["day", "week", "month", "quarter", "year"],
+            "description": "Optional DATE_TRUNC grain if the metric defines a time_column"
+          },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+          "question": {
+            "type": "string",
+            "description": "Original natural-language question for audit logs and provenance"
+          }
+        },
+        "required": ["metric_id"]
+      }
+    },
+    {
+      "name": "browse_semantics",
+      "description": "Search the permission-filtered ontology (with CJK bigram recall and automatic graph closure returning connected mappings, relations, and constraints).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string", "description": "Keyword or business question phrase" },
+          "kind": {
+            "type": "string",
+            "enum": ["term", "mapping", "relation", "constraint", "all"]
+          },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 24 }
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "resolve_semantics",
+      "description": "Resolve business concept mentions to authorized physical table/column mappings, join relations, and keyword-triggered constraints.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "mentions": {
+            "type": "array",
+            "items": { "type": "string" },
+            "maxItems": 8
+          },
+          "context": { "type": "string" }
+        },
+        "required": ["mentions"]
+      }
+    },
+    {
+      "name": "reason_over_ontology",
+      "description": "Run permission-filtered ontology reasoning (matched terms, triggered constraints with reasons, if-then rule inferences, optional BFS join paths, and consistency summary) with provenance.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string", "description": "Business question or phrase to reason over" },
+          "source": { "type": "string", "description": "Optional source concept/term for join pathfinding" },
+          "target": { "type": "string", "description": "Optional target concept/term for join pathfinding" },
+          "facts": {
+            "description": "Optional list of facts or key-value object for if-then rule chaining"
+          },
+          "include_consistency": {
+            "type": "boolean",
+            "description": "Include consistency check summary (default true)"
+          },
+          "max_hops": { "type": "integer", "minimum": 1, "maximum": 6 },
+          "version": { "type": "string" }
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "find_ontology_paths",
+      "description": "Find shortest authorized join/semantic paths between two business concepts using BFS, returning join conditions and impacted constraints.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "source": { "type": "string", "description": "Source term id, name, or alias" },
+          "target": { "type": "string", "description": "Target term id, name, or alias" },
+          "max_hops": { "type": "integer", "minimum": 1, "maximum": 6 },
+          "version": { "type": "string" }
+        },
+        "required": ["source", "target"]
+      }
+    },
+    {
+      "name": "project_objects",
+      "description": "[L2 Primary] Deterministic Semantic Query IR compiler and executor for business objects (supports multi-hop traversal, N:M bridge tables, parameterized filters, AST-compiled mandatory constraints, declarative aggregates, self-healing error hints, and policy-version-bound caching). Prefer this over execute_sql.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "objectId": {
+            "type": "string",
+            "description": "Root business object id, name, or alias"
+          },
+          "properties": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Root object properties or column names to project (omit when using aggregates only)"
+          },
+          "filters": {
+            "type": "array",
+            "description": "Structured parameterized WHERE predicates",
+            "items": {
+              "type": "object",
+              "properties": {
+                "objectId": {
+                  "type": "string",
+                  "description": "Optional object id when filtering on a traversed object"
+                },
+                "property": {
+                  "type": "string",
+                  "description": "Property or physical column name"
+                },
+                "operator": {
+                  "type": "string",
+                  "enum": ["=", "!=", ">", ">=", "<", "<=", "IN", "LIKE"]
+                },
+                "value": {
+                  "description": "Scalar literal, or array of literals for IN"
+                }
+              },
+              "required": ["property", "operator", "value"]
+            }
+          },
+          "traverse": {
+            "type": "array",
+            "description": "Ordered single-hop or multi-hop relation traversals (supports N:M bridge tables)",
+            "items": {
+              "type": "object",
+              "properties": {
+                "fromObjectId": { "type": "string", "description": "Optional source object id (defaults to root)" },
+                "relationId": { "type": "string", "description": "Explicit authorized relation id" },
+                "relationType": { "type": "string", "description": "Optional relation type name" },
+                "targetObjectId": { "type": "string", "description": "Target business object id or name" },
+                "properties": {
+                  "type": "array",
+                  "items": { "type": "string" },
+                  "description": "Target properties to select"
+                },
+                "joinType": { "type": "string", "enum": ["LEFT", "INNER"] }
+              }
+            }
+          },
+          "aggregates": {
+            "type": "array",
+            "description": "Declarative SQL aggregations",
+            "items": {
+              "type": "object",
+              "properties": {
+                "function": { "type": "string", "enum": ["COUNT", "SUM", "AVG", "MIN", "MAX"] },
+                "property": { "type": "string", "description": "Column/property to aggregate (omit or '*' for COUNT(*))" },
+                "objectId": { "type": "string", "description": "Optional object id for traversed object" },
+                "alias": { "type": "string", "description": "Optional output alias" }
+              },
+              "required": ["function"]
+            }
+          },
+          "groupBy": {
+            "type": "array",
+            "description": "GROUP BY properties when aggregates are specified",
+            "items": {
+              "type": "object",
+              "properties": {
+                "property": { "type": "string" },
+                "objectId": { "type": "string" }
+              },
+              "required": ["property"]
+            }
+          },
+          "orderBy": {
+            "type": "array",
+            "description": "ORDER BY clauses",
+            "items": {
+              "type": "object",
+              "properties": {
+                "property": { "type": "string" },
+                "objectId": { "type": "string" },
+                "direction": { "type": "string", "enum": ["ASC", "DESC"] }
+              },
+              "required": ["property"]
+            }
+          },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+          "dialect": {
+            "type": "string",
+            "enum": ["postgres", "pyformat", "sqlite"],
+            "description": "Target parameterized SQL dialect"
+          },
+          "applyLifecycleFilter": {
+            "type": "boolean",
+            "description": "Apply default lifecycle filter when configured on the object"
+          },
+          "budget": {
+            "type": "object",
+            "properties": {
+              "maxRows": { "type": "integer", "minimum": 1, "maximum": 200 },
+              "maxJoins": { "type": "integer", "minimum": 0, "maximum": 6 },
+              "maxExecutionMs": { "type": "integer", "minimum": 500, "maximum": 8000 },
+              "ttlMs": { "type": "integer", "minimum": 1000, "maximum": 300000 }
+            }
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["compile", "execute"],
+            "description": "compile (default): dry-run deterministic SQL + params + provenance; execute: run through guarded backend when configured"
+          },
+          "execute": {
+            "type": "boolean",
+            "description": "Legacy shorthand equivalent to mode='execute'"
+          },
+          "question": {
+            "type": "string",
+            "description": "Original natural-language business question for audit logs and provenance"
+          }
+        },
+        "required": ["objectId"]
+      }
+    },
+    {
+      "name": "check_consistency",
+      "description": "Run consistency validation on the caller permission-filtered ontology view (duplicates, dangling refs, self-loops, domain/range mismatch, inheritance cycles, contradictory constraints).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "version": { "type": "string" }
+        }
+      }
+    },
+    {
+      "name": "get_my_permissions",
+      "description": "Return the authenticated caller effective role, visible tables, column ACL, and row-level rules.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "execute_sql",
+      "description": "[L3 Fallback Only] Execute a validated read-only SELECT SQL query enforcing table/column ACL, masking, and row-level filtering. Use ONLY when query_metric (L1) and project_objects (L2) cannot express the query (e.g. window functions or CTEs). Always pass `question` and `fallback_reason`, and cite returned `provenance`.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sql": { "type": "string", "description": "Read-only SELECT query with explicit column list" },
+          "question": {
+            "type": "string",
+            "description": "Original natural-language business question that triggered this SQL query"
+          },
+          "fallback_reason": {
+            "type": "string",
+            "description": "Why L1 query_metric and L2 project_objects could not express this query (recorded for audit & evolution loop)"
+          }
+        },
+        "required": ["sql"]
+      }
+    }
+  ],
+  "pythonExtraTools": [
+    {
+      "name": "analyze_impact",
+      "description": "Analyze direct and indirect blast radius (mappings, relations, constraints, derived metrics, default paths, eval cases) before editing or deleting a node.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "family": { "type": "string", "enum": ["terms", "mappings", "relations", "constraints"] },
+          "id": { "type": "string" }
+        },
+        "required": ["family", "id"]
+      }
+    },
+    {
+      "name": "eval_ontology",
+      "description": "Run Golden Eval regression checks against the active or specified ontology version.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target_version": { "type": "string" },
+          "base_version": { "type": "string" }
+        }
+      }
+    },
+    {
+      "name": "import_ontology_bundle",
+      "description": "Admin-only: parse EvoOntology JSON, JSON-LD, dbt YAML, OpenAPI JSON, or CSV dictionary and optionally commit.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "content": { "type": "string" },
+          "format": {
+            "type": "string",
+            "enum": ["auto", "evo_json", "json_ld", "dbt_yaml", "openapi_json", "csv_dict"]
+          },
+          "commit": { "type": "boolean" }
+        },
+        "required": ["content"]
+      }
+    },
+    {
+      "name": "diff_versions",
+      "description": "Compare two ontology versions (added, removed, modified, consistency delta).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "base_version": { "type": "string" },
+          "target_version": { "type": "string" }
+        },
+        "required": ["base_version", "target_version"]
+      }
+    }
+  ],
+  "uiSummary": [
+    { "name": "list_metrics / query_metric", "desc": "L1 首选：列出并确定性编译/执行预定义业务指标（零口径漂移）" },
+    { "name": "browse_semantics / resolve_semantics", "desc": "检索授权术语、物理映射、关联关系与约束" },
+    { "name": "reason_over_ontology / find_ontology_paths", "desc": "跨表最短路径推理与约束影响分析" },
+    { "name": "project_objects", "desc": "L2 主路径：强类型语义 IR 编译/执行（多跳遍历、N:M 桥接、AST 约束、自愈报错）" },
+    { "name": "execute_sql", "desc": "L3 兜底：仅限复杂自定义 SQL，经过只读校验、脱敏与 RLS，并记录 fallback_reason" },
+    { "name": "get_my_permissions", "desc": "查看当前 API Token 绑定的表/列/行级权限边界" }
+  ]
+}

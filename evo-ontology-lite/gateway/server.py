@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +21,7 @@ from .ontology_guard import (
     validate_readonly_sql,
     verify_proxy_headers,
 )
+from .ontology_kernel import compile_ontology_graph
 from .policy_store import GovernancePolicyStore
 from .pg_introspector import introspect_postgres_schema, is_pg_env_configured
 
@@ -746,154 +749,89 @@ async def introspect_dataphin_endpoint(request: Request) -> dict[str, Any]:
 
 # --- Streamable JSON-RPC 2.0 HTTP MCP Endpoint ---
 
-MCP_QA_INSTRUCTIONS = "\n".join(
-    [
-        "你已接入 EvoOntology RBAC 本体语义与受控查询服务。为保证与 Web 管控台口径一致，请严格遵循以下流程：",
-        "1. 先调用 browse_semantics 或 resolve_semantics 检索授权术语、物理映射（mappings）、关联关系（relations）与口径/隐私约束（constraints）。",
-        "2. 涉及跨表关联、约束解释或规则推断时，先调用 reason_over_ontology / find_ontology_paths 验证最短 JOIN 路径与适用约束。",
-        "3. 构造只读 SELECT SQL（禁止 SELECT *），严格遵循返回的所有 constraint 与 relation 连接条件；聚合统计优先下推到 SQL 执行。",
-        "4. 调用 execute_sql 时务必同时传入用户的自然语言原问题（question 参数），以便审计与口径追溯。",
-        "5. 总结答案时，请明确引用返回的 provenance 中的本体版本、策略版本、脱敏字段（masked_columns）与行数，不要编造未返回的数据。",
-    ]
+_SHARED_MCP_CONTRACT_PATH = Path(__file__).resolve().parents[2] / "shared" / "mcpContract.json"
+_SHARED_MCP_CONTRACT: dict[str, Any] = json.loads(
+    _SHARED_MCP_CONTRACT_PATH.read_text(encoding="utf-8")
 )
 
-MCP_PROMPTS = [
-    {
-        "name": "ontology_grounded_qa",
-        "description": "Standard grounded Q&A SOP: resolve ontology semantics first, respect constraints/RLS/masking, pass question to execute_sql, and cite provenance.",
-        "arguments": [{"name": "question", "description": "User business question", "required": True}],
-    }
-]
+MCP_QA_INSTRUCTIONS = "\n".join(_SHARED_MCP_CONTRACT["instructions"])
+
+MCP_PROMPTS = list(_SHARED_MCP_CONTRACT["prompts"])
 
 MCP_TOOLS = [
-    {
-        "name": "browse_semantics",
-        "description": "Search the permission-filtered EvoOntology layer (with CJK bigram recall and automatic graph closure returning connected mappings, relations, and constraints).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "kind": {"type": "string", "enum": ["term", "mapping", "relation", "constraint", "all"]},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 24},
-            },
-            "required": ["query"],
-        },
-    },
-    {
-        "name": "resolve_semantics",
-        "description": "Resolve business concept mentions to authorized table/column mappings, join relations, and keyword-triggered constraints.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "mentions": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
-                "context": {"type": "string"},
-            },
-            "required": ["mentions"],
-        },
-    },
-    {
-        "name": "execute_sql",
-        "description": "Execute a validated read-only SQL query via Dataphin JDBC Delegation (enforces column visibility, lineage masking, and RLS). Always pass `question` and cite `provenance`.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "sql": {"type": "string"},
-                "question": {"type": "string"},
-            },
-            "required": ["sql"],
-        },
-    },
-    {
-        "name": "get_my_permissions",
-        "description": "Return the signed-in caller's effective table, column, masking, and RLS permissions.",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "reason_over_ontology",
-        "description": "Permission-aware reasoning over the filtered ontology: triggers constraints with explanations, evaluates if-then rules, finds join paths, and returns provenance.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "source": {"type": "string"},
-                "target": {"type": "string"},
-                "max_hops": {"type": "integer", "minimum": 1, "maximum": 6},
-                "include_consistency": {"type": "boolean"},
-            },
-        },
-    },
-    {
-        "name": "check_consistency",
-        "description": "Run structural & logical consistency checks on the caller's authorized ontology view.",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "find_ontology_paths",
-        "description": "Find shortest authorized semantic/JOIN paths between two ontology terms and list impacted constraints.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "source": {"type": "string"},
-                "target": {"type": "string"},
-                "max_hops": {"type": "integer", "minimum": 1, "maximum": 6},
-            },
-            "required": ["source", "target"],
-        },
-    },
-    {
-        "name": "list_metrics",
-        "description": "List authorized business metrics from the active ontology.",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "analyze_impact",
-        "description": "Analyze direct and indirect blast radius (mappings, relations, constraints, derived metrics, default paths, eval cases) before editing or deleting a node.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "family": {"type": "string", "enum": ["terms", "mappings", "relations", "constraints"]},
-                "id": {"type": "string"},
-            },
-            "required": ["family", "id"],
-        },
-    },
-    {
-        "name": "eval_ontology",
-        "description": "Run Golden Eval regression checks against the active or specified ontology version.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "target_version": {"type": "string"},
-                "base_version": {"type": "string"},
-            },
-        },
-    },
-    {
-        "name": "import_ontology_bundle",
-        "description": "Admin-only: parse EvoOntology JSON, JSON-LD, dbt YAML, OpenAPI JSON, or CSV dictionary and optionally commit.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "content": {"type": "string"},
-                "format": {"type": "string", "enum": ["auto", "evo_json", "json_ld", "dbt_yaml", "openapi_json", "csv_dict"]},
-                "commit": {"type": "boolean"},
-            },
-            "required": ["content"],
-        },
-    },
-    {
-        "name": "diff_versions",
-        "description": "Compare two ontology versions (added, removed, modified, consistency delta).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "base_version": {"type": "string"},
-                "target_version": {"type": "string"},
-            },
-            "required": ["base_version", "target_version"],
-        },
-    },
+    *_SHARED_MCP_CONTRACT["coreTools"],
+    *_SHARED_MCP_CONTRACT.get("pythonExtraTools", []),
 ]
+
+_SIMPLE_AGG_RE = re.compile(
+    r"^\s*(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\*)\s*\)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _build_projection_self_heal_hints(policy: Any, opts: dict[str, Any], object_ref: str) -> dict[str, Any]:
+    _, raw = ontology.load_records()
+    if policy.is_admin_bypass:
+        view = raw
+    else:
+        view, _ = ontology._filter_records(
+            raw,
+            policy,
+            hide_denied_columns=opts["hide_denied_columns"],
+            disable_sensitive_samples=opts["disable_sensitive_samples"],
+        )
+    graph = compile_ontology_graph(view)
+    obj_by_id = graph["object_types"]
+    all_objects = list(obj_by_id.values())
+    objects = [
+        {"id": o["id"], "name": o["name"], "canonicalTable": o["canonical_table"]}
+        for o in all_objects[:20]
+    ]
+    needle = object_ref.strip().lower()
+    matched = None
+    for o in all_objects:
+        aliases = [str(a).lower() for a in (o.get("aliases") or [])]
+        if (
+            str(o["id"]).lower() == needle
+            or str(o["name"]).lower() == needle
+            or needle in aliases
+        ):
+            matched = o
+            break
+    if not matched:
+        return {
+            "authorized_objects": objects,
+            "suggestion": "请使用 authorized_objects 中的 id 或 name 重试 project_objects，或先调用 browse_semantics。",
+        }
+    available_props = [p["column"] for p in (matched.get("properties") or [])[:30]]
+    available_rels = []
+    for r in graph["all_object_relations"]:
+        if r["source"] != matched["id"] and r["target"] != matched["id"]:
+            continue
+        tgt_id = r["target"] if r["source"] == matched["id"] else r["source"]
+        tgt_obj = obj_by_id.get(tgt_id)
+        available_rels.append(
+            {
+                "relationId": r["id"],
+                "relationType": r["relation_type"],
+                "targetObjectId": tgt_id,
+                "targetObjectName": tgt_obj["name"] if tgt_obj else tgt_id,
+                "cardinality": r["cardinality"],
+                "hasJoinKeys": bool(r.get("join_keys") or r.get("via_table")),
+            }
+        )
+        if len(available_rels) >= 20:
+            break
+    return {
+        "matched_object": {
+            "id": matched["id"],
+            "name": matched["name"],
+            "canonicalTable": matched["canonical_table"],
+        },
+        "available_properties": available_props,
+        "available_relations": available_rels,
+        "suggestion": "请使用 available_properties 中的字段和 available_relations 中的 relationId/targetObjectId 修正参数后重试 project_objects。",
+    }
 
 
 @app.post("/mcp")
@@ -972,17 +910,24 @@ async def mcp_endpoint(request: Request) -> dict[str, Any]:
                     disable_sensitive_samples=opts["disable_sensitive_samples"],
                 )
             elif name == "execute_sql":
+                fallback_reason = str(args.get("fallback_reason") or "").strip()
+                q_text = str(args.get("question") or "").strip()
+                audit_question = f"{q_text} [fallback: {fallback_reason}]" if fallback_reason else q_text
                 exec_res = _execute_guarded_sql(
                     str(args.get("sql") or ""),
                     caller,
-                    question=str(args.get("question") or ""),
+                    question=audit_question,
                 )
                 exec_res["provenance"] = {
                     "ontology_version": ontology.active_version(),
+                    "policy_version": policy.policy_version,
+                    "query_path": "raw_sql",
+                    "fallback_reason": fallback_reason or None,
                     "execution_backend": EXECUTION_BACKEND,
                     "row_count": exec_res.get("row_count", 0),
                     "truncated": bool(exec_res.get("truncated", False)),
                     "masked_columns": exec_res.get("masked_columns", []),
+                    "applied_row_filters": exec_res.get("applied_row_filters", []),
                 }
                 result = exec_res
             elif name == "get_my_permissions":
@@ -1027,6 +972,219 @@ async def mcp_endpoint(request: Request) -> dict[str, Any]:
                     hide_denied_columns=opts["hide_denied_columns"],
                     disable_sensitive_samples=opts["disable_sensitive_samples"],
                 )
+            elif name == "query_metric":
+                metric_ref = str(args.get("metric_id") or "").strip()
+                q_text = str(args.get("question") or "").strip() or f"MCP query_metric {metric_ref}"
+                listed = ontology.list_metrics(
+                    policy,
+                    hide_denied_columns=opts["hide_denied_columns"],
+                    disable_sensitive_samples=opts["disable_sensitive_samples"],
+                )
+                needle = metric_ref.lower()
+                matched_metric = next(
+                    (
+                        m
+                        for m in listed.get("metrics") or []
+                        if str(m.get("id") or "").lower() == needle
+                        or str(m.get("name") or "").lower() == needle
+                    ),
+                    None,
+                )
+                if not matched_metric:
+                    result = {
+                        "error": f"未找到当前账号有权限访问的指标: {metric_ref}",
+                        "status_code": 404,
+                        "query_path": "metric",
+                        "retryable": True,
+                        "hints": {"authorized_metrics": listed.get("metrics") or []},
+                    }
+                    is_error = True
+                else:
+                    agg_m = _SIMPLE_AGG_RE.match(str(matched_metric.get("aggregation") or ""))
+                    if not agg_m:
+                        result = {
+                            "error": f"指标 {matched_metric['id']} 使用复合公式，Python 网关仅支持简单聚合编译，请改用 project_objects 或 Node 服务端 query_metric。",
+                            "status_code": 400,
+                            "query_path": "metric",
+                            "retryable": True,
+                            "hints": {"metric": matched_metric},
+                        }
+                        is_error = True
+                    else:
+                        _, raw = ontology.load_records()
+                        view = raw if policy.is_admin_bypass else ontology._filter_records(
+                            raw,
+                            policy,
+                            hide_denied_columns=opts["hide_denied_columns"],
+                            disable_sensitive_samples=opts["disable_sensitive_samples"],
+                        )[0]
+                        graph = compile_ontology_graph(view)
+                        m_tbl = str(matched_metric.get("table") or "").lower()
+                        target_obj = next(
+                            (
+                                o
+                                for o in graph["object_types"].values()
+                                if str(o.get("canonical_table") or "").lower() == m_tbl
+                                or m_tbl in [t.lower() for t in (o.get("source_tables") or [])]
+                            ),
+                            None,
+                        )
+                        if not target_obj:
+                            result = {
+                                "error": f"指标 {matched_metric['id']} 对应表 {m_tbl} 未绑定可投影的授权业务对象。",
+                                "status_code": 400,
+                                "query_path": "metric",
+                                "retryable": True,
+                                "hints": {"metric": matched_metric},
+                            }
+                            is_error = True
+                        else:
+                            agg_fn = agg_m.group(1).upper()
+                            agg_col = agg_m.group(2)
+                            proj_req: dict[str, Any] = {
+                                "objectId": target_obj["id"],
+                                "aggregates": [
+                                    {
+                                        "function": agg_fn,
+                                        "property": None if agg_col == "*" else agg_col,
+                                        "alias": str(matched_metric["id"]),
+                                    }
+                                ],
+                                "groupBy": [
+                                    {"property": str(col)} for col in (args.get("group_by") or [])
+                                ],
+                                "filters": [
+                                    {
+                                        "property": str(f.get("column") or f.get("property") or ""),
+                                        "operator": str(f.get("operator") or "="),
+                                        "value": f.get("value"),
+                                    }
+                                    for f in (args.get("filters") or [])
+                                    if isinstance(f, dict)
+                                ],
+                                "limit": int(args.get("limit") or 50),
+                            }
+                            policy_ver = str(policy.policy_version or policy_store.get_policy_version() or "p0")
+                            proj_res = ontology.project_objects(
+                                proj_req,
+                                policy,
+                                user_id=caller.delegation_uid or caller.user_id,
+                                role=caller.role,
+                                policy_version=policy_ver,
+                                hide_denied_columns=opts["hide_denied_columns"],
+                                disable_sensitive_samples=opts["disable_sensitive_samples"],
+                            )
+                            proj = proj_res["projection"]
+                            policy_store.record_audit(
+                                caller=caller,
+                                action="query_metric",
+                                decision="allow",
+                                reason_code="OK",
+                                question=q_text,
+                                detail=proj.get("display_sql") or proj.get("sql") or "",
+                                tables=proj.get("source_tables") or [proj.get("canonical_table")],
+                                policy_version=policy_ver,
+                            )
+                            result = {
+                                "mode": "compile",
+                                "dry_run": True,
+                                "metric": matched_metric,
+                                "compiled_sql": proj.get("sql"),
+                                "params": proj.get("params"),
+                                "projection": proj,
+                                "provenance": {
+                                    "ontology_version": proj_res["version"],
+                                    "policy_version": policy_ver,
+                                    "query_path": "metric",
+                                    "metric_id": matched_metric["id"],
+                                    "execution_backend": "sql_only",
+                                    "applied_constraints": [c.get("id") for c in (proj.get("applied_constraints") or [])],
+                                    "referenced_tables": proj.get("source_tables") or [proj.get("canonical_table")],
+                                    "row_count": 0,
+                                    "truncated": False,
+                                    "masked_columns": [],
+                                    "applied_row_filters": [],
+                                },
+                            }
+            elif name == "project_objects":
+                object_ref = str(args.get("objectId") or args.get("object_id") or "").strip()
+                q_text = str(args.get("question") or "").strip() or f"MCP project_objects {object_ref}"
+                requested_mode = "execute" if (str(args.get("mode") or "").lower() == "execute" or bool(args.get("execute"))) else "compile"
+                policy_ver = str(policy.policy_version or policy_store.get_policy_version() or "p0")
+                if not object_ref:
+                    result = {
+                        "error": "objectId is required",
+                        "status_code": 400,
+                        "query_path": "projection",
+                        "retryable": True,
+                        "hints": _build_projection_self_heal_hints(policy, opts, ""),
+                    }
+                    is_error = True
+                else:
+                    try:
+                        proj_res = ontology.project_objects(
+                            dict(args),
+                            policy,
+                            user_id=caller.delegation_uid or caller.user_id,
+                            role=caller.role,
+                            policy_version=policy_ver,
+                            version=str(args.get("version") or "").strip() or None,
+                            hide_denied_columns=opts["hide_denied_columns"],
+                            disable_sensitive_samples=opts["disable_sensitive_samples"],
+                        )
+                        proj = proj_res["projection"]
+                        ref_tables = proj.get("source_tables") or [proj.get("canonical_table")]
+                        policy_store.record_audit(
+                            caller=caller,
+                            action="project_objects",
+                            decision="allow",
+                            reason_code="OK",
+                            question=q_text,
+                            detail=proj.get("display_sql") or proj.get("sql") or "",
+                            tables=ref_tables,
+                            policy_version=policy_ver,
+                        )
+                        result = {
+                            "mode": "compile",
+                            "dry_run": True,
+                            **proj_res,
+                            "note": (
+                                "Python 网关 MCP 当前返回确定性参数化编译结果（sql_only），如需在物理库执行请将编译后的受控 SQL 交由执行器运行。"
+                                if requested_mode == "execute"
+                                else None
+                            ),
+                            "provenance": {
+                                "ontology_version": proj_res["version"],
+                                "policy_version": policy_ver,
+                                "query_path": "projection",
+                                "execution_backend": "sql_only",
+                                "applied_constraints": [c.get("id") for c in (proj.get("applied_constraints") or [])],
+                                "referenced_tables": ref_tables,
+                                "row_count": 0,
+                                "truncated": False,
+                                "masked_columns": [],
+                                "applied_row_filters": [],
+                            },
+                        }
+                    except (KeyError, ValueError, PermissionError) as proj_exc:
+                        code = 403 if isinstance(proj_exc, PermissionError) else (404 if isinstance(proj_exc, KeyError) else 400)
+                        policy_store.record_audit(
+                            caller=caller,
+                            action="project_objects",
+                            decision="deny" if code == 403 else "filtered",
+                            reason_code=f"HTTP_{code}",
+                            question=q_text,
+                            detail=str(proj_exc),
+                            policy_version=policy_ver,
+                        )
+                        result = {
+                            "error": str(proj_exc),
+                            "status_code": code,
+                            "query_path": "projection",
+                            "retryable": code != 403,
+                            "hints": _build_projection_self_heal_hints(policy, opts, object_ref),
+                        }
+                        is_error = True
             elif name == "analyze_impact":
                 result = ontology.analyze_impact(
                     str(args.get("family") or "terms"),

@@ -514,11 +514,16 @@ export function getLocalManifest(
     counts: snap.counts,
     hidden_items_for_caller: snap.hidden_items_for_caller,
     tools: [
+      'list_metrics',
+      'query_metric',
       'browse_semantics',
       'resolve_semantics',
+      'reason_over_ontology',
+      'find_ontology_paths',
       'project_objects',
-      'execute_sql',
+      'check_consistency',
       'get_my_permissions',
+      'execute_sql',
     ],
     source: 'local_workspace',
   };

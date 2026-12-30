@@ -1136,6 +1136,38 @@ class TestOntologyEngines(unittest.TestCase):
         self.assertEqual(fan_out_proj["fan_out_warnings"][0]["cardinality"], "1:N")
         self.assertIn("order_no", fan_out_proj["fan_out_warnings"][0]["distinct_hint"])
 
+    def test_shared_mcp_contract_parity(self):
+        import json
+        from pathlib import Path
+
+        contract_path = Path(__file__).resolve().parents[2] / "shared" / "mcpContract.json"
+        contract = json.loads(contract_path.read_text(encoding="utf-8"))
+        names = [t["name"] for t in contract["coreTools"]]
+        self.assertIn("query_metric", names)
+        self.assertIn("project_objects", names)
+        self.assertIn("execute_sql", names)
+        self.assertLess(names.index("query_metric"), names.index("project_objects"))
+        self.assertLess(names.index("project_objects"), names.index("execute_sql"))
+
+        proj = next(t for t in contract["coreTools"] if t["name"] == "project_objects")
+        props = proj["inputSchema"]["properties"]
+        self.assertIn("operator", props["filters"]["items"]["properties"])
+        self.assertIn("relationId", props["traverse"]["items"]["properties"])
+        self.assertIn("function", props["aggregates"]["items"]["properties"])
+        self.assertIn("mode", props)
+        self.assertIn("question", props)
+
+        exec_tool = next(t for t in contract["coreTools"] if t["name"] == "execute_sql")
+        self.assertIn("fallback_reason", exec_tool["inputSchema"]["properties"])
+
+        # Verify Python gateway server.py references shared/mcpContract.json & exposes project_objects/query_metric
+        server_src = (Path(__file__).resolve().parents[1] / "gateway" / "server.py").read_text(encoding="utf-8")
+        self.assertIn("shared", server_src)
+        self.assertIn("mcpContract.json", server_src)
+        self.assertIn('elif name == "project_objects":', server_src)
+        self.assertIn('elif name == "query_metric":', server_src)
+        self.assertIn("fallback_reason", server_src)
+
 
 if __name__ == "__main__":
     unittest.main()

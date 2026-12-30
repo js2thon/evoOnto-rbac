@@ -36,6 +36,7 @@ import {
 import { compileObjectProjection } from '../server/aboxProjector.ts';
 import { compileOntologyGraph } from '../server/ontologyKernel.ts';
 import { buildGuardedPgQueryPlan } from '../server/pgQueryExecutor.ts';
+import { handleUserMcpRpc, USER_MCP_TOOLS } from '../server/mcpHandlers.ts';
 import type { ServerUserRecord } from '../server/store.ts';
 
 const goldenPath = path.resolve('tests/fixtures/ontology_golden.json');
@@ -1774,6 +1775,143 @@ test('Unified Ontology Kernel contract: TBox IR, Object Relation, ABox Projectio
   } finally {
     if (prevWs === undefined) delete process.env.EVO_WORKSPACE_PATH;
     else process.env.EVO_WORKSPACE_PATH = prevWs;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Shared MCP contract & 3-tier deterministic funnel: schema parity, self-healing hints, and provenance', async () => {
+  const contract = JSON.parse(
+    fs.readFileSync(path.resolve('shared/mcpContract.json'), 'utf8')
+  );
+  const names = USER_MCP_TOOLS.map((t) => t.name);
+  assert.deepEqual(
+    names,
+    contract.coreTools.map((t: { name: string }) => t.name)
+  );
+  assert.ok(names.indexOf('query_metric') < names.indexOf('project_objects'));
+  assert.ok(names.indexOf('project_objects') < names.indexOf('execute_sql'));
+
+  const projTool = USER_MCP_TOOLS.find((t) => t.name === 'project_objects');
+  assert.ok(projTool);
+  const projProps = (projTool.inputSchema.properties || {}) as Record<string, { properties?: Record<string, unknown>; items?: { properties?: Record<string, unknown> } }>;
+  assert.ok(projProps.filters?.items?.properties?.operator);
+  assert.ok(projProps.traverse?.items?.properties?.relationId);
+  assert.ok(projProps.aggregates?.items?.properties?.function);
+  assert.ok(projProps.groupBy?.items?.properties?.property);
+  assert.ok(projProps.orderBy?.items?.properties?.direction);
+  assert.ok(projProps.mode);
+  assert.ok(projProps.question);
+
+  const execTool = USER_MCP_TOOLS.find((t) => t.name === 'execute_sql');
+  assert.ok(execTool);
+  assert.ok((execTool.inputSchema.properties as Record<string, unknown>).fallback_reason);
+  assert.ok(execTool.description.includes('Fallback'));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evo-mcp-funnel-'));
+  const prevWs = process.env.EVO_WORKSPACE_PATH;
+  const prevPg = process.env.PG_ONTOLOGY_URL;
+  process.env.EVO_WORKSPACE_PATH = tmpDir;
+  delete process.env.PG_ONTOLOGY_URL;
+  try {
+    commitLocalBundle(
+      {
+        terms: [
+          { id: 'obj_order', name: '订单', type: 'object', aliases: ['order'], canonical_table: 'public.orders_demo' },
+          { id: 'p_oid', name: '订单ID', type: 'property' },
+          { id: 'p_amt', name: '金额', type: 'property' },
+        ],
+        mappings: [
+          { id: 'm_oid', term_id: 'p_oid', table: 'public.orders_demo', column: 'order_id' },
+          { id: 'm_amt', term_id: 'p_amt', table: 'public.orders_demo', column: 'amount' },
+        ],
+        relations: [],
+        constraints: [
+          { id: 'c_del', name: '未删除', type: 'hard_filter', table: 'public.orders_demo', scope: 'orders_demo', sql_filter: 'is_deleted = 0' },
+        ],
+        evidence: [],
+      },
+      'admin'
+    );
+    const adminUser = {
+      id: 'u_admin_mcp',
+      name: 'Admin',
+      role: 'admin',
+      email: 'a@x.com',
+      delegationUid: 'admin',
+      accountType: 'personal',
+      policies: {},
+    } as unknown as ServerUserRecord;
+    const opts = { hideDeniedColumns: true, disableSensitiveSamples: true, blockSelectStar: true };
+
+    const initRes = await handleUserMcpRpc({ jsonrpc: '2.0', id: 1, method: 'initialize' }, adminUser, opts);
+    assert.ok(String((initRes as { result: { instructions: string } }).result.instructions).includes('project_objects'));
+
+    // Self-healing error hints when objectId is invalid
+    const badRes = (await handleUserMcpRpc(
+      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'project_objects', arguments: { objectId: 'nonexistent_obj', question: '查订单' } } },
+      adminUser,
+      opts
+    )) as { result: { isError: boolean; content: { text: string }[] } };
+    assert.equal(badRes.result.isError, true);
+    const badPayload = JSON.parse(badRes.result.content[0].text);
+    assert.equal(badPayload.query_path, 'projection');
+    assert.equal(badPayload.retryable, true);
+    assert.ok(Array.isArray(badPayload.hints?.authorized_objects));
+    assert.ok(badPayload.hints.authorized_objects.some((o: { id: string }) => o.id === 'obj_order'));
+
+    // Successful compile mode returns standardized provenance
+    const okRes = (await handleUserMcpRpc(
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'project_objects',
+          arguments: {
+            objectId: 'obj_order',
+            properties: ['order_id', 'amount'],
+            mode: 'compile',
+            question: '查订单金额',
+          },
+        },
+      },
+      adminUser,
+      opts
+    )) as { result: { isError: boolean; content: { text: string }[] } };
+    assert.equal(okRes.result.isError, false);
+    const okPayload = JSON.parse(okRes.result.content[0].text);
+    assert.equal(okPayload.mode, 'compile');
+    assert.equal(okPayload.provenance.query_path, 'projection');
+    assert.ok(okPayload.provenance.ontology_version);
+    assert.ok(okPayload.provenance.policy_version);
+    assert.deepEqual(okPayload.provenance.applied_constraints, ['c_del']);
+
+    // L3 execute_sql records fallback_reason and query_path in provenance
+    const l3Res = (await handleUserMcpRpc(
+      {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: {
+          name: 'execute_sql',
+          arguments: {
+            sql: 'SELECT order_id, amount FROM public.orders LIMIT 5',
+            question: '用窗口函数排查订单',
+            fallback_reason: '需要 ROW_NUMBER() 窗口函数',
+          },
+        },
+      },
+      adminUser,
+      opts
+    )) as { result: { isError: boolean; content: { text: string }[] } };
+    const l3Payload = JSON.parse(l3Res.result.content[0].text);
+    assert.equal(l3Payload.provenance.query_path, 'raw_sql');
+    assert.equal(l3Payload.provenance.fallback_reason, '需要 ROW_NUMBER() 窗口函数');
+  } finally {
+    if (prevWs === undefined) delete process.env.EVO_WORKSPACE_PATH;
+    else process.env.EVO_WORKSPACE_PATH = prevWs;
+    if (prevPg === undefined) delete process.env.PG_ONTOLOGY_URL;
+    else process.env.PG_ONTOLOGY_URL = prevPg;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

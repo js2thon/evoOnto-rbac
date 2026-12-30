@@ -255,6 +255,8 @@ export interface AuditLogEntry {
   delegationEnabled: boolean;
   policyVersion?: string;
   reasonCode?: string;
+  queryPath?: 'metric' | 'projection' | 'raw_sql';
+  fallbackReason?: string;
   decision: DecisionStatus;
   httpStatus: 200 | 403;
   returnedRows: number;

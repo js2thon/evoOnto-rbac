@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import {
   browseLocalSemantics,
   buildLocalFromSchema,
@@ -21,6 +22,7 @@ import {
   sharedAboxCache,
 } from './aboxCache.ts';
 import { compileObjectProjection, type AboxProjectRequest } from './aboxProjector.ts';
+import { compileOntologyGraph } from './ontologyKernel.ts';
 import {
   computeTrajectoryStats,
   listEvolutionRuns,
@@ -55,198 +57,28 @@ interface McpToolDef {
   inputSchema: Record<string, unknown>;
 }
 
-const USER_MCP_INSTRUCTIONS = [
-  '你已接入 EvoOntology RBAC 本体语义与受控查询服务。为保证与 Web 管控台口径一致，请严格遵循以下流程：',
-  '1. 若问题是核心指标统计，优先调用 list_metrics + query_metric（由服务端确定性编译 SQL，口径 100% 一致、零幻觉）。',
-  '2. 否则先调用 browse_semantics 或 resolve_semantics 检索授权术语、物理映射（mappings）、关联关系（relations）与口径/隐私约束（constraints）。',
-  '3. 涉及跨表关联或复杂口径/规则判断时，调用 reason_over_ontology 或 find_ontology_paths 获取最短授权连接路径、受影响约束与规则推理结果。',
-  '4. 构造只读 SELECT SQL（禁止 SELECT *），严格遵循返回的所有 constraint 与 relation 连接条件；聚合统计（SUM/COUNT/AVG/GROUP BY）优先下推到 SQL 执行。',
-  '5. 调用 query_metric 或 execute_sql 时务必同时传入用户的自然语言原问题（question 参数），以便审计与口径追溯。',
-  '6. 总结答案时，请明确引用返回的 provenance 字段中的本体版本、行级过滤（applied_row_filters）、脱敏字段（masked_columns）及是否截断（truncated），不要编造未返回的数据。',
-].join('\n');
+interface SharedMcpContract {
+  schemaVersion: string;
+  instructions: string[];
+  prompts: {
+    name: string;
+    description: string;
+    arguments: { name: string; description: string; required: boolean }[];
+  }[];
+  coreTools: McpToolDef[];
+  pythonExtraTools: McpToolDef[];
+  uiSummary: { name: string; desc: string }[];
+}
 
-export const USER_MCP_PROMPTS = [
-  {
-    name: 'ontology_grounded_qa',
-    description:
-      'Standard grounded Q&A SOP: resolve ontology semantics first, respect constraints/RLS/masking, pass question to execute_sql, and cite provenance.',
-    arguments: [
-      {
-        name: 'question',
-        description: 'User business question in natural language',
-        required: true,
-      },
-    ],
-  },
-];
+const SHARED_MCP_CONTRACT = JSON.parse(
+  readFileSync(new URL('../shared/mcpContract.json', import.meta.url), 'utf8')
+) as SharedMcpContract;
 
-export const USER_MCP_TOOLS: McpToolDef[] = [
-  {
-    name: 'browse_semantics',
-    description:
-      'Search the permission-filtered ontology (with CJK bigram recall and automatic graph closure returning connected mappings, relations, and constraints).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', description: 'Keyword or business question phrase' },
-        kind: {
-          type: 'string',
-          enum: ['term', 'mapping', 'relation', 'constraint', 'all'],
-        },
-        limit: { type: 'integer', minimum: 1, maximum: 24 },
-      },
-      required: ['query'],
-    },
-  },
-  {
-    name: 'resolve_semantics',
-    description:
-      'Resolve business concept mentions to authorized physical table/column mappings, join relations, and keyword-triggered constraints.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        mentions: {
-          type: 'array',
-          items: { type: 'string' },
-          maxItems: 8,
-        },
-        context: { type: 'string' },
-      },
-      required: ['mentions'],
-    },
-  },
-  {
-    name: 'reason_over_ontology',
-    description:
-      'Run permission-filtered ontology reasoning (matched terms, triggered constraints with reasons, if-then rule inferences, optional BFS join paths, and consistency summary) with provenance.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', description: 'Business question or phrase to reason over' },
-        source: { type: 'string', description: 'Optional source concept/term for join pathfinding' },
-        target: { type: 'string', description: 'Optional target concept/term for join pathfinding' },
-        facts: {
-          description: 'Optional list of facts or key-value object for if-then rule chaining',
-        },
-        include_consistency: { type: 'boolean', description: 'Include consistency check summary (default true)' },
-        max_hops: { type: 'integer', minimum: 1, maximum: 6 },
-        version: { type: 'string' },
-      },
-      required: ['query'],
-    },
-  },
-  {
-    name: 'check_consistency',
-    description:
-      'Run consistency validation on the caller permission-filtered ontology view (duplicates, dangling refs, self-loops, domain/range mismatch, inheritance cycles, contradictory constraints).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        version: { type: 'string' },
-      },
-    },
-  },
-  {
-    name: 'find_ontology_paths',
-    description:
-      'Find shortest authorized join/semantic paths between two business concepts using BFS, returning join conditions and impacted constraints.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        source: { type: 'string', description: 'Source term id, name, or alias' },
-        target: { type: 'string', description: 'Target term id, name, or alias' },
-        max_hops: { type: 'integer', minimum: 1, maximum: 6 },
-        version: { type: 'string' },
-      },
-      required: ['source', 'target'],
-    },
-  },
-  {
-    name: 'execute_sql',
-    description:
-      'Execute a validated read-only SELECT SQL query enforcing table/column ACL, masking, and row-level filtering. Always pass `question` and cite returned `provenance`.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        sql: { type: 'string', description: 'Read-only SELECT query with explicit column list' },
-        question: {
-          type: 'string',
-          description: 'Optional natural-language business question that triggered this SQL query.',
-        },
-      },
-      required: ['sql'],
-    },
-  },
-  {
-    name: 'list_metrics',
-    description:
-      'List authorized deterministic business metrics (id, name, table, aggregation, and visible dimensions) derived from the active ontology.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'query_metric',
-    description:
-      'Execute a deterministic metric query compiled server-side from the ontology (guarantees consistent calculation across Web console and MCP Agents). Prefer this over raw execute_sql for metric questions.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        metric_id: { type: 'string', description: 'Metric term id, name, or alias from list_metrics' },
-        group_by: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Optional authorized dimension columns to group by',
-        },
-        filters: {
-          type: 'array',
-          description: 'Optional structured WHERE filters',
-          items: {
-            type: 'object',
-            properties: {
-              column: { type: 'string' },
-              operator: { type: 'string', enum: ['=', '!=', 'IN', '>=', '<=', '>', '<'] },
-              value: {},
-            },
-            required: ['column', 'operator', 'value'],
-          },
-        },
-        time_grain: {
-          type: 'string',
-          enum: ['day', 'week', 'month', 'quarter', 'year'],
-          description: 'Optional DATE_TRUNC grain if the metric defines a time_column',
-        },
-        limit: { type: 'integer', minimum: 1, maximum: 100 },
-        question: { type: 'string', description: 'Original natural-language question for audit logs' },
-      },
-      required: ['metric_id'],
-    },
-  },
-  {
-    name: 'project_objects',
-    description:
-      'Execute or compile a mapping-driven object-level ABox projection (supports multi-hop traversal, N:M bridge tables, parameterized filters, declarative aggregates, and policy-version-bound caching). Prefer this over raw execute_sql.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        objectId: { type: 'string', description: 'Root business object id, name, or alias' },
-        properties: { type: 'array', items: { type: 'string' } },
-        filters: { type: 'array', items: { type: 'object' } },
-        traverse: { type: 'array', items: { type: 'object' } },
-        aggregates: { type: 'array', items: { type: 'object' } },
-        groupBy: { type: 'array', items: { type: 'object' } },
-        orderBy: { type: 'array', items: { type: 'object' } },
-        limit: { type: 'integer', minimum: 1, maximum: 200 },
-        execute: { type: 'boolean', description: 'If true and PG_ONTOLOGY_URL is configured, run read-only query' },
-      },
-      required: ['objectId'],
-    },
-  },
-  {
-    name: 'get_my_permissions',
-    description:
-      'Return the authenticated caller effective role, visible tables, column ACL, and row-level rules.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-];
+const USER_MCP_INSTRUCTIONS = SHARED_MCP_CONTRACT.instructions.join('\n');
+
+export const USER_MCP_PROMPTS = SHARED_MCP_CONTRACT.prompts;
+
+export const USER_MCP_TOOLS: McpToolDef[] = SHARED_MCP_CONTRACT.coreTools;
 
 export const ADMIN_MCP_TOOLS: McpToolDef[] = [
   {
@@ -442,6 +274,61 @@ function makeRpcError(id: string | number | null | undefined, code: number, mess
   };
 }
 
+function buildProjectionSelfHealHints(
+  snap: {
+    terms: Record<string, unknown>[];
+    mappings: Record<string, unknown>[];
+    relations: Record<string, unknown>[];
+    constraints: Record<string, unknown>[];
+  },
+  objectRef: string
+) {
+  const graph = compileOntologyGraph(snap);
+  const allObjects = Array.from(graph.objectTypes.values());
+  const objects = allObjects.slice(0, 20).map((o) => ({
+    id: o.id,
+    name: o.name,
+    canonicalTable: o.canonicalTable,
+  }));
+  const needle = objectRef.trim().toLowerCase();
+  const matched =
+    allObjects.find(
+      (o) =>
+        o.id.toLowerCase() === needle ||
+        o.name.toLowerCase() === needle ||
+        o.aliases.some((a) => a.toLowerCase() === needle)
+    ) || null;
+  if (!matched) {
+    return {
+      authorized_objects: objects,
+      suggestion: '请使用 authorized_objects 中的 id 或 name 重试 project_objects，或先调用 browse_semantics。',
+    };
+  }
+  const availableProperties = matched.properties.slice(0, 30).map((p) => p.column);
+  const allRelations = [...graph.explicitObjectRelations, ...graph.inferredObjectRelations];
+  const availableRelations = allRelations
+    .filter((r) => r.source === matched.id || r.target === matched.id)
+    .slice(0, 20)
+    .map((r) => {
+      const targetId = r.source === matched.id ? r.target : r.source;
+      const targetObj = graph.objectTypes.get(targetId);
+      return {
+        relationId: r.id,
+        relationType: r.relationType,
+        targetObjectId: targetId,
+        targetObjectName: targetObj?.name || targetId,
+        cardinality: r.cardinality,
+        hasJoinKeys: r.joinKeys.length > 0 || Boolean(r.viaTable),
+      };
+    });
+  return {
+    matched_object: { id: matched.id, name: matched.name, canonicalTable: matched.canonicalTable },
+    available_properties: availableProperties,
+    available_relations: availableRelations,
+    suggestion: '请使用 available_properties 中的字段和 available_relations 中的 relationId/targetObjectId 修正参数后重试 project_objects。',
+  };
+}
+
 function appendMcpAuditLog(entry: {
   caller: ServerUserRecord;
   authMethod: AuthMethod;
@@ -453,6 +340,9 @@ function appendMcpAuditLog(entry: {
   httpStatus: 200 | 403;
   returnedRows: number;
   summary: string;
+  queryPath?: 'metric' | 'projection' | 'raw_sql';
+  fallbackReason?: string;
+  policyVersion?: string;
 }) {
   try {
     const state = loadState();
@@ -467,6 +357,9 @@ function appendMcpAuditLog(entry: {
       question: entry.question,
       sql: entry.sql,
       delegationEnabled: entry.delegationEnabled,
+      policyVersion: entry.policyVersion || state.policyVersion || 'p0',
+      queryPath: entry.queryPath,
+      fallbackReason: entry.fallbackReason || undefined,
       decision: entry.decision,
       httpStatus: entry.httpStatus,
       returnedRows: entry.returnedRows,
@@ -626,13 +519,27 @@ export async function handleUserMcpRpc(
         caller,
         options
       );
-      return wrapToolResult(rpcId, res);
+      const resObj = res as Record<string, unknown>;
+      const existingProv =
+        resObj.provenance && typeof resObj.provenance === 'object'
+          ? (resObj.provenance as Record<string, unknown>)
+          : {};
+      return wrapToolResult(rpcId, {
+        ...resObj,
+        provenance: {
+          ...existingProv,
+          query_path: 'metric',
+          policy_version: loadState().policyVersion || 'p0',
+        },
+      });
     }
     if (name === 'execute_sql') {
       const sql = String(args.sql || '').trim();
       const question = String(args.question || '').trim() || 'MCP execute_sql 调用';
+      const fallbackReason = String(args.fallback_reason || '').trim();
       const authMethod: AuthMethod = options.authMethod || 'mcp_oauth_bearer';
       const delegationEnabled = options.enableJdbcDelegation !== false;
+      const policyVersion = loadState().policyVersion || 'p0';
       if (!sql) {
         return wrapToolResult(rpcId, { error: 'sql 参数不能为空' }, true);
       }
@@ -678,7 +585,10 @@ export async function handleUserMcpRpc(
           decision: trace.decision,
           httpStatus: trace.httpStatus,
           returnedRows: trace.resultRows.length,
-          summary: `MCP execute_sql (local_policy_engine) · ${trace.decisionReason}`,
+          queryPath: 'raw_sql',
+          fallbackReason,
+          policyVersion,
+          summary: `MCP execute_sql [L3] (local_policy_engine) · ${trace.decisionReason}${fallbackReason ? ` · fallback: ${fallbackReason}` : ''}`,
         });
         if (trace.decision === 'deny') {
           return wrapToolResult(
@@ -688,6 +598,9 @@ export async function handleUserMcpRpc(
               status_code: 403,
               provenance: {
                 ontology_version: ontologyVersion,
+                policy_version: policyVersion,
+                query_path: 'raw_sql',
+                fallback_reason: fallbackReason || undefined,
                 execution_backend: 'local_policy_engine',
                 row_count: 0,
                 truncated: false,
@@ -710,6 +623,9 @@ export async function handleUserMcpRpc(
           truncated: false,
           provenance: {
             ontology_version: ontologyVersion,
+            policy_version: policyVersion,
+            query_path: 'raw_sql',
+            fallback_reason: fallbackReason || undefined,
             execution_backend: 'local_policy_engine',
             row_count: trace.resultRows.length,
             truncated: false,
@@ -733,6 +649,9 @@ export async function handleUserMcpRpc(
           decision: 'deny',
           httpStatus: 403,
           returnedRows: 0,
+          queryPath: 'raw_sql',
+          fallbackReason,
+          policyVersion,
           summary: errMsg,
         });
         return wrapToolResult(
@@ -740,6 +659,18 @@ export async function handleUserMcpRpc(
           {
             error: errMsg,
             status_code: 503,
+            provenance: {
+              ontology_version: ontologyVersion,
+              policy_version: policyVersion,
+              query_path: 'raw_sql',
+              fallback_reason: fallbackReason || undefined,
+              execution_backend: 'unconfigured',
+              row_count: 0,
+              truncated: false,
+              masked_columns: [],
+              applied_row_filters: [],
+              referenced_tables: [],
+            },
           },
           true
         );
@@ -751,7 +682,10 @@ export async function handleUserMcpRpc(
         });
         const isFiltered =
           pgRes.masked_columns.length > 0 || pgRes.applied_row_filters.length > 0;
-        const details: string[] = [`MCP execute_sql · 返回 ${pgRes.row_count} 行`];
+        const details: string[] = [`MCP execute_sql [L3] · 返回 ${pgRes.row_count} 行`];
+        if (fallbackReason) {
+          details.push(`fallback: ${fallbackReason}`);
+        }
         if (pgRes.masked_columns.length > 0) {
           details.push(`脱敏列: ${pgRes.masked_columns.join(', ')}`);
         }
@@ -771,12 +705,18 @@ export async function handleUserMcpRpc(
           decision: isFiltered ? 'filtered' : 'allow',
           httpStatus: 200,
           returnedRows: pgRes.row_count,
+          queryPath: 'raw_sql',
+          fallbackReason,
+          policyVersion,
           summary: details.join(' · '),
         });
         return wrapToolResult(rpcId, {
           ...pgRes,
           provenance: {
             ontology_version: ontologyVersion,
+            policy_version: policyVersion,
+            query_path: 'raw_sql',
+            fallback_reason: fallbackReason || undefined,
             execution_backend: 'postgres_live',
             row_count: pgRes.row_count,
             truncated: pgRes.truncated,
@@ -798,6 +738,9 @@ export async function handleUserMcpRpc(
           decision: statusCode === 403 ? 'deny' : 'filtered',
           httpStatus: statusCode === 403 ? 403 : 200,
           returnedRows: 0,
+          queryPath: 'raw_sql',
+          fallbackReason,
+          policyVersion,
           summary: errMsg,
         });
         return wrapToolResult(
@@ -845,26 +788,76 @@ export async function handleUserMcpRpc(
       });
     }
     if (name === 'project_objects') {
-      const reqPayload = args as unknown as AboxProjectRequest & { execute?: boolean };
+      const reqPayload = args as unknown as AboxProjectRequest & {
+        mode?: 'compile' | 'execute';
+        execute?: boolean;
+        question?: string;
+      };
+      const authMethod: AuthMethod = options.authMethod || 'mcp_oauth_bearer';
+      const delegationEnabled = options.enableJdbcDelegation !== false;
+      const question = String(reqPayload.question || '').trim() || 'MCP project_objects 调用';
+      const requestedMode: 'compile' | 'execute' =
+        reqPayload.mode === 'execute' || reqPayload.execute === true ? 'execute' : 'compile';
       const objectId = String(reqPayload.objectId || '').trim();
-      if (!objectId) {
-        return wrapToolResult(rpcId, { error: 'objectId is required', status_code: 400 }, true);
-      }
       const state = loadState();
       const policyVersion = state.policyVersion || 'p0';
       const snap = getLocalWorkspaceSnapshot(caller, options);
+      if (!objectId) {
+        return wrapToolResult(
+          rpcId,
+          {
+            error: 'objectId is required',
+            status_code: 400,
+            query_path: 'projection',
+            retryable: true,
+            hints: buildProjectionSelfHealHints(snap, ''),
+          },
+          true
+        );
+      }
       const rawVer = exportRawVersion(snap.version);
       const budget = clampQueryBudget(reqPayload.budget);
-      const compiled = compileObjectProjection(
-        {
-          terms: snap.terms,
-          mappings: snap.mappings,
-          relations: snap.relations,
-          constraints: snap.constraints,
-        },
-        { ...reqPayload, objectId, budget, dialect: reqPayload.dialect || 'postgres' },
-        { rawConstraints: rawVer.constraints }
-      );
+      let compiled: ReturnType<typeof compileObjectProjection>;
+      try {
+        compiled = compileObjectProjection(
+          {
+            terms: snap.terms,
+            mappings: snap.mappings,
+            relations: snap.relations,
+            constraints: snap.constraints,
+          },
+          { ...reqPayload, objectId, budget, dialect: reqPayload.dialect || 'postgres' },
+          { rawConstraints: rawVer.constraints }
+        );
+      } catch (compileErr) {
+        const statusCode = (compileErr as Error & { status?: number }).status || 400;
+        const errMsg = (compileErr as Error).message || '对象投影编译失败';
+        appendMcpAuditLog({
+          caller,
+          authMethod,
+          question,
+          sql: '',
+          targetTables: [],
+          delegationEnabled,
+          decision: statusCode === 403 ? 'deny' : 'filtered',
+          httpStatus: statusCode === 403 ? 403 : 200,
+          returnedRows: 0,
+          queryPath: 'projection',
+          policyVersion,
+          summary: `MCP project_objects [L2 compile error] · ${errMsg}`,
+        });
+        return wrapToolResult(
+          rpcId,
+          {
+            error: errMsg,
+            status_code: statusCode,
+            query_path: 'projection',
+            retryable: statusCode !== 403,
+            hints: buildProjectionSelfHealHints(snap, objectId),
+          },
+          true
+        );
+      }
       const { key: cacheKey, scope: cacheScope } = buildPolicyBoundCacheKey({
         userId: caller.id,
         role: caller.role,
@@ -881,11 +874,21 @@ export async function handleUserMcpRpc(
           limit: compiled.limit,
         },
       });
-      if (reqPayload.execute && isPgEnvConfigured()) {
+      const baseProvenance = {
+        ontology_version: snap.version,
+        policy_version: policyVersion,
+        query_path: 'projection' as const,
+        applied_constraints: compiled.appliedConstraints.map((c) => c.id),
+        referenced_tables: compiled.sourceTables?.length
+          ? compiled.sourceTables
+          : [compiled.canonicalTable],
+      };
+      if (requestedMode === 'execute' && isPgEnvConfigured()) {
         const cached = sharedAboxCache.get(cacheKey);
         if (cached) {
+          const cachedObj = cached as Record<string, unknown>;
           return wrapToolResult(rpcId, {
-            ...(cached as Record<string, unknown>),
+            ...cachedObj,
             cache: { hit: true, scope: cacheScope, policy_version: policyVersion, ontology_version: snap.version },
           });
         }
@@ -895,6 +898,22 @@ export async function handleUserMcpRpc(
           baseParams: compiled.guardParams,
           trustedConstraints: compiled.appliedConstraints,
         });
+        const isFiltered =
+          pgRes.masked_columns.length > 0 || pgRes.applied_row_filters.length > 0;
+        appendMcpAuditLog({
+          caller,
+          authMethod,
+          question,
+          sql: pgRes.executed_sql || compiled.displaySql,
+          targetTables: pgRes.referenced_tables,
+          delegationEnabled,
+          decision: isFiltered ? 'filtered' : 'allow',
+          httpStatus: 200,
+          returnedRows: pgRes.row_count,
+          queryPath: 'projection',
+          policyVersion,
+          summary: `MCP project_objects [L2 execute · ${compiled.objectId}] · 返回 ${pgRes.row_count} 行`,
+        });
         const payload = {
           mode: 'execute',
           dry_run: false,
@@ -902,6 +921,15 @@ export async function handleUserMcpRpc(
           policy_version: policyVersion,
           projection: compiled,
           result: pgRes,
+          provenance: {
+            ...baseProvenance,
+            execution_backend: 'postgres_live',
+            row_count: pgRes.row_count,
+            truncated: pgRes.truncated,
+            masked_columns: pgRes.masked_columns,
+            applied_row_filters: pgRes.applied_row_filters,
+            referenced_tables: pgRes.referenced_tables,
+          },
         };
         sharedAboxCache.set(cacheKey, payload, {
           policyVersion,
@@ -913,12 +941,38 @@ export async function handleUserMcpRpc(
           cache: { hit: false, scope: cacheScope, policy_version: policyVersion, ontology_version: snap.version },
         });
       }
+      appendMcpAuditLog({
+        caller,
+        authMethod,
+        question,
+        sql: compiled.displaySql,
+        targetTables: baseProvenance.referenced_tables,
+        delegationEnabled,
+        decision: 'filtered',
+        httpStatus: 200,
+        returnedRows: 0,
+        queryPath: 'projection',
+        policyVersion,
+        summary: `MCP project_objects [L2 compile · ${compiled.objectId}] · ${requestedMode === 'execute' ? 'sql_only (待配置 PG_ONTOLOGY_URL)' : 'dry_run'}`,
+      });
       return wrapToolResult(rpcId, {
         mode: 'compile',
         dry_run: true,
         version: snap.version,
         policy_version: policyVersion,
         projection: compiled,
+        note:
+          requestedMode === 'execute' && !isPgEnvConfigured()
+            ? '当前未配置 PG_ONTOLOGY_URL，已返回确定性参数化编译结果（sql_only）。'
+            : undefined,
+        provenance: {
+          ...baseProvenance,
+          execution_backend: 'sql_only',
+          row_count: 0,
+          truncated: false,
+          masked_columns: [],
+          applied_row_filters: [],
+        },
         cache: { hit: false, scope: cacheScope, policy_version: policyVersion, ontology_version: snap.version },
       });
     }

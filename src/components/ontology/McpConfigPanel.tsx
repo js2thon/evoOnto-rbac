@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Check, Copy, Eye, EyeOff, PlugZap, ShieldAlert, X } from 'lucide-react';
+import mcpContract from '../../../shared/mcpContract.json';
 
 export type McpKind = 'qa' | 'admin';
 type ConfigFormat = 'mcp_json' | 'mcp_curl' | 'ask_curl';
@@ -11,12 +12,7 @@ interface McpConfigPanelProps {
   onClose: () => void;
 }
 
-const QA_MCP_TOOLS = [
-  { name: 'browse_semantics', desc: '按关键词浏览当前用户可见的术语、映射、关系与约束' },
-  { name: 'resolve_semantics', desc: '将自然语言中的业务名词解析到受控物理表与字段' },
-  { name: 'execute_sql', desc: '经过只读校验、列权限、脱敏与行级过滤后执行 SQL' },
-  { name: 'get_my_permissions', desc: '查看当前 API Token 绑定的表/列/行级权限边界' },
-];
+const QA_MCP_TOOLS = mcpContract.uiSummary;
 
 const ADMIN_MCP_TOOLS = [
   { name: 'get_ontology_snapshot', desc: '读取指定或生效版本的完整本体与历史版本列表' },
