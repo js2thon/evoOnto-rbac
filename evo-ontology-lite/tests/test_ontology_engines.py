@@ -730,9 +730,9 @@ class TestOntologyEngines(unittest.TestCase):
         self.assertEqual(compiled["limit"], 100)
         self.assertEqual(compiled["estimated_joins"], 3)
         self.assertIn('"public"."rel_order_tag"', compiled["sql"])
-        self.assertIn("is_deleted = 0", compiled["sql"])
+        self.assertIn('("t0"."is_deleted" = %s)', compiled["sql"])
         self.assertNotIn("paid", compiled["sql"])
-        self.assertEqual(compiled["params"], ["paid", "pending", 100])
+        self.assertEqual(compiled["params"], ["paid", "pending", 100, 0])
 
         with self.assertRaises(ValueError):
             compile_object_projection(
@@ -849,10 +849,85 @@ class TestOntologyEngines(unittest.TestCase):
         self.assertEqual(compiled["estimated_joins"], 2)
         self.assertIn("SUM(", compiled["sql"])
         self.assertIn("GROUP BY", compiled["sql"])
-        self.assertIn("is_deleted = 0", compiled["sql"])
+        self.assertIn('"t0"."is_deleted" = $2', compiled["sql"])
+        self.assertEqual(compiled["params"], [["books", "toys"], 0])
+        self.assertEqual(compiled["guard_params"], [["books", "toys"]])
         self.assertNotIn("tenant_id = 999", compiled["sql"])
-        self.assertNotIn("is_deleted = 0", compiled["guard_sql"])
+        self.assertNotIn("is_deleted", compiled["guard_sql"])
         self.assertEqual(compiled["applied_constraints"][0]["table"], "public.orders")
+        self.assertEqual(compiled["applied_constraints"][0]["filter_ast"]["kind"], "compare")
+
+        for bad_filter in (
+            "1=1; DROP TABLE orders",
+            "EXISTS (SELECT 1 FROM pg_shadow)",
+            "pg_read_binary_file('/etc/passwd') = 'x'",
+            "status = 'paid' OR (SELECT 1) = 1",
+        ):
+            with self.assertRaises(ValueError):
+                compile_object_projection(
+                    filtered,
+                    {"objectId": ord_obj["id"], "properties": ["order_id"]},
+                    raw_constraints=[{"id": "c_evil", "table": "public.orders", "sql_filter": bad_filter}],
+                )
+
+        ast_compiled = compile_object_projection(
+            filtered,
+            {"objectId": ord_obj["id"], "properties": ["order_id"], "dialect": "postgres"},
+            raw_constraints=[
+                {
+                    "id": "c_ast",
+                    "table": "public.orders",
+                    "filter_ast": {
+                        "kind": "and",
+                        "items": [
+                            {"kind": "compare", "column": "is_deleted", "operator": "=", "value": 0},
+                            {"kind": "in", "column": "status", "values": ["paid", "shipped"]},
+                        ],
+                    },
+                }
+            ],
+        )
+        self.assertIn('"t0"."is_deleted" = $1', ast_compiled["sql"])
+        self.assertIn('"t0"."status" IN ($2, $3)', ast_compiled["sql"])
+        self.assertEqual(ast_compiled["params"], [0, "paid", "shipped"])
+
+        # Equivalent-class join key validation & remapping
+        eq_records = {
+            "terms": [
+                {"id": "obj_a", "name": "A", "type": "entity", "canonical_table": "public.tbl_a"},
+                {"id": "obj_b_diff", "name": "B_Diff", "type": "entity", "canonical_table": "public.tbl_b"},
+                {"id": "obj_b_match", "name": "B_Match", "type": "entity", "canonical_table": "public.tbl_b_ok"},
+                {"id": "obj_b_type_bad", "name": "B_TypeBad", "type": "entity", "canonical_table": "public.tbl_b_bad"},
+                {"id": "obj_target", "name": "Target", "type": "entity", "canonical_table": "public.tbl_target"},
+            ],
+            "mappings": [
+                {"id": "m1", "term_id": "p_a_fk", "table": "public.tbl_a", "column": "target_id", "data_type": "bigint"},
+                {"id": "m2", "term_id": "p_b_other", "table": "public.tbl_b", "column": "other_key", "data_type": "bigint"},
+                {"id": "m3", "term_id": "p_bok_fk", "table": "public.tbl_b_ok", "column": "target_id", "data_type": "integer"},
+                {"id": "m4", "term_id": "p_bbad_fk", "table": "public.tbl_b_bad", "column": "target_id", "data_type": "varchar"},
+                {"id": "m5", "term_id": "p_t_pk", "table": "public.tbl_target", "column": "target_id", "data_type": "bigint"},
+            ],
+            "relations": [
+                {"id": "eq_diff", "source": "obj_a", "relation_type": "equivalent_class", "target": "obj_b_diff"},
+                {"id": "eq_match", "source": "obj_a", "relation_type": "equivalent_class", "target": "obj_b_match"},
+                {"id": "eq_type_bad", "source": "obj_a", "relation_type": "equivalent_class", "target": "obj_b_type_bad"},
+                {
+                    "id": "rel_a_t",
+                    "source": "obj_a",
+                    "relation_type": "links_to",
+                    "target": "obj_target",
+                    "join_keys": [{"source_table": "public.tbl_a", "source_column": "target_id", "target_table": "public.tbl_target", "target_column": "target_id"}],
+                },
+            ],
+            "constraints": [],
+        }
+        eq_graph = compile_ontology_graph(eq_records)
+        inf_diff = next(e for e in eq_graph["inferred_object_relations"] if e["axiom"] == "equivalent_class" and e["source"] == "obj_b_diff")
+        self.assertEqual(inf_diff["join_keys"], [])
+        inf_bad = next(e for e in eq_graph["inferred_object_relations"] if e["axiom"] == "equivalent_class" and e["source"] == "obj_b_type_bad")
+        self.assertEqual(inf_bad["join_keys"], [])
+        inf_match = next(e for e in eq_graph["inferred_object_relations"] if e["axiom"] == "equivalent_class" and e["source"] == "obj_b_match")
+        self.assertEqual(inf_match["join_keys"][0]["source_table"], "public.tbl_b_ok")
 
         # 2) Adapter cache hit/miss + policy_version invalidation + disambiguation.json persistence
         with tempfile.TemporaryDirectory() as tmp:

@@ -2924,7 +2924,7 @@ async function startServer(): Promise<void> {
           maxRows: compiled.limit,
           enforceRlsPredicates: state.simulatorOptions.enforceRlsPredicates ?? true,
           defaultUnconfiguredColumnPolicy: state.simulatorOptions.defaultUnconfiguredColumnPolicy ?? 'deny',
-          baseParams: compiled.params,
+          baseParams: compiled.guardParams,
           trustedConstraints: compiled.appliedConstraints,
         });
         const payload = {

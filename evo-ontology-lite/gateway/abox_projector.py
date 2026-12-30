@@ -20,15 +20,12 @@ import time
 from collections import OrderedDict
 from typing import Any
 
+from .filter_ast import compile_filter_ast, resolve_constraint_filter_ast
 from .ontology_kernel import compile_ontology_graph, flip_cardinality
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _ALLOWED_OPS = frozenset({"=", "!=", ">", ">=", "<", "<=", "IN", "LIKE"})
 _ALLOWED_AGG_FNS = frozenset({"COUNT", "SUM", "AVG", "MIN", "MAX"})
-_UNSAFE_CONSTRAINT_RE = re.compile(
-    r"[;]|--|/\*|\b(union|drop|delete|insert|update|alter|create|grant|revoke|exec|pg_sleep|pg_read_file)\b",
-    re.IGNORECASE,
-)
 
 
 def _quote_ident(part: str) -> str:
@@ -321,6 +318,16 @@ def compile_object_projection(
                 raise ValueError(f"查询预算超限：关联跳转总数超出上限 ({budget['max_joins']})")
             jk = join_keys[0]
             forward = edge["source"] == from_id
+            mapped_cols = graph.get("mapped_columns_by_table") or {}
+            if edge.get("is_inferred") and mapped_cols:
+                from_tbl_key = (table_by_obj.get(from_id) or "").lower()
+                tgt_tbl_key = target_table.lower()
+                from_col = (jk["source_column"] if forward else jk["target_column"]).lower()
+                tgt_col = (jk["target_column"] if forward else jk["source_column"]).lower()
+                from_set = mapped_cols.get(from_tbl_key)
+                tgt_set = mapped_cols.get(tgt_tbl_key)
+                if (from_set is not None and from_col not in from_set) or (tgt_set is not None and tgt_col not in tgt_set):
+                    raise ValueError(f"推导关系 {edge['id']} 的连接键未通过新对象物理映射校验，禁止直接生成 JOIN")
             if from_id == root_id and len(source_tables) > 1:
                 shard_cols.add(jk["source_column"] if forward else jk["target_column"])
             on_c = _single_on(jk, from_alias, t_alias, forward)
@@ -458,13 +465,15 @@ def compile_object_projection(
             elif terminal_states:
                 _push_in(talias, status_col, terminal_states, negate=True)
 
+    guard_params = list(params)
     active_obj_ids = set(alias_by_obj.keys())
     active_term_ids = {p["term_id"] for p in selected if p.get("term_id")}
     applied_constraints: list[dict[str, Any]] = []
     constraint_where_clauses: list[str] = []
     for c in (raw_constraints if raw_constraints is not None else (records.get("constraints") or [])):
         raw_filter = str(c.get("sql_filter") or c.get("default_where") or "").strip()
-        if not raw_filter:
+        has_ast = c.get("filter_ast") is not None
+        if not raw_filter and not has_ast:
             continue
         target = str(c.get("target") or "").strip()
         tbl_raw = str(c.get("table") or "").strip().lower()
@@ -472,18 +481,39 @@ def compile_object_projection(
         matches_table = bool(tbl_raw) and (tbl_raw in active_tables)
         if not (matches_target or matches_table):
             continue
-        if _UNSAFE_CONSTRAINT_RE.search(raw_filter):
-            raise ValueError(f"拒绝不安全的强制过滤约束 ({c.get('id') or 'unknown'}): {raw_filter}")
+        try:
+            ast = resolve_constraint_filter_ast(c)
+        except ValueError as exc:
+            raise ValueError(f"拒绝不安全的强制过滤约束 ({c.get('id') or 'unknown'}): {exc}") from exc
+        if ast is None:
+            continue
         inferred_table = tbl_raw or table_by_obj.get(target) or next(
             (p["table"].lower() for p in selected if p.get("term_id") == target), root_table.lower()
         )
+        matched_obj_id = (
+            target if target in alias_by_obj
+            else next((oid for oid, t in table_by_obj.items() if t == inferred_table), None)
+            or next((p["object_id"] for p in selected if p.get("term_id") == target), None)
+            or root_id
+        )
+        target_alias = alias_by_obj.get(matched_obj_id) or root_alias
+        c_sql, c_params, c_cols = compile_filter_ast(
+            ast,
+            dialect=dialect,
+            param_offset=len(params),
+            table_alias=target_alias,
+        )
+        params.extend(c_params)
+        if matched_obj_id == root_id and len(source_tables) > 1:
+            shard_cols.update(c_cols)
         applied_constraints.append({
             "id": str(c.get("id") or ""),
             "table": inferred_table,
-            "sql_filter": raw_filter,
+            "sql_filter": raw_filter or c_sql,
+            "filter_ast": ast,
             "scope": c.get("scope"),
         })
-        constraint_where_clauses.append(f"({raw_filter})")
+        constraint_where_clauses.append(f"({c_sql})")
 
     order_parts: list[str] = []
     for ob in request.get("orderBy") or request.get("order_by") or []:
@@ -538,6 +568,7 @@ def compile_object_projection(
         "guard_sql": guard_sql,
         "display_sql": display_sql,
         "params": params,
+        "guard_params": guard_params,
         "selected_projections": selected,
         "joins": joins,
         "applied_constraints": applied_constraints,

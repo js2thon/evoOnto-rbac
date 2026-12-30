@@ -164,6 +164,18 @@ export const BUILTIN_INVERSES: Record<string, string> = {
 
 const NON_NUMERIC_TYPE_RE = /\b(varchar|char|text|citext|uuid|json|jsonb|date|time|timestamp|bool|boolean|bytea|enum)\b/i;
 
+function normalizeTypeFamily(rawType?: string): 'numeric' | 'string' | 'temporal' | 'bool' | null {
+  const dt = String(rawType || '').trim().toLowerCase();
+  if (!dt) return null;
+  if (/\b(bool|boolean)\b/.test(dt)) return 'bool';
+  if (/\b(date|time|timestamp)\b/.test(dt)) return 'temporal';
+  if (/\b(int|integer|bigint|smallint|serial|numeric|decimal|float|double|real|number)\b/.test(dt)) {
+    return 'numeric';
+  }
+  if (/\b(varchar|char|text|citext|uuid|string)\b/.test(dt)) return 'string';
+  return null;
+}
+
 export function normalizeTermType(rawType: unknown): CanonicalTermType {
   const low = String(rawType || '').trim().toLowerCase();
   if (low === 'metric' || low === 'measure' || low === 'kpi') return 'metric';
@@ -544,40 +556,99 @@ export function compileOntologyGraph(
     }
   }
 
-  // 2) equivalent_class transfer
+  // 2) equivalent_class transfer (NEVER blindly copy join_keys across different physical tables!)
+  const resolveEquivalentJoinKeys = (
+    edge: KernelRelationEdge,
+    side: 'source' | 'target',
+    peerId: string
+  ): { joinKeys: StructuredJoinKey[]; viaTable?: string; reason?: string } => {
+    if (edge.joinKeys.length === 0) return { joinKeys: [] };
+    if (edge.viaTable) {
+      // N:M bridge keys belong to the original table pair; require explicit relation mapping
+      return { joinKeys: [], reason: 'bridge_requires_explicit_mapping' };
+    }
+    const origId = side === 'source' ? edge.source : edge.target;
+    const origObj = objectTypes.get(origId);
+    const peerObj = objectTypes.get(peerId);
+    const origTbl = String(origObj?.canonicalTable || '').trim().toLowerCase();
+    const peerTbl = String(peerObj?.canonicalTable || '').trim().toLowerCase();
+    if (!origTbl || !peerTbl) {
+      return { joinKeys: [], reason: 'missing_canonical_table' };
+    }
+    if (origTbl === peerTbl) {
+      // Same underlying physical table — safe to preserve join_keys verbatim
+      return { joinKeys: edge.joinKeys.map((k) => ({ ...k })) };
+    }
+
+    const peerCols = mappedColumnsByTable.get(peerTbl);
+    if (!peerCols || peerCols.size === 0) {
+      // Fail-closed: peer physical table has no verified column mappings
+      return { joinKeys: [], reason: 'peer_table_unmapped' };
+    }
+
+    const remapped: StructuredJoinKey[] = [];
+    for (const jk of edge.joinKeys) {
+      const origCol = (side === 'source' ? jk.source_column : jk.target_column).toLowerCase();
+      if (!peerCols.has(origCol)) {
+        return { joinKeys: [], reason: `peer_missing_column:${peerTbl}.${origCol}` };
+      }
+      const origDt = dataTypeByTableCol.get(`${origTbl}.${origCol}`);
+      const peerDt = dataTypeByTableCol.get(`${peerTbl}.${origCol}`);
+      const fOrig = normalizeTypeFamily(origDt);
+      const fPeer = normalizeTypeFamily(peerDt);
+      if (fOrig && fPeer && fOrig !== fPeer) {
+        return { joinKeys: [], reason: `peer_type_mismatch:${origCol}` };
+      }
+      remapped.push(
+        side === 'source'
+          ? { ...jk, source_table: peerObj!.canonicalTable }
+          : { ...jk, target_table: peerObj!.canonicalTable }
+      );
+    }
+    return { joinKeys: remapped };
+  };
+
   if (eqAdj.size > 0) {
     for (const e of explicitObjectRelations) {
       if (EQUIVALENT_TYPES.has(e.relationType)) continue;
       for (const eq of eqAdj.get(e.source) || []) {
         if (eq.peer === e.target) continue;
+        const resolved = resolveEquivalentJoinKeys(e, 'source', eq.peer);
         pushInferred({
           id: `inf_eq_${eq.id}_${e.id}`,
           source: eq.peer,
           relationType: e.relationType,
           target: e.target,
           cardinality: e.cardinality,
-          viaTable: e.viaTable,
-          joinKeys: e.joinKeys,
+          viaTable: resolved.viaTable,
+          joinKeys: resolved.joinKeys,
           isInferred: true,
           axiom: 'equivalent_class',
           derivedFrom: [eq.id, e.id],
-          explanation: `由等价类 ${eq.peer} ≡ ${e.source} 迁移关系 ${e.relationType}`,
+          explanation:
+            resolved.joinKeys.length > 0
+              ? `由等价类 ${eq.peer} ≡ ${e.source} 迁移关系 ${e.relationType}（已校验物理映射并重映射连接键）`
+              : `由等价类 ${eq.peer} ≡ ${e.source} 迁移语义关系 ${e.relationType}（未通过新对象物理映射校验，不可直接用于 JOIN）`,
         });
       }
       for (const eq of eqAdj.get(e.target) || []) {
         if (e.source === eq.peer) continue;
+        const resolved = resolveEquivalentJoinKeys(e, 'target', eq.peer);
         pushInferred({
           id: `inf_eq_${e.id}_${eq.id}`,
           source: e.source,
           relationType: e.relationType,
           target: eq.peer,
           cardinality: e.cardinality,
-          viaTable: e.viaTable,
-          joinKeys: e.joinKeys,
+          viaTable: resolved.viaTable,
+          joinKeys: resolved.joinKeys,
           isInferred: true,
           axiom: 'equivalent_class',
           derivedFrom: [e.id, eq.id],
-          explanation: `由等价类 ${e.target} ≡ ${eq.peer} 迁移关系 ${e.relationType}`,
+          explanation:
+            resolved.joinKeys.length > 0
+              ? `由等价类 ${e.target} ≡ ${eq.peer} 迁移关系 ${e.relationType}（已校验物理映射并重映射连接键）`
+              : `由等价类 ${e.target} ≡ ${eq.peer} 迁移语义关系 ${e.relationType}（未通过新对象物理映射校验，不可直接用于 JOIN）`,
         });
       }
     }
@@ -700,7 +771,7 @@ export function compileOntologyGraph(
   // Executable semantics diagnostics (join_keys mapped? aggregate data types numeric?)
   const diagnostics: KernelDiagnostic[] = [];
   if (mappedColumnsByTable.size > 0) {
-    for (const e of explicitObjectRelations) {
+    for (const e of [...explicitObjectRelations, ...inferredObjectRelations]) {
       for (const jk of e.joinKeys) {
         const srcCols = mappedColumnsByTable.get(jk.source_table.toLowerCase());
         if (srcCols && !srcCols.has(jk.source_column.toLowerCase())) {

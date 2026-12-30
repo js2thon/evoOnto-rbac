@@ -10,6 +10,11 @@ import { loadState, type ServerUserRecord } from './store.ts';
 import { isValidSqlIdentifier, lookupTablePolicy } from './policyMatch.ts';
 import { isDomainDenied, resolveTableDomain } from './semanticPolicy.ts';
 import { evaluateUnifiedSemanticPolicy } from './policyDecisionEngine.ts';
+import {
+  compileFilterAst,
+  resolveConstraintFilterAst,
+  type FilterAstNode,
+} from './filterAst.ts';
 import { analyzeSqlLineage, tokenizeSql } from './sqlLineage.ts';
 
 const { Client } = pg;
@@ -439,7 +444,7 @@ export function buildGuardedPgQueryPlan(
     pushdownMasking?: boolean;
     defaultUnconfiguredColumnPolicy?: UnconfiguredColumnPolicy;
     baseParams?: unknown[];
-    trustedConstraints?: { id: string; table?: string; sql_filter: string }[];
+    trustedConstraints?: { id: string; table?: string; sql_filter?: string; filter_ast?: FilterAstNode }[];
   }
 ): PgGuardPlan {
   const sql = String(rawSql || '').trim().replace(/;+\s*$/, '');
@@ -692,17 +697,25 @@ export function buildGuardedPgQueryPlan(
   // 3) Build parameterized RLS + trusted TBox constraint CTEs for referenced tables
   const rlsCtes: string[] = [];
   const cteByTable = new Map<string, string>();
-  const trustedByTable = new Map<string, { id: string; sql_filter: string }[]>();
+  const trustedByTable = new Map<string, { id: string; ast: FilterAstNode }[]>();
   for (const tc of options.trustedConstraints || []) {
-    const filter = String(tc.sql_filter || '').trim();
-    if (!filter || /[;]|--|\/\*/.test(filter)) continue;
+    let ast: FilterAstNode | null = null;
+    try {
+      ast = resolveConstraintFilterAst(tc as Record<string, unknown>);
+    } catch (parseErr) {
+      throw createGuardError(
+        `安全拦截：TBox 强制约束 (${String(tc.id || 'tbox_constraint')}) 未通过 AST 白名单校验：${(parseErr as Error).message}`,
+        400
+      );
+    }
+    if (!ast) continue;
     const rawTbl = String(tc.table || '').trim().toLowerCase();
     const matchedTbl = rawTbl
       ? referencedTables.find((rt) => rt === rawTbl || rt.endsWith(`.${rawTbl}`) || rawTbl.endsWith(`.${rt}`))
       : referencedTables[0];
     if (!matchedTbl) continue;
     const arr = trustedByTable.get(matchedTbl) || [];
-    arr.push({ id: String(tc.id || 'tbox_constraint'), sql_filter: filter });
+    arr.push({ id: String(tc.id || 'tbox_constraint'), ast });
     trustedByTable.set(matchedTbl, arr);
   }
   let cteIdx = 0;
@@ -734,7 +747,13 @@ export function buildGuardedPgQueryPlan(
 
     const tcList = trustedByTable.get(tbl) || [];
     for (const tc of tcList) {
-      predicates.push(`(${tc.sql_filter})`);
+      const compiledTc = compileFilterAst(tc.ast, {
+        dialect: 'postgres',
+        paramOffset: params.length,
+        stripTableQualifier: true,
+      });
+      params.push(...compiledTc.params);
+      predicates.push(`(${compiledTc.sql})`);
       appliedRowFilters.push(`${tbl}[TBox:${tc.id}]`);
     }
 
@@ -893,7 +912,7 @@ export async function executeGuardedPostgresQuery(
     pushdownMasking?: boolean;
     defaultUnconfiguredColumnPolicy?: UnconfiguredColumnPolicy;
     baseParams?: unknown[];
-    trustedConstraints?: { id: string; table?: string; sql_filter: string }[];
+    trustedConstraints?: { id: string; table?: string; sql_filter?: string; filter_ast?: FilterAstNode }[];
   }
 ): Promise<GuardedPgQueryResult> {
   const connUrl = (process.env.PG_ONTOLOGY_URL || '').trim();

@@ -383,10 +383,10 @@ test('OBDA 3-Step: projection compiler (1:N + N:M + parameterized IN + raw const
   assert.equal(compiled.limit, 100);
   assert.equal(compiled.estimatedJoins, 3); // 1 for customer + 2 for N:M bridge
   assert.ok(compiled.sql.includes('"public"."rel_order_tag"'));
-  assert.ok(compiled.sql.includes('is_deleted = 0'));
+  assert.ok(compiled.sql.includes('("t0"."is_deleted" = $3)'));
   assert.ok(compiled.sql.includes('ANY($1::text[])') && compiled.sql.includes('$2'));
   assert.ok(!compiled.sql.includes('paid'));
-  assert.deepEqual(compiled.params, [['paid', 'pending'], 100]);
+  assert.deepEqual(compiled.params, [['paid', 'pending'], 100, 0]);
 
   // Budget enforcement rejects excessive joins
   assert.throws(
@@ -449,11 +449,12 @@ test('OBDA 3-Step: projection compiler (1:N + N:M + parameterized IN + raw const
     enforceRlsPredicates: true,
     baseParams: compiled.params,
   });
-  assert.equal(plan.params.length, 3); // 2 baseParams (array + scalar) + 1 RLS param
+  assert.equal(plan.params.length, 4); // 3 baseParams (array + amount + AST constraint) + 1 RLS param
   assert.deepEqual(plan.params[0], ['paid', 'pending']);
   assert.equal(plan.params[1], 100);
-  assert.equal(plan.params[2], 'paid');
-  assert.ok(plan.rewrittenSql.includes('$3'));
+  assert.equal(plan.params[2], 0);
+  assert.equal(plan.params[3], 'paid');
+  assert.ok(plan.rewrittenSql.includes('$4'));
 
   // Step 3: Policy-version-bound LRU+TTL cache + budget clamping
   const clamped = clampQueryBudget({ maxRows: 9999, maxJoins: 99, maxExecutionMs: 999999, ttlMs: 10 });
@@ -1143,10 +1144,10 @@ test('OBDA 3-Step: projection compiler (1:N + N:M + parameterized IN + raw const
   assert.equal(compiled.limit, 100);
   assert.equal(compiled.estimatedJoins, 3); // 1 for customer + 2 for N:M bridge
   assert.ok(compiled.sql.includes('"public"."rel_order_tag"'));
-  assert.ok(compiled.sql.includes('is_deleted = 0'));
+  assert.ok(compiled.sql.includes('("t0"."is_deleted" = $3)'));
   assert.ok(compiled.sql.includes('ANY($1::text[])') && compiled.sql.includes('$2'));
   assert.ok(!compiled.sql.includes('paid'));
-  assert.deepEqual(compiled.params, [['paid', 'pending'], 100]);
+  assert.deepEqual(compiled.params, [['paid', 'pending'], 100, 0]);
 
   // Budget enforcement rejects excessive joins
   assert.throws(
@@ -1209,11 +1210,12 @@ test('OBDA 3-Step: projection compiler (1:N + N:M + parameterized IN + raw const
     enforceRlsPredicates: true,
     baseParams: compiled.params,
   });
-  assert.equal(plan.params.length, 3); // 2 baseParams (array + scalar) + 1 RLS param
+  assert.equal(plan.params.length, 4); // 3 baseParams (array + amount + AST constraint) + 1 RLS param
   assert.deepEqual(plan.params[0], ['paid', 'pending']);
   assert.equal(plan.params[1], 100);
-  assert.equal(plan.params[2], 'paid');
-  assert.ok(plan.rewrittenSql.includes('$3'));
+  assert.equal(plan.params[2], 0);
+  assert.equal(plan.params[3], 'paid');
+  assert.ok(plan.rewrittenSql.includes('$4'));
 
   // Step 3: Policy-version-bound LRU+TTL cache + budget clamping
   const clamped = clampQueryBudget({ maxRows: 9999, maxJoins: 99, maxExecutionMs: 999999, ttlMs: 10 });
@@ -1350,11 +1352,14 @@ test('P0-P2 Audit Fixes: multi-hop traversal, aggregates, dialects, tightened co
 
   assert.equal(compiledAgg.estimatedJoins, 2);
   assert.ok(compiledAgg.sql.includes('SUM(') && compiledAgg.sql.includes('GROUP BY'));
-  assert.ok(compiledAgg.sql.includes('is_deleted = 0'));
+  assert.ok(compiledAgg.sql.includes('"t0"."is_deleted" = $2'), `Expected alias-qualified parameterized constraint, got: ${compiledAgg.sql}`);
+  assert.deepEqual(compiledAgg.params, [['books', 'electronics'], 0]);
+  assert.deepEqual(compiledAgg.guardParams, [['books', 'electronics']]);
   assert.ok(!compiledAgg.sql.includes('tenant_id = 999'), 'Unscoped constraint must not broadcast globally');
-  assert.ok(!compiledAgg.guardSql.includes('is_deleted = 0'), 'guardSql should omit raw TBox sql_filter');
+  assert.ok(!compiledAgg.guardSql.includes('is_deleted'), 'guardSql should omit TBox constraint');
   assert.equal(compiledAgg.appliedConstraints.length, 1);
   assert.equal(compiledAgg.appliedConstraints[0].table, 'public.orders');
+  assert.equal(compiledAgg.appliedConstraints[0].filter_ast?.kind, 'compare');
 
   // Verify sqlite and pyformat dialects
   const compiledSqlite = compileObjectProjection(
@@ -1369,7 +1374,8 @@ test('P0-P2 Audit Fixes: multi-hop traversal, aggregates, dialects, tightened co
     { rawConstraints }
   );
   assert.ok(compiledSqlite.sql.includes('IN (?, ?)'));
-  assert.deepEqual(compiledSqlite.params, ['paid', 'shipped']);
+  assert.ok(compiledSqlite.sql.includes('("t0"."is_deleted" = ?)'));
+  assert.deepEqual(compiledSqlite.params, ['paid', 'shipped', 0]);
 
   const compiledPy = compileObjectProjection(
     filteredRecords,
@@ -1384,16 +1390,47 @@ test('P0-P2 Audit Fixes: multi-hop traversal, aggregates, dialects, tightened co
   );
   assert.ok(compiledPy.sql.includes('%s'));
 
-  // Unsafe SQL filter must be rejected
-  assert.throws(
-    () =>
-      compileObjectProjection(
-        filteredRecords,
-        { objectId: String(ordObj.id), properties: ['order_id'] },
-        { rawConstraints: [{ id: 'c_evil', table: 'public.orders', sql_filter: '1=1; DROP TABLE orders' }] }
-      ),
-    /不安全|unsafe|拒绝/i
+  // Unsafe SQL filters (subqueries, function calls, DDL/comments) must be rejected by strict AST whitelist
+  for (const badFilter of [
+    '1=1; DROP TABLE orders',
+    'EXISTS (SELECT 1 FROM pg_shadow)',
+    "pg_read_binary_file('/etc/passwd') = 'x'",
+    "status = 'paid' OR (SELECT 1) = 1",
+  ]) {
+    assert.throws(
+      () =>
+        compileObjectProjection(
+          filteredRecords,
+          { objectId: String(ordObj.id), properties: ['order_id'] },
+          { rawConstraints: [{ id: 'c_evil', table: 'public.orders', sql_filter: badFilter }] }
+        ),
+      /不安全|拒绝|禁止|非法/
+    );
+  }
+
+  // Structured filter_ast compiles directly with table alias qualification & bound params
+  const astCompiled = compileObjectProjection(
+    filteredRecords,
+    { objectId: String(ordObj.id), properties: ['order_id'], dialect: 'postgres' },
+    {
+      rawConstraints: [
+        {
+          id: 'c_ast',
+          table: 'public.orders',
+          filter_ast: {
+            kind: 'and',
+            items: [
+              { kind: 'compare', column: 'is_deleted', operator: '=', value: 0 },
+              { kind: 'in', column: 'status', values: ['paid', 'shipped'] },
+            ],
+          },
+        },
+      ],
+    }
   );
+  assert.ok(astCompiled.sql.includes('"t0"."is_deleted" = $1'));
+  assert.ok(astCompiled.sql.includes('"t0"."status" IN ($2, $3)'));
+  assert.deepEqual(astCompiled.params, [0, 'paid', 'shipped']);
 
   // Trusted TBox filter injected inside CTE even when is_deleted is DENIED to the user (zero false 403!)
   const restrictedUser = {
@@ -1429,11 +1466,69 @@ test('P0-P2 Audit Fixes: multi-hop traversal, aggregates, dialects, tightened co
     blockSelectStar: true,
     maxRows: compiledAgg.limit,
     enforceRlsPredicates: true,
-    baseParams: compiledAgg.params,
+    baseParams: compiledAgg.guardParams,
     trustedConstraints: compiledAgg.appliedConstraints,
   });
-  assert.ok(plan.rewrittenSql.includes('(is_deleted = 0)'), 'Trusted filter must be injected into table CTE');
-  assert.equal(plan.params.length, 2); // array filter + RLS status param
+  assert.ok(plan.rewrittenSql.includes('("is_deleted" = $3)'), `Expected parameterized constraint in CTE, got: ${plan.rewrittenSql}`);
+  assert.deepEqual(plan.params, [['books', 'electronics'], 'paid', 0]);
+
+  // PG guard must ALSO reject malicious raw sql_filter passed via trustedConstraints (no raw splicing!)
+  assert.throws(
+    () =>
+      buildGuardedPgQueryPlan(compiledAgg.guardSql, restrictedUser, {
+        blockSelectStar: true,
+        maxRows: compiledAgg.limit,
+        enforceRlsPredicates: true,
+        baseParams: compiledAgg.guardParams,
+        trustedConstraints: [
+          { id: 'c_bad_pg', table: 'public.orders', sql_filter: "EXISTS (SELECT 1 FROM pg_shadow)" },
+        ],
+      }),
+    /AST 白名单|安全拦截|禁止/
+  );
+
+  // Equivalent-class relation transfer must validate peer physical mappings & NOT blindly copy join_keys
+  const eqRecords = {
+    terms: [
+      { id: 'obj_a', name: 'A', type: 'entity', canonical_table: 'public.tbl_a' },
+      { id: 'obj_b_diff', name: 'B_Diff', type: 'entity', canonical_table: 'public.tbl_b' },
+      { id: 'obj_b_match', name: 'B_Match', type: 'entity', canonical_table: 'public.tbl_b_ok' },
+      { id: 'obj_b_type_bad', name: 'B_TypeBad', type: 'entity', canonical_table: 'public.tbl_b_bad' },
+      { id: 'obj_b_same', name: 'B_Same', type: 'entity', canonical_table: 'public.tbl_a' },
+      { id: 'obj_target', name: 'Target', type: 'entity', canonical_table: 'public.tbl_target' },
+    ],
+    mappings: [
+      { id: 'm1', term_id: 'p_a_fk', table: 'public.tbl_a', column: 'target_id', data_type: 'bigint' },
+      { id: 'm2', term_id: 'p_b_other', table: 'public.tbl_b', column: 'other_key', data_type: 'bigint' },
+      { id: 'm3', term_id: 'p_bok_fk', table: 'public.tbl_b_ok', column: 'target_id', data_type: 'integer' },
+      { id: 'm4', term_id: 'p_bbad_fk', table: 'public.tbl_b_bad', column: 'target_id', data_type: 'varchar' },
+      { id: 'm5', term_id: 'p_t_pk', table: 'public.tbl_target', column: 'target_id', data_type: 'bigint' },
+    ],
+    relations: [
+      { id: 'eq_diff', source: 'obj_a', relation_type: 'equivalent_class', target: 'obj_b_diff' },
+      { id: 'eq_match', source: 'obj_a', relation_type: 'equivalent_class', target: 'obj_b_match' },
+      { id: 'eq_type_bad', source: 'obj_a', relation_type: 'equivalent_class', target: 'obj_b_type_bad' },
+      { id: 'eq_same', source: 'obj_a', relation_type: 'equivalent_class', target: 'obj_b_same' },
+      {
+        id: 'rel_a_t',
+        source: 'obj_a',
+        relation_type: 'links_to',
+        target: 'obj_target',
+        join_keys: [{ source_table: 'public.tbl_a', source_column: 'target_id', target_table: 'public.tbl_target', target_column: 'target_id' }],
+      },
+    ],
+    constraints: [],
+  };
+  const eqGraph = compileOntologyGraph(eqRecords);
+  const infDiff = eqGraph.inferredObjectRelations.find((e) => e.axiom === 'equivalent_class' && e.source === 'obj_b_diff');
+  assert.ok(infDiff && infDiff.joinKeys.length === 0, 'Missing column on peer table must drop joinKeys');
+  const infTypeBad = eqGraph.inferredObjectRelations.find((e) => e.axiom === 'equivalent_class' && e.source === 'obj_b_type_bad');
+  assert.ok(infTypeBad && infTypeBad.joinKeys.length === 0, 'Incompatible type family on peer table must drop joinKeys');
+  const infMatch = eqGraph.inferredObjectRelations.find((e) => e.axiom === 'equivalent_class' && e.source === 'obj_b_match');
+  assert.ok(infMatch && infMatch.joinKeys.length === 1);
+  assert.equal(infMatch!.joinKeys[0].source_table, 'public.tbl_b_ok', 'Matched peer table must remap source_table');
+  const infSame = eqGraph.inferredObjectRelations.find((e) => e.axiom === 'equivalent_class' && e.source === 'obj_b_same');
+  assert.ok(infSame && infSame.joinKeys.length === 1 && infSame.joinKeys[0].source_table === 'public.tbl_a');
 
   // 2) Disambiguation candidates persistence roundtrip
   const prevWs = process.env.EVO_WORKSPACE_PATH;

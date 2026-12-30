@@ -354,41 +354,99 @@ def compile_ontology_graph(
                 "chain_steps": None,
             })
 
-    # 2) equivalent_class transfer
+    # 2) equivalent_class transfer (NEVER blindly copy join_keys across different physical tables!)
+    def _norm_type_family(raw_dt: str | None) -> str | None:
+        dt = (raw_dt or "").strip().lower()
+        if not dt:
+            return None
+        if re.search(r"\b(bool|boolean)\b", dt):
+            return "bool"
+        if re.search(r"\b(date|time|timestamp)\b", dt):
+            return "temporal"
+        if re.search(r"\b(int|integer|bigint|smallint|serial|numeric|decimal|float|double|real|number)\b", dt):
+            return "numeric"
+        if re.search(r"\b(varchar|char|text|citext|uuid|string)\b", dt):
+            return "string"
+        return None
+
+    def _resolve_eq_join_keys(edge: dict[str, Any], side: str, peer_id: str) -> tuple[list[dict[str, str]], str | None]:
+        jks = edge.get("join_keys") or []
+        if not jks:
+            return [], None
+        if edge.get("via_table"):
+            return [], None
+        orig_id = edge["source"] if side == "source" else edge["target"]
+        orig_obj = object_types.get(orig_id)
+        peer_obj = object_types.get(peer_id)
+        orig_tbl = str((orig_obj or {}).get("canonical_table") or "").strip().lower()
+        peer_tbl_raw = str((peer_obj or {}).get("canonical_table") or "").strip()
+        peer_tbl = peer_tbl_raw.lower()
+        if not orig_tbl or not peer_tbl:
+            return [], None
+        if orig_tbl == peer_tbl:
+            return [dict(k) for k in jks], None
+        peer_cols = mapped_cols_by_table.get(peer_tbl)
+        if not peer_cols:
+            return [], None
+        remapped: list[dict[str, str]] = []
+        for jk in jks:
+            orig_col = (jk["source_column"] if side == "source" else jk["target_column"]).lower()
+            if orig_col not in peer_cols:
+                return [], None
+            f_orig = _norm_type_family(data_type_by_tc.get(f"{orig_tbl}.{orig_col}"))
+            f_peer = _norm_type_family(data_type_by_tc.get(f"{peer_tbl}.{orig_col}"))
+            if f_orig and f_peer and f_orig != f_peer:
+                return [], None
+            if side == "source":
+                remapped.append({**jk, "source_table": peer_tbl_raw})
+            else:
+                remapped.append({**jk, "target_table": peer_tbl_raw})
+        return remapped, None
+
     if eq_adj:
         for e in explicit_obj_rels:
             if e["relation_type"] in EQUIVALENT_TYPES:
                 continue
             for peer, eq_id in eq_adj.get(e["source"], []):
                 if peer != e["target"]:
+                    remapped_jks, via_tbl = _resolve_eq_join_keys(e, "source", peer)
                     push_inferred({
                         "id": f"inf_eq_{eq_id}_{e['id']}",
                         "source": peer,
                         "relation_type": e["relation_type"],
                         "target": e["target"],
                         "cardinality": e["cardinality"],
-                        "via_table": e["via_table"],
-                        "join_keys": e["join_keys"],
+                        "via_table": via_tbl,
+                        "join_keys": remapped_jks,
                         "is_inferred": True,
                         "axiom": "equivalent_class",
                         "derived_from": [eq_id, e["id"]],
-                        "explanation": f"由等价类 {peer} ≡ {e['source']} 迁移关系 {e['relation_type']}",
+                        "explanation": (
+                            f"由等价类 {peer} ≡ {e['source']} 迁移关系 {e['relation_type']}（已校验物理映射并重映射连接键）"
+                            if remapped_jks
+                            else f"由等价类 {peer} ≡ {e['source']} 迁移语义关系 {e['relation_type']}（未通过新对象物理映射校验，不可直接用于 JOIN）"
+                        ),
                         "chain_steps": None,
                     })
             for peer, eq_id in eq_adj.get(e["target"], []):
                 if e["source"] != peer:
+                    remapped_jks, via_tbl = _resolve_eq_join_keys(e, "target", peer)
                     push_inferred({
                         "id": f"inf_eq_{e['id']}_{eq_id}",
                         "source": e["source"],
                         "relation_type": e["relation_type"],
                         "target": peer,
                         "cardinality": e["cardinality"],
-                        "via_table": e["via_table"],
-                        "join_keys": e["join_keys"],
+                        "via_table": via_tbl,
+                        "join_keys": remapped_jks,
                         "is_inferred": True,
                         "axiom": "equivalent_class",
                         "derived_from": [e["id"], eq_id],
-                        "explanation": f"由等价类 {e['target']} ≡ {peer} 迁移关系 {e['relation_type']}",
+                        "explanation": (
+                            f"由等价类 {e['target']} ≡ {peer} 迁移关系 {e['relation_type']}（已校验物理映射并重映射连接键）"
+                            if remapped_jks
+                            else f"由等价类 {e['target']} ≡ {peer} 迁移语义关系 {e['relation_type']}（未通过新对象物理映射校验，不可直接用于 JOIN）"
+                        ),
                         "chain_steps": None,
                     })
 
@@ -492,7 +550,7 @@ def compile_ontology_graph(
     # Executable semantics diagnostics
     diagnostics: list[dict[str, Any]] = []
     if mapped_cols_by_table:
-        for e in explicit_obj_rels:
+        for e in [*explicit_obj_rels, *inferred_rels]:
             for jk in e["join_keys"]:
                 src_cols = mapped_cols_by_table.get(jk["source_table"].lower())
                 if src_cols is not None and jk["source_column"].lower() not in src_cols:

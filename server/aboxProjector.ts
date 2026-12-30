@@ -1,5 +1,10 @@
 import { clampQueryBudget, type QueryBudget } from './aboxCache.ts';
 import {
+  compileFilterAst,
+  resolveConstraintFilterAst,
+  type FilterAstNode,
+} from './filterAst.ts';
+import {
   compileOntologyGraph,
   flipCardinality,
   type CompiledOntologyGraph,
@@ -71,6 +76,7 @@ export interface AppliedTrustedConstraint {
   id: string;
   table?: string;
   sql_filter: string;
+  filter_ast?: FilterAstNode;
   scope?: string;
 }
 
@@ -92,6 +98,7 @@ export interface CompiledAboxProjection {
   guardSql: string;
   displaySql: string;
   params: unknown[];
+  guardParams: unknown[];
   selectedProjections: {
     alias: string;
     objectId: string;
@@ -125,7 +132,6 @@ export interface CompiledAboxProjection {
 const SAFE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ALLOWED_OPS = new Set<AboxFilterOp>(['=', '!=', '>', '>=', '<', '<=', 'IN', 'LIKE']);
 const ALLOWED_AGG_FNS = new Set<AboxAggFn>(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX']);
-const UNSAFE_CONSTRAINT_RE = /[;]|--|\/\*|\b(union|drop|delete|insert|update|alter|create|grant|revoke|exec|pg_sleep|pg_read_file)\b/i;
 
 function quoteIdent(part: string): string {
   if (!SAFE_IDENT_RE.test(part)) {
@@ -488,6 +494,22 @@ export function compileObjectProjection(
       }
       const jk = edge.joinKeys[0];
       const forward = edge.source === fromId;
+      // Extra defense for inferred edges: verify join key columns actually belong to the joined physical tables
+      if (edge.isInferred && graph.mappedColumnsByTable.size > 0) {
+        const fromTableKey = (tableByObjId.get(fromId) || '').toLowerCase();
+        const tgtTableKey = targetTable.toLowerCase();
+        const fromCol = (forward ? jk.source_column : jk.target_column).toLowerCase();
+        const tgtCol = (forward ? jk.target_column : jk.source_column).toLowerCase();
+        const fromCols = graph.mappedColumnsByTable.get(fromTableKey);
+        const tgtCols = graph.mappedColumnsByTable.get(tgtTableKey);
+        if ((fromCols && !fromCols.has(fromCol)) || (tgtCols && !tgtCols.has(tgtCol))) {
+          const err = new Error(
+            `推导关系 ${edge.id} 的连接键未通过新对象物理映射校验，禁止直接生成 JOIN`
+          ) as Error & { status?: number };
+          err.status = 400;
+          throw err;
+        }
+      }
       if (fromId === rootId && rootObj.sourceTables.length > 1) {
         shardNeededCols.add(forward ? jk.source_column : jk.target_column);
       }
@@ -677,7 +699,8 @@ export function compileObjectProjection(
     }
   }
 
-  // Tightly scoped mandatory business constraints (sql_filter) from raw unfiltered ontology
+  // Tightly scoped mandatory business constraints compiled via strict whitelist AST + bound params
+  const guardParams = [...params];
   const constraintPool = options.rawConstraints ?? records.constraints;
   const activeObjIds = new Set(aliasByObjId.keys());
   const activeTermIds = new Set(selectedProjections.map((p) => p.termId).filter(Boolean));
@@ -686,18 +709,26 @@ export function compileObjectProjection(
 
   for (const c of constraintPool) {
     const rawFilter = String(c.sql_filter || c.default_where || '').trim();
-    if (!rawFilter) continue;
+    const hasAst = c.filter_ast !== undefined && c.filter_ast !== null;
+    if (!rawFilter && !hasAst) continue;
     const target = String(c.target || '').trim();
     const tblRaw = String(c.table || '').trim().toLowerCase();
 
     const matchesTarget = Boolean(target) && (activeObjIds.has(target) || activeTermIds.has(target));
     const matchesTable = Boolean(tblRaw) && activeTables.has(tblRaw);
     if (!matchesTarget && !matchesTable) continue;
-    if (UNSAFE_CONSTRAINT_RE.test(rawFilter)) {
-      const err = new Error(`拒绝不安全的强制过滤约束 (${String(c.id || 'unknown')}): ${rawFilter}`) as Error & { status?: number };
+
+    let ast: FilterAstNode | null = null;
+    try {
+      ast = resolveConstraintFilterAst(c);
+    } catch (parseErr) {
+      const err = new Error(
+        `拒绝不安全的强制过滤约束 (${String(c.id || 'unknown')}): ${(parseErr as Error).message}`
+      ) as Error & { status?: number };
       err.status = 400;
       throw err;
     }
+    if (!ast) continue;
 
     const inferredTable =
       tblRaw ||
@@ -705,13 +736,32 @@ export function compileObjectProjection(
       (target && selectedProjections.find((p) => p.termId === target)?.table.toLowerCase()) ||
       rootTable.toLowerCase();
 
+    const matchedObjId =
+      (target && aliasByObjId.has(target) ? target : undefined) ||
+      Array.from(tableByObjId.entries()).find(([, t]) => t === inferredTable)?.[0] ||
+      selectedProjections.find((p) => p.termId === target)?.objectId ||
+      rootId;
+    const targetAlias = aliasByObjId.get(matchedObjId) || rootAlias;
+
+    const compiledConstraint = compileFilterAst(ast, {
+      dialect,
+      paramOffset: params.length,
+      tableAlias: targetAlias,
+    });
+    params.push(...compiledConstraint.params);
+
+    if (matchedObjId === rootId && rootObj.sourceTables.length > 1) {
+      for (const col of compiledConstraint.columns) shardNeededCols.add(col);
+    }
+
     appliedConstraints.push({
       id: String(c.id || ''),
       table: inferredTable,
-      sql_filter: rawFilter,
+      sql_filter: rawFilter || compiledConstraint.sql,
+      filter_ast: ast,
       scope: c.scope ? String(c.scope) : undefined,
     });
-    constraintWhereClauses.push(`(${rawFilter})`);
+    constraintWhereClauses.push(`(${compiledConstraint.sql})`);
   }
 
   // ORDER BY (supports cross-object properties or aggregate aliases)
@@ -772,6 +822,7 @@ export function compileObjectProjection(
     guardSql,
     displaySql,
     params,
+    guardParams,
     selectedProjections,
     joins,
     appliedConstraints,

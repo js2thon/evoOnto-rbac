@@ -892,7 +892,7 @@ export async function handleUserMcpRpc(
         const pgRes = await executeGuardedPostgresQuery(compiled.guardSql, caller, {
           blockSelectStar: options.blockSelectStar,
           maxRows: compiled.limit,
-          baseParams: compiled.params,
+          baseParams: compiled.guardParams,
           trustedConstraints: compiled.appliedConstraints,
         });
         const payload = {
