@@ -636,6 +636,7 @@ export const api = {
     }),
   applyOntologyAssistantChanges: (payload: {
     mode: 'propose' | 'publish';
+    baseVersion?: string;
     changes: {
       family: 'terms' | 'mappings' | 'relations' | 'constraints';
       operation: 'upsert' | 'delete';
@@ -665,6 +666,10 @@ export interface EvoAssistantResponse {
     errors: number;
     warnings: number;
     info: number;
+  };
+  documentTruncated?: {
+    originalChars: number;
+    usedChars: number;
   };
   warnings: string[];
 }

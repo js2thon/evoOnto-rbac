@@ -3,7 +3,11 @@ import {
   type RawSchemaColumn,
   type RawSchemaTable,
 } from './constructionEngine.ts';
-import { validateEvolutionCandidate, type RuleEvolutionCandidate } from './evolutionRules.ts';
+import {
+  collectProtectedConstraintIds,
+  validateEvolutionCandidate,
+  type RuleEvolutionCandidate,
+} from './evolutionRules.ts';
 import { assistOntologyDesign, isLlmConfigured } from './llmService.ts';
 import type { OntologyRecordsMap } from './reasoningEngine.ts';
 import { checkConsistency } from './reasoningEngine.ts';
@@ -24,6 +28,10 @@ export interface OntologyAssistantResponse {
     errors: number;
     warnings: number;
     info: number;
+  };
+  documentTruncated?: {
+    originalChars: number;
+    usedChars: number;
   };
   warnings: string[];
 }
@@ -168,6 +176,70 @@ export function parseCreateTableDdl(text: string): {
     }
   }
 
+  // Support ALTER TABLE ... ADD [CONSTRAINT ...] FOREIGN KEY (...) REFERENCES ...
+  const alterFkRe =
+    /alter\s+table\s+(?:only\s+)?([`"\[\]A-Za-z0-9_$.]+)\s+add\s+(?:constraint\s+\S+\s+)?foreign\s+key\s*\(([^)]+)\)\s+references\s+([`"\[\]A-Za-z0-9_$.]+)\s*\(([^)]+)\)/gi;
+  let alterMatch: RegExpExecArray | null;
+  while ((alterMatch = alterFkRe.exec(text)) !== null) {
+    const srcParts = alterMatch[1].split('.').map(stripIdent).filter(Boolean);
+    const schema = srcParts.length >= 2 ? srcParts[srcParts.length - 2] : 'public';
+    const srcTbl = srcParts[srcParts.length - 1] || '';
+    const srcCol = stripIdent(alterMatch[2].split(',')[0] || '');
+    const tgtParts = alterMatch[3].split('.').map(stripIdent).filter(Boolean);
+    const tgtTbl = tgtParts[tgtParts.length - 1] || '';
+    const tgtCol = stripIdent(alterMatch[4].split(',')[0] || '');
+    if (srcTbl && srcCol && tgtTbl && tgtCol) {
+      const dup = foreignKeys.some(
+        (fk) =>
+          fk.source_table.toLowerCase() === srcTbl.toLowerCase() &&
+          fk.source_column.toLowerCase() === srcCol.toLowerCase() &&
+          fk.target_table.toLowerCase() === tgtTbl.toLowerCase() &&
+          fk.target_column.toLowerCase() === tgtCol.toLowerCase()
+      );
+      if (!dup) {
+        foreignKeys.push({
+          schema,
+          source_table: srcTbl,
+          source_column: srcCol,
+          target_table: tgtTbl,
+          target_column: tgtCol,
+        });
+      }
+    }
+  }
+
+  // Support PostgreSQL COMMENT ON TABLE / COLUMN
+  const tblByKey = new Map<string, RawSchemaTable>();
+  for (const t of tables) {
+    const tName = t.name;
+    if (!tName) continue;
+    tblByKey.set(`${t.schema || 'public'}.${tName}`.toLowerCase(), t);
+    tblByKey.set(tName.toLowerCase(), t);
+  }
+  const commentTblRe =
+    /comment\s+on\s+table\s+([`"\[\]A-Za-z0-9_$.]+)\s+is\s+'((?:''|[^'])*)'/gi;
+  let ctMatch: RegExpExecArray | null;
+  while ((ctMatch = commentTblRe.exec(text)) !== null) {
+    const parts = ctMatch[1].split('.').map(stripIdent).filter(Boolean);
+    const key = parts.length >= 2 ? `${parts[parts.length - 2]}.${parts[parts.length - 1]}`.toLowerCase() : (parts[0] || '').toLowerCase();
+    const tbl = tblByKey.get(key) || tblByKey.get((parts[parts.length - 1] || '').toLowerCase());
+    if (tbl) tbl.comment = ctMatch[2].replace(/''/g, "'").trim();
+  }
+  const commentColRe =
+    /comment\s+on\s+column\s+([`"\[\]A-Za-z0-9_$.]+)\s+is\s+'((?:''|[^'])*)'/gi;
+  let ccMatch: RegExpExecArray | null;
+  while ((ccMatch = commentColRe.exec(text)) !== null) {
+    const parts = ccMatch[1].split('.').map(stripIdent).filter(Boolean);
+    if (parts.length < 2) continue;
+    const colName = parts[parts.length - 1].toLowerCase();
+    const tblName = parts[parts.length - 2].toLowerCase();
+    const schemaName = parts.length >= 3 ? parts[parts.length - 3].toLowerCase() : '';
+    const tbl = (schemaName ? tblByKey.get(`${schemaName}.${tblName}`) : undefined) || tblByKey.get(tblName);
+    if (!tbl) continue;
+    const col = tbl.columns.find((c) => c.name.toLowerCase() === colName);
+    if (col) col.comment = ccMatch[2].replace(/''/g, "'").trim();
+  }
+
   return { tables, foreign_keys: foreignKeys };
 }
 
@@ -189,6 +261,8 @@ function validateAssistantChanges(
     constraints: [...(baseRecords.constraints || [])],
   };
 
+  const protectedIds = collectProtectedConstraintIds(baseRecords);
+
   return rawChanges.map((change) => {
     const gate = validateEvolutionCandidate(
       {
@@ -197,7 +271,8 @@ function validateAssistantChanges(
         record: change.record,
         confidence: change.confidence,
       },
-      runningRecords
+      runningRecords,
+      protectedIds
     );
     if (gate.passed) {
       const rid = String(change.record.id || '');
@@ -223,9 +298,16 @@ export async function runOntologyAssistant(params: {
   messages: OntologyAssistantMessage[];
   documentName?: string;
   documentText?: string;
+  isFilteredView?: boolean;
+  hiddenItemsCount?: number;
 }): Promise<OntologyAssistantResponse> {
   const consistency = checkConsistency(params.records);
   const warnings: string[] = [];
+  if (params.isFilteredView && (params.hiddenItemsCount || 0) > 0 && consistency.summary.errors > 0) {
+    warnings.push(
+      `当前为受限权限视图（已隐藏 ${params.hiddenItemsCount} 项未授权对象），一致性体检中的部分悬空引用错误可能源于权限裁剪，而非本体本身损坏。`
+    );
+  }
   const docText = String(params.documentText || '').trim().slice(0, 120_000);
   const lastUserText =
     [...params.messages].reverse().find((m) => m.role === 'user')?.content || '';
@@ -240,6 +322,17 @@ export async function runOntologyAssistant(params: {
         minConfidence: 0.5,
         documentText: combinedSourceText,
       });
+      // Round-robin interleave across families so large DDLs still include mappings, relations & constraints
+      const MAX_DDL_CHANGES = 60;
+      const buckets: {
+        family: 'terms' | 'mappings' | 'relations' | 'constraints';
+        items: Record<string, unknown>[];
+      }[] = [
+        { family: 'terms', items: constructed.terms.filter((r) => String(r.id || '').trim()) },
+        { family: 'constraints', items: constructed.constraints.filter((r) => String(r.id || '').trim()) },
+        { family: 'relations', items: constructed.relations.filter((r) => String(r.id || '').trim()) },
+        { family: 'mappings', items: constructed.mappings.filter((r) => String(r.id || '').trim()) },
+      ];
       const rawChanges: {
         family: 'terms' | 'mappings' | 'relations' | 'constraints';
         operation: 'upsert';
@@ -247,12 +340,18 @@ export async function runOntologyAssistant(params: {
         confidence: number;
         reason: string;
       }[] = [];
-      for (const fam of ['terms', 'mappings', 'relations', 'constraints'] as const) {
-        for (const rec of constructed[fam]) {
-          if (rawChanges.length >= 24) break;
-          if (!String(rec.id || '').trim()) continue;
+      // Reserve full terms first up to 24, then fill mappings/relations/constraints fairly within cap
+      const quotas: Record<'terms' | 'mappings' | 'relations' | 'constraints', number> = {
+        terms: 24,
+        mappings: 20,
+        relations: 10,
+        constraints: 10,
+      };
+      for (const b of buckets) {
+        for (const rec of b.items.slice(0, quotas[b.family])) {
+          if (rawChanges.length >= MAX_DDL_CHANGES) break;
           rawChanges.push({
-            family: fam,
+            family: b.family,
             operation: 'upsert',
             record: rec,
             confidence: Number(rec.confidence ?? 0.78),
@@ -260,12 +359,16 @@ export async function runOntologyAssistant(params: {
           });
         }
       }
+      // Re-order dependencies cleanly: terms -> mappings -> relations -> constraints
+      const familyOrder = { terms: 0, mappings: 1, relations: 2, constraints: 3 };
+      rawChanges.sort((a, b) => familyOrder[a.family] - familyOrder[b.family]);
+
       const validated = validateAssistantChanges(rawChanges, params.records);
       return {
         mode: 'ddl_rule_fallback',
         llmConfigured: false,
         ontologyVersion: params.ontologyVersion,
-        reply: `当前未配置大模型接口，已自动使用确定性 DDL 解析器从文本中识别出 ${ddl.tables.length} 张表、${ddl.foreign_keys.length} 条外键，并生成 ${validated.length} 条本体候选变更（已通过一致性门禁校验）。如需解析自然语言需求或执行深度语义优化，请在「大模型配置」中启用 LLM。`,
+        reply: `当前未配置大模型接口，已自动使用确定性 DDL 解析器从文本中识别出 ${ddl.tables.length} 张表、${ddl.foreign_keys.length} 条外键，并生成 ${validated.length} 条本体候选变更（已按术语/映射/关系/约束均衡打包并通过一致性门禁校验）。如需解析自然语言需求或执行深度语义优化，请在「大模型配置」中启用 LLM。`,
         summary: `DDL 规则解析完成：识别 ${ddl.tables.length} 张表，生成 ${validated.length} 条候选变更`,
         changes: validated,
         consistencySummary: {
@@ -273,7 +376,7 @@ export async function runOntologyAssistant(params: {
           warnings: consistency.summary.warnings,
           info: consistency.summary.info,
         },
-        warnings: ['当前未启用大模型接口，仅支持 CREATE TABLE DDL 的确定性规则解析。'],
+        warnings: [...warnings, '当前未启用大模型接口，仅支持 SQL DDL（含 CREATE TABLE / ALTER TABLE FK / COMMENT ON）的确定性规则解析。'],
       };
     }
 
@@ -293,7 +396,7 @@ export async function runOntologyAssistant(params: {
         warnings: consistency.summary.warnings,
         info: consistency.summary.info,
       },
-      warnings: ['尚未配置并启用大模型接口。'],
+      warnings: [...warnings, '尚未配置并启用大模型接口。'],
     };
   }
 
@@ -312,10 +415,15 @@ export async function runOntologyAssistant(params: {
     documentText: docText || undefined,
   });
 
+  if (aiRes.truncatedDocument) {
+    warnings.push(
+      `附带文档较长（${aiRes.truncatedDocument.originalChars} 字符），已截取前 ${aiRes.truncatedDocument.usedChars} 字符送入模型分析；建议拆分核心章节后补充追问。`
+    );
+  }
   const validated = validateAssistantChanges(aiRes.changes, params.records);
   const blockedCount = validated.filter((c) => !c.gate.passed).length;
   if (blockedCount > 0) {
-    warnings.push(`有 ${blockedCount} 条建议未通过一致性门禁检查，请谨慎审核或调整后再提交。`);
+    warnings.push(`有 ${blockedCount} 条建议未通过一致性或安全门禁检查，已禁用勾选。`);
   }
 
   return {
@@ -330,6 +438,7 @@ export async function runOntologyAssistant(params: {
       warnings: consistency.summary.warnings,
       info: consistency.summary.info,
     },
+    documentTruncated: aiRes.truncatedDocument,
     warnings,
   };
 }

@@ -52,6 +52,7 @@ import {
   listLocalProposals,
   proposeLocalFromTrajectories,
   publishLocalProposal,
+  commitLocalChangesAtomic,
   reasonLocalOntology,
   rejectLocalProposal,
   removeLocalEvalCase,
@@ -122,7 +123,10 @@ import {
   runOntologyAssistant,
   type OntologyAssistantMessage,
 } from './server/ontologyAssistant.ts';
-import { validateEvolutionCandidate } from './server/evolutionRules.ts';
+import {
+  collectProtectedConstraintIds,
+  validateEvolutionCandidate,
+} from './server/evolutionRules.ts';
 import {
   buildPolicyBoundCacheKey,
   clampQueryBudget,
@@ -2399,6 +2403,8 @@ async function startServer(): Promise<void> {
         messages,
         documentName,
         documentText,
+        isFilteredView: req.caller!.user.role !== 'admin',
+        hiddenItemsCount: snap.hidden_items_for_caller || 0,
       });
 
       res.json(result);
@@ -2409,9 +2415,47 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/evo/assistant/apply', requireAuth, (req, res) => {
+    const appendAssistantAudit = (entry: {
+      mode: 'propose' | 'publish';
+      decision: 'allow' | 'deny' | 'filtered';
+      httpStatus: 200 | 403;
+      summary: string;
+      count: number;
+      baseVersion?: string;
+    }) => {
+      try {
+        const state = loadState();
+        state.auditLogs = [
+          {
+            id: `aud_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+            userName: req.caller!.user.name,
+            delegationUid: req.caller!.user.delegationUid,
+            role: req.caller!.user.role,
+            authMethod: req.caller!.authMethod,
+            targetTables: ['ontology_workspace'],
+            question: `本体 AI 助手 ${entry.mode === 'publish' ? '直接发布' : '提交提案'}（${entry.count} 条${entry.baseVersion ? ` · 基线 ${entry.baseVersion}` : ''}）`,
+            sql: '',
+            delegationEnabled: state.simulatorOptions.enableJdbcDelegation,
+            policyVersion: state.policyVersion || 'p0',
+            decision: entry.decision,
+            httpStatus: entry.httpStatus,
+            returnedRows: entry.count,
+            summary: entry.summary,
+            isBaseline: false,
+          },
+          ...state.auditLogs,
+        ].slice(0, 200);
+        saveState(state);
+      } catch {
+        // Do not fail assistant apply if audit write fails
+      }
+    };
+
     try {
       const body = (req.body || {}) as {
         mode?: 'propose' | 'publish';
+        baseVersion?: string;
         changes?: {
           family?: string;
           operation?: string;
@@ -2420,19 +2464,39 @@ async function startServer(): Promise<void> {
         }[];
       };
       const mode = body.mode === 'publish' ? 'publish' : 'propose';
+      const baseVersion =
+        typeof body.baseVersion === 'string' && body.baseVersion.trim()
+          ? body.baseVersion.trim()
+          : undefined;
       if (mode === 'publish' && (req.caller!.user.role !== 'admin' || req.caller!.isApiToken)) {
+        appendAssistantAudit({
+          mode,
+          decision: 'deny',
+          httpStatus: 403,
+          count: 0,
+          baseVersion,
+          summary: '非管理员会话尝试直接发布 AI 助手本体变更，已拦截',
+        });
         res.status(403).json({ error: '仅管理员登录会话允许直接发布新版本。' });
         return;
       }
       if (req.caller!.isApiToken && mode === 'propose') {
         const scopes = req.caller!.tokenScopes || [];
         if (!scopes.includes('ontology:propose')) {
+          appendAssistantAudit({
+            mode,
+            decision: 'deny',
+            httpStatus: 403,
+            count: 0,
+            baseVersion,
+            summary: 'API Token 缺少 ontology:propose 权限范围',
+          });
           res.status(403).json({ error: '当前 API Token 缺少 ontology:propose 权限范围。' });
           return;
         }
       }
 
-      const rawChanges = Array.isArray(body.changes) ? body.changes.slice(0, 30) : [];
+      const rawChanges = Array.isArray(body.changes) ? body.changes.slice(0, 60) : [];
       if (rawChanges.length === 0) {
         res.status(400).json({ error: '请至少选择一条本体变更。' });
         return;
@@ -2462,14 +2526,9 @@ async function startServer(): Promise<void> {
         };
       });
 
-      if (mode === 'propose') {
-        const proposals = normalized.map((c) => stageLocalProposal(req.caller!.user, c));
-        res.json({ mode: 'propose', proposals, published_version: null });
-        return;
-      }
-
-      // Admin atomic publish: validate cumulatively then commit upserts (and stage+publish deletes cleanly)
+      // Enforce hard privacy/security constraint anti-weakening gate for both propose & publish
       const currentRaw = exportRawVersion();
+      const protectedIds = collectProtectedConstraintIds(currentRaw);
       const running = {
         terms: [...currentRaw.terms],
         mappings: [...currentRaw.mappings],
@@ -2479,12 +2538,20 @@ async function startServer(): Promise<void> {
       for (const c of normalized) {
         const gate = validateEvolutionCandidate(
           { family: c.family, operation: c.operation, record: c.record },
-          running
+          running,
+          protectedIds
         );
         if (!gate.passed) {
-          res.status(400).json({
-            error: `验证门未通过（${c.family}:${String(c.record.id)}）：${gate.blockers.join('；')}`,
+          const msg = `验证/安全门未通过（${c.family}:${String(c.record.id)}）：${gate.blockers.join('；')}`;
+          appendAssistantAudit({
+            mode,
+            decision: 'deny',
+            httpStatus: 403,
+            count: normalized.length,
+            baseVersion,
+            summary: msg,
           });
+          res.status(400).json({ error: msg });
           return;
         }
         const rid = String(c.record.id || '');
@@ -2493,37 +2560,52 @@ async function startServer(): Promise<void> {
         running[c.family] = list;
       }
 
-      const upserts = normalized.filter((c) => c.operation === 'upsert');
-      const deletes = normalized.filter((c) => c.operation === 'delete');
-      let publishedVersion: string | null = null;
-      if (upserts.length > 0) {
-        const bundle = {
-          terms: [] as Record<string, unknown>[],
-          mappings: [] as Record<string, unknown>[],
-          relations: [] as Record<string, unknown>[],
-          constraints: [] as Record<string, unknown>[],
-          evidence: [] as Record<string, unknown>[],
-        };
-        for (const c of upserts) bundle[c.family].push(c.record);
-        const committed = commitLocalBundle(bundle, req.caller!.user.delegationUid);
-        sharedAboxCache.clear();
-        publishedVersion = committed.published_version;
+      if (mode === 'propose') {
+        const proposals = normalized.map((c) => stageLocalProposal(req.caller!.user, c));
+        appendAssistantAudit({
+          mode: 'propose',
+          decision: 'filtered',
+          httpStatus: 200,
+          count: proposals.length,
+          baseVersion,
+          summary: `AI 助手提交 ${proposals.length} 条演进提案至待审队列`,
+        });
+        res.json({ mode: 'propose', proposals, published_version: null });
+        return;
       }
-      for (const d of deletes) {
-        const staged = stageLocalProposal(req.caller!.user, d);
-        const pub = publishLocalProposal(staged.id, req.caller!.user.delegationUid);
-        sharedAboxCache.clear();
-        publishedVersion = pub.published_version || publishedVersion;
-      }
+
+      // Single atomic version commit covering both upserts and deletes with optimistic baseVersion check
+      const committed = commitLocalChangesAtomic(
+        normalized,
+        req.caller!.user.delegationUid,
+        { baseVersion }
+      );
+      sharedAboxCache.clear();
+      appendAssistantAudit({
+        mode: 'publish',
+        decision: 'allow',
+        httpStatus: 200,
+        count: committed.applied_count,
+        baseVersion: committed.base_version,
+        summary: `AI 助手原子发布新版本 ${committed.published_version}（共应用 ${committed.applied_count} 条变更）`,
+      });
 
       res.json({
         mode: 'publish',
-        applied_count: normalized.length,
-        published_version: publishedVersion,
+        applied_count: committed.applied_count,
+        published_version: committed.published_version,
       });
     } catch (err) {
       const status = (err as Error & { status?: number }).status || 400;
-      res.status(status).json({ error: (err as Error).message || '应用本体变更失败。' });
+      const errMsg = (err as Error).message || '应用本体变更失败。';
+      appendAssistantAudit({
+        mode: (req.body as { mode?: string })?.mode === 'publish' ? 'publish' : 'propose',
+        decision: 'deny',
+        httpStatus: status === 403 ? 403 : 200,
+        count: 0,
+        summary: errMsg,
+      });
+      res.status(status).json({ error: errMsg });
     }
   });
 

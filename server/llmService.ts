@@ -679,6 +679,9 @@ function compactOntologyForAgent(
     terms: subgraph.terms.map((t) => ({
       id: t.id,
       name: t.name,
+      type: t.type,
+      canonical_table: t.canonical_table,
+      source_tables: t.source_tables,
       definition: t.definition,
       aliases: t.aliases,
     })),
@@ -687,6 +690,8 @@ function compactOntologyForAgent(
       term_id: m.term_id,
       table: m.table,
       column: m.column,
+      data_type: m.data_type,
+      grain: m.grain,
       agg: m.aggregation_semantics,
     })),
     relations: subgraph.relations.map((r) => ({
@@ -695,12 +700,19 @@ function compactOntologyForAgent(
       type: r.relation_type,
       target: r.target,
       cardinality: r.cardinality,
+      via_table: r.via_table,
+      join_keys: r.join_keys,
       on: r.connection_condition,
     })),
     constraints: subgraph.constraints.map((c) => ({
       id: c.id,
       target: c.target,
+      constraint_type: c.constraint_type || c.type,
+      table: c.table,
+      trigger_keywords: c.trigger_keywords,
       severity: c.severity,
+      sql_filter: c.sql_filter,
+      filter_ast: c.filter_ast,
       desc: c.description,
     })),
   };
@@ -946,8 +958,11 @@ export async function assistOntologyDesign(params: {
   reply: string;
   summary: string;
   changes: OntologyAssistantRawChange[];
+  truncatedDocument?: { originalChars: number; usedChars: number };
 }> {
   const cfg = requireEffectiveConfig();
+  const MAX_DOC_PROMPT_CHARS = 40_000;
+  const MAX_DOC_RAG_CHARS = 6_000;
   const modeHint =
     params.mode === 'build'
       ? '当前模式为「构建本体」：请重点从用户需求对话或需求文档中抽取新的业务术语(terms)、物理映射(mappings)、实体关系(relations)与口径/隐私约束(constraints)。'
@@ -955,8 +970,17 @@ export async function assistOntologyDesign(params: {
         ? '当前模式为「优化本体」：请重点结合当前本体结构与一致性校验问题，提出去重、补全定义/别名、修复悬空引用/关系断链、补齐敏感字段隐私约束等可执行的优化建议。'
         : '当前模式为「智能判断」：根据用户对话和附带文档自动决定是新建/补充本体，还是诊断优化现有本体。';
 
-  const docSection = params.documentText
-    ? `\n\n【附带需求文档：${params.documentName || '未命名文档'}】\n${params.documentText.slice(0, 12000)}`
+  const originalDocChars = params.documentText ? params.documentText.length : 0;
+  const usedDocText = params.documentText
+    ? params.documentText.slice(0, MAX_DOC_PROMPT_CHARS)
+    : '';
+  const truncatedDocument =
+    originalDocChars > MAX_DOC_PROMPT_CHARS
+      ? { originalChars: originalDocChars, usedChars: MAX_DOC_PROMPT_CHARS }
+      : undefined;
+
+  const docSection = usedDocText
+    ? `\n\n【附带需求文档：${params.documentName || '未命名文档'}${truncatedDocument ? `（已截取前 ${MAX_DOC_PROMPT_CHARS}/${originalDocChars} 字符）` : ''}】\n${usedDocText}`
     : '';
 
   const recentHistory = params.messages.slice(-10).map((m) => ({
@@ -966,7 +990,7 @@ export async function assistOntologyDesign(params: {
 
   const ragQuery = [
     recentHistory.map((m) => m.content).join(' '),
-    docSection.slice(0, 2000),
+    usedDocText.slice(0, MAX_DOC_RAG_CHARS),
   ]
     .filter(Boolean)
     .join(' ');
@@ -994,10 +1018,10 @@ export async function assistOntologyDesign(params: {
           '- 只能操作当前已给出的授权本体视图；不得猜测或捏造用户未授权的内部表；',
           '- 安全合规：严禁建议删除或削弱隐私/安全约束，不得建议放开敏感字段访问；',
           '- 每条变更必须包含非空且稳定的 snake_case id（优化已有项时复用原 id），以及简洁中文 reason 和 0~1 的 confidence；',
-          '- terms 字段建议：id, name, type(entity|metric|attribute|dimension|entity_key), definition, scope, aliases[]；',
-          '- mappings 字段建议：id, term_id, table, column, aggregation_semantics(可选), grain(可选)；',
-          '- relations 字段建议：id, source(term_id), relation_type, target(term_id), connection_condition(可选), description；',
-          '- constraints 字段建议：id, target(term_id或留空global), constraint_type(business_filter|privacy|data_quality|security|domain_value), trigger_keywords[], severity(error|warn|info), scope, description；',
+          '- terms 字段建议：id, name, type(object|entity|property|metric|attribute|dimension|entity_key), canonical_table(对象类型必填如 public.orders), source_tables[](多表分片可选), definition, scope, aliases[]；',
+          '- mappings 字段建议：id, term_id, table, column, data_type(可选), aggregation_semantics(可选), grain(可选)；',
+          '- relations 字段建议：id, source(term_id), relation_type, target(term_id), cardinality(1:1|1:N|N:1|N:M), via_table(N:M 桥接表可选), join_keys([{source_table, source_column, target_table, target_column}]), connection_condition(兼容说明), description；',
+          '- constraints 字段建议：id, target(term_id或留空global), constraint_type(business_filter|privacy|data_quality|security|domain_value), table(适用物理表), trigger_keywords[], severity(error|warn|info), scope, filter_ast(优先使用结构化 AST，如 {"kind":"compare","column":"is_deleted","operator":"=","value":0}), sql_filter(可选简单谓词，禁止分号/注释/子查询/函数), description；',
           '- 如果用户只是提问/咨询而不需要改动本体，changes 返回空数组 []；',
           '- 请仅输出严格合法的 JSON 对象，格式如下：',
           '{"reply": "面向用户的清晰中文回复（支持简明分段说明）", "summary": "一句话总结建议", "changes": [{"family": "terms"|"mappings"|"relations"|"constraints", "operation": "upsert"|"delete", "confidence": 0.0~1.0, "reason": "变更原因", "record": {"id": "...", ...}}]}',
@@ -1057,6 +1081,7 @@ export async function assistOntologyDesign(params: {
     reply: String(parsed.reply || parsed.summary || '已完成分析，请查看以下建议变更。').slice(0, 6000),
     summary: String(parsed.summary || `生成 ${changes.length} 条本体变更建议`).slice(0, 300),
     changes,
+    truncatedDocument,
   };
 }
 

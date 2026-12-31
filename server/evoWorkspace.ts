@@ -1021,6 +1021,94 @@ export function commitLocalBundle(
   };
 }
 
+export function commitLocalChangesAtomic(
+  changes: {
+    family: Exclude<EvoFamily, 'evidence'>;
+    operation: 'upsert' | 'delete';
+    record: Record<string, unknown>;
+  }[],
+  adminUid: string,
+  opts?: { baseVersion?: string }
+): {
+  base_version: string;
+  published_version: string;
+  published_by: string;
+  applied_count: number;
+} {
+  const wsDir = resolveWorkspaceDir();
+  const { version: curVer, records } = loadRawRecords(wsDir);
+  if (opts?.baseVersion && opts.baseVersion !== curVer) {
+    const err = new Error(
+      `本体版本已变更（当前基线 ${curVer}，请求基于 ${opts.baseVersion}），请刷新并重新运行分析后再发布。`
+    ) as Error & { status?: number };
+    err.status = 409;
+    throw err;
+  }
+
+  const beforeSummary = checkConsistency(records).summary;
+  const families: EvoFamily[] = ['terms', 'mappings', 'relations', 'constraints', 'evidence'];
+  const maps: Record<EvoFamily, Map<string, Record<string, unknown>>> = {
+    terms: new Map(),
+    mappings: new Map(),
+    relations: new Map(),
+    constraints: new Map(),
+    evidence: new Map(),
+  };
+  for (const fam of families) {
+    for (const item of records[fam]) {
+      const id = String(item.id || '');
+      if (id) maps[fam].set(id, item);
+    }
+  }
+  for (const ch of changes) {
+    const id = String(ch.record?.id || '').trim();
+    if (!id) continue;
+    if (ch.operation === 'delete') maps[ch.family].delete(id);
+    else maps[ch.family].set(id, ch.record);
+  }
+  for (const fam of families) {
+    records[fam] = Array.from(maps[fam].values());
+  }
+
+  const afterReport = checkConsistency(records);
+  const newErrors = afterReport.summary.errors - beforeSummary.errors;
+  if (newErrors > 0) {
+    const errMsgs = afterReport.issues
+      .filter((i) => i.severity === 'error')
+      .slice(0, 5)
+      .map((i) => i.message)
+      .join('；');
+    const err = new Error(
+      `统一写入门禁拦截：批量提交将引入 ${newErrors} 个新的一致性错误（${errMsgs}）`
+    ) as Error & { status?: number };
+    err.status = 400;
+    throw err;
+  }
+
+  const nextVer = bumpVersion(curVer);
+  const nextDir = path.join(wsDir, 'versions', nextVer);
+  fs.mkdirSync(nextDir, { recursive: true });
+  for (const fam of families) {
+    fs.writeFileSync(
+      path.join(nextDir, VERSION_FILES[fam]),
+      JSON.stringify(records[fam], null, 2),
+      'utf-8'
+    );
+  }
+  fs.writeFileSync(
+    path.join(wsDir, 'active.json'),
+    JSON.stringify({ active_version: nextVer }, null, 2),
+    'utf-8'
+  );
+
+  return {
+    base_version: curVer,
+    published_version: nextVer,
+    published_by: adminUid,
+    applied_count: changes.length,
+  };
+}
+
 export function loadLocalDisambiguationCandidates(version?: string): {
   version: string;
   candidates: Record<string, unknown>[];

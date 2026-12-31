@@ -89,6 +89,7 @@ export function OntologyAssistantSidebar({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   const [selectedKeys, setSelectedKeys] = useState<Record<string, boolean>>({});
+  const [appliedKeys, setAppliedKeys] = useState<Record<string, boolean>>({});
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
   const [applyingTurnId, setApplyingTurnId] = useState<string | null>(null);
 
@@ -148,7 +149,6 @@ export function OntologyAssistantSidebar({
     setTurns(nextHistory);
     setInput('');
     const docPayload = attachedDoc;
-    setAttachedDoc(null);
     setError('');
     setSending(true);
     scrollToBottom();
@@ -218,9 +218,11 @@ export function OntologyAssistantSidebar({
 
   const handleApply = async (turn: ChatTurn, applyMode: 'propose' | 'publish') => {
     const allChanges = turn.changes || [];
-    const chosen = allChanges.filter((_, idx) => selectedKeys[`${turn.id}:${idx}`]);
-    if (chosen.length === 0) {
-      setError('请至少勾选一条要应用的本体变更。');
+    const chosenEntries = allChanges
+      .map((c, idx) => ({ c, idx, key: `${turn.id}:${idx}` }))
+      .filter(({ c, key }) => c.gate.passed && !appliedKeys[key] && selectedKeys[key]);
+    if (chosenEntries.length === 0) {
+      setError('请至少勾选一条通过门禁且尚未应用的本体变更。');
       return;
     }
     setApplyingTurnId(turn.id);
@@ -228,15 +230,26 @@ export function OntologyAssistantSidebar({
     try {
       const res = await api.applyOntologyAssistantChanges({
         mode: applyMode,
-        changes: chosen.map((c) => ({
+        baseVersion: version,
+        changes: chosenEntries.map(({ c }) => ({
           family: c.family,
           operation: c.operation,
           record: c.record,
           reason: c.reason,
         })),
       });
+      setAppliedKeys((prev) => {
+        const next = { ...prev };
+        for (const e of chosenEntries) next[e.key] = true;
+        return next;
+      });
+      setSelectedKeys((prev) => {
+        const next = { ...prev };
+        for (const e of chosenEntries) next[e.key] = false;
+        return next;
+      });
       if (applyMode === 'propose') {
-        const count = res.proposals?.length ?? chosen.length;
+        const count = res.proposals?.length ?? chosenEntries.length;
         setTurns((prev) =>
           prev.map((t) =>
             t.id === turn.id
@@ -251,8 +264,8 @@ export function OntologyAssistantSidebar({
             t.id === turn.id
               ? {
                   ...t,
-                  appliedNote: `已发布新版本 ${res.published_version || ''}（共应用 ${
-                    res.applied_count ?? chosen.length
+                  appliedNote: `已发布新版本 ${res.published_version || ''}（本次应用 ${
+                    res.applied_count ?? chosenEntries.length
                   } 条变更）`,
                   appliedVersion: res.published_version,
                 }
@@ -295,7 +308,9 @@ export function OntologyAssistantSidebar({
               onClick={() => {
                 setTurns([]);
                 setSelectedKeys({});
+                setAppliedKeys({});
                 setExpandedKeys({});
+                setAttachedDoc(null);
                 setError('');
               }}
               className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 rounded-md cursor-pointer"
@@ -386,7 +401,13 @@ export function OntologyAssistantSidebar({
 
             const changes = turn.changes || [];
             const selectedCount = changes.filter(
-              (_, idx) => selectedKeys[`${turn.id}:${idx}`]
+              (c, idx) =>
+                c.gate.passed &&
+                !appliedKeys[`${turn.id}:${idx}`] &&
+                selectedKeys[`${turn.id}:${idx}`]
+            ).length;
+            const remainingCount = changes.filter(
+              (c, idx) => c.gate.passed && !appliedKeys[`${turn.id}:${idx}`]
             ).length;
 
             return (
@@ -438,13 +459,16 @@ export function OntologyAssistantSidebar({
                       <button
                         type="button"
                         onClick={() => {
-                          const allPassedSelected = changes.every(
-                            (c, idx) => !c.gate.passed || selectedKeys[`${turn.id}:${idx}`]
+                          const allSelectableSelected = changes.every(
+                            (c, idx) =>
+                              !c.gate.passed ||
+                              appliedKeys[`${turn.id}:${idx}`] ||
+                              selectedKeys[`${turn.id}:${idx}`]
                           );
                           const next: Record<string, boolean> = {};
                           changes.forEach((c, idx) => {
-                            if (c.gate.passed) {
-                              next[`${turn.id}:${idx}`] = !allPassedSelected;
+                            if (c.gate.passed && !appliedKeys[`${turn.id}:${idx}`]) {
+                              next[`${turn.id}:${idx}`] = !allSelectableSelected;
                             }
                           });
                           setSelectedKeys((prev) => ({ ...prev, ...next }));
@@ -458,7 +482,8 @@ export function OntologyAssistantSidebar({
                     <div className="divide-y divide-slate-100 max-h-[300px] overflow-y-auto">
                       {changes.map((c, idx) => {
                         const key = `${turn.id}:${idx}`;
-                        const isChecked = Boolean(selectedKeys[key]);
+                        const isApplied = Boolean(appliedKeys[key]);
+                        const isChecked = !isApplied && c.gate.passed && Boolean(selectedKeys[key]);
                         const isExpanded = Boolean(expandedKeys[key]);
                         return (
                           <div key={key} className="px-3 py-2 text-[11px] space-y-1.5">
@@ -466,13 +491,14 @@ export function OntologyAssistantSidebar({
                               <input
                                 type="checkbox"
                                 checked={isChecked}
+                                disabled={!c.gate.passed || isApplied}
                                 onChange={(e) =>
                                   setSelectedKeys((prev) => ({
                                     ...prev,
                                     [key]: e.target.checked,
                                   }))
                                 }
-                                className="mt-0.5 accent-slate-900 cursor-pointer shrink-0"
+                                className="mt-0.5 accent-slate-900 cursor-pointer disabled:cursor-not-allowed disabled:opacity-40 shrink-0"
                               />
                               <div className="flex-1 min-w-0 space-y-0.5">
                                 <div className="flex items-center gap-1.5 flex-wrap">
@@ -482,12 +508,14 @@ export function OntologyAssistantSidebar({
                                   </span>
                                   <span
                                     className={`px-1.5 py-0.5 rounded border text-[10px] ${
-                                      c.gate.passed
-                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                        : 'bg-red-50 text-red-700 border-red-200'
+                                      isApplied
+                                        ? 'bg-slate-100 text-slate-600 border-slate-200'
+                                        : c.gate.passed
+                                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                          : 'bg-red-50 text-red-700 border-red-200'
                                     }`}
                                   >
-                                    {c.gate.passed ? '通过' : '拦截'}
+                                    {isApplied ? '已应用' : c.gate.passed ? '通过' : '拦截'}
                                   </span>
                                   <span className="text-[10px] font-mono text-slate-400">
                                     {Math.round(c.confidence * 100)}%
@@ -531,8 +559,8 @@ export function OntologyAssistantSidebar({
                       })}
                     </div>
 
-                    <div className="px-3 py-2.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center gap-2">
-                      {turn.appliedNote ? (
+                    <div className="px-3 py-2.5 bg-slate-50 border-t border-slate-200 space-y-2">
+                      {turn.appliedNote && (
                         <div className="flex items-center justify-between gap-2 w-full text-[11px] text-emerald-700">
                           <span className="inline-flex items-center gap-1">
                             <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
@@ -548,8 +576,9 @@ export function OntologyAssistantSidebar({
                             </button>
                           )}
                         </div>
-                      ) : (
-                        <>
+                      )}
+                      {remainingCount > 0 && (
+                        <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
                             disabled={applyingTurnId === turn.id || selectedCount === 0}
@@ -576,7 +605,7 @@ export function OntologyAssistantSidebar({
                               直接发布
                             </button>
                           )}
-                        </>
+                        </div>
                       )}
                     </div>
                   </div>
@@ -608,11 +637,12 @@ export function OntologyAssistantSidebar({
               <FileText className="w-3.5 h-3.5 text-slate-500 shrink-0" />
               <span className="truncate">{attachedDoc.name}</span>
               <span className="text-slate-400 shrink-0">
-                ({Math.max(1, Math.round(attachedDoc.text.length / 1000))}k 字符)
+                ({Math.max(1, Math.round(attachedDoc.text.length / 1000))}k 字符 · 随对话保留)
               </span>
             </div>
             <button
               type="button"
+              title="移除当前文档上下文"
               onClick={() => setAttachedDoc(null)}
               className="text-slate-400 hover:text-slate-700 cursor-pointer shrink-0"
             >

@@ -1,3 +1,4 @@
+import { resolveConstraintFilterAst } from './filterAst.ts';
 import { checkConsistency, type OntologyRecordsMap } from './reasoningEngine.ts';
 import type { QueryTrajectory } from './evolutionEngine.ts';
 
@@ -39,6 +40,28 @@ function extractTables(sql: string): string[] {
   return found;
 }
 
+const SEVERITY_RANK: Record<string, number> = {
+  error: 3,
+  warn: 2,
+  warning: 2,
+  info: 1,
+};
+
+function isProtectedConstraintRecord(rec: Record<string, unknown> | undefined): boolean {
+  if (!rec) return false;
+  const ct = String(rec.constraint_type || rec.type || '').trim().toLowerCase();
+  return ct === 'privacy' || ct === 'security';
+}
+
+export function collectProtectedConstraintIds(records: OntologyRecordsMap): Set<string> {
+  const out = new Set<string>();
+  for (const c of records.constraints || []) {
+    const id = String(c?.id || '').trim();
+    if (id && isProtectedConstraintRecord(c)) out.add(id);
+  }
+  return out;
+}
+
 export function validateEvolutionCandidate(
   candidate: {
     family: 'terms' | 'mappings' | 'relations' | 'constraints';
@@ -52,8 +75,47 @@ export function validateEvolutionCandidate(
   const rid = String(candidate.record?.id || '');
   const blockers: string[] = [];
   const warnings: string[] = [];
-  if (candidate.operation === 'delete' && protectedIds?.has(rid)) {
-    blockers.push(`禁止删除受高权限策略依赖的对象: ${rid}`);
+  const existing = (baseRecords[candidate.family] || []).find(
+    (x) => String(x.id || '') === rid
+  );
+  const effectiveProtected = new Set<string>(protectedIds || []);
+  if (candidate.family === 'constraints' && isProtectedConstraintRecord(existing)) {
+    effectiveProtected.add(rid);
+  }
+
+  if (candidate.operation === 'delete' && effectiveProtected.has(rid)) {
+    blockers.push(`禁止删除受保护的安全/隐私约束或高权限依赖对象: ${rid}`);
+  }
+
+  if (candidate.family === 'constraints' && candidate.operation === 'upsert') {
+    if (existing && isProtectedConstraintRecord(existing)) {
+      const nextType = String(candidate.record.constraint_type || candidate.record.type || '')
+        .trim()
+        .toLowerCase();
+      if (nextType && nextType !== 'privacy' && nextType !== 'security') {
+        blockers.push(`禁止将隐私/安全约束 ${rid} 降级修改为 ${nextType}`);
+      }
+      const prevSev = SEVERITY_RANK[String(existing.severity || '').toLowerCase()] || 0;
+      const nextSev = SEVERITY_RANK[String(candidate.record.severity || '').toLowerCase()] || prevSev;
+      if (prevSev > 0 && nextSev < prevSev) {
+        blockers.push(`禁止降低隐私/安全约束 ${rid} 的严重级别`);
+      }
+      const hadFilter = Boolean(existing.filter_ast || String(existing.sql_filter || existing.default_where || '').trim());
+      const hasFilter = Boolean(
+        candidate.record.filter_ast || String(candidate.record.sql_filter || candidate.record.default_where || '').trim()
+      );
+      if (hadFilter && !hasFilter) {
+        blockers.push(`禁止清空隐私/安全约束 ${rid} 的过滤表达式`);
+      }
+    }
+    const rawSql = String(candidate.record.sql_filter || candidate.record.default_where || '').trim();
+    if (candidate.record.filter_ast || rawSql) {
+      try {
+        resolveConstraintFilterAst(candidate.record);
+      } catch (err) {
+        blockers.push(`约束 ${rid} 过滤表达式未通过 AST 安全校验: ${(err as Error).message}`);
+      }
+    }
   }
 
   const sim: OntologyRecordsMap = {
